@@ -351,8 +351,10 @@ export default function App() {
   const isAdmin = user?.role === 'super_admin' || user?.role === 'admin';
 
   const loadChallenge = useCallback(async () => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 10000);
     try {
-      const res = await fetch('/api/auth/challenge');
+      const res = await fetch('/api/auth/challenge', { cache: 'no-store', signal: controller.signal });
       if (!res.ok) return;
       const d = await res.json();
       setChallenge({
@@ -370,7 +372,9 @@ export default function App() {
       });
       setCaptchaSolution(EMPTY_ANTIBOT_SOLUTION);
     } catch {
-      // ignore
+      // ignore timeout or transient network error
+    } finally {
+      window.clearTimeout(timer);
     }
   }, []);
 
@@ -508,11 +512,14 @@ export default function App() {
     }
     setLoginBusy(true);
     setLoginError('');
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 15000);
     try {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
+        signal: controller.signal,
         body: JSON.stringify({
           email: loginEmail,
           password: loginPassword,
@@ -529,16 +536,21 @@ export default function App() {
       const body = await res.json().catch(() => ({}));
       if (!res.ok) {
         setLoginError(body.error || `登录失败 (HTTP ${res.status})`);
-        await loadChallenge();
+        void loadChallenge();
         return;
       }
       if (body.user) {
         setLoggedOut(false);
         setUser(body.user);
       }
-    } catch {
-      setLoginError('无法连接认证服务，请检查网络。');
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setLoginError('登录验证超时（15 秒未响应），请重试或检查后端服务状态。');
+      } else {
+        setLoginError('无法连接认证服务，请检查网络。');
+      }
     } finally {
+      window.clearTimeout(timer);
       setLoginBusy(false);
     }
   }

@@ -87,7 +87,8 @@ func NewRouter(d Deps) http.Handler {
 			return nil, false
 		}
 		var u authUser
-		err = conn.QueryRow(
+		err = conn.QueryRowContext(
+			r.Context(),
 			`SELECT id, email, name, role, tier, status, auth_provider FROM users WHERE id = ? LIMIT 1`,
 			claims.UserID,
 		).Scan(&u.ID, &u.Email, &u.Name, &u.Role, &u.Tier, &u.Status, &u.AuthProvider)
@@ -568,7 +569,8 @@ func NewRouter(d Deps) http.Handler {
 		email := strings.ToLower(strings.TrimSpace(req.Email))
 		var u authUser
 		var passHash string
-		err := d.Store.DB().QueryRow(
+		err := d.Store.DB().QueryRowContext(
+			r.Context(),
 			`SELECT id, email, name, password_hash, role, tier, status, auth_provider FROM users WHERE email = ? LIMIT 1`,
 			email,
 		).Scan(&u.ID, &u.Email, &u.Name, &passHash, &u.Role, &u.Tier, &u.Status, &u.AuthProvider)
@@ -583,10 +585,12 @@ func NewRouter(d Deps) http.Handler {
 		}
 
 		d.Auth.ResetLoginAttempts(ip)
-		_ = d.Store.WithWriteLock(func(c *sql.DB) error {
-			_, e := c.Exec(`UPDATE users SET last_login_at = CURRENT_TIMESTAMP WHERE id = ?`, u.ID)
-			return e
-		})
+		go func(uid string) {
+			_ = d.Store.WithWriteLock(func(c *sql.DB) error {
+				_, e := c.Exec(`UPDATE users SET last_login_at = CURRENT_TIMESTAMP WHERE id = ?`, uid)
+				return e
+			})
+		}(u.ID)
 
 		days := req.TrustDeviceDays
 		if days <= 0 {
@@ -626,7 +630,8 @@ func NewRouter(d Deps) http.Handler {
 			return
 		}
 		var u authUser
-		err = d.Store.DB().QueryRow(
+		err = d.Store.DB().QueryRowContext(
+			r.Context(),
 			`SELECT id, email, name, role, tier, status, auth_provider FROM users WHERE id = ? LIMIT 1`,
 			claims.UserID,
 		).Scan(&u.ID, &u.Email, &u.Name, &u.Role, &u.Tier, &u.Status, &u.AuthProvider)
@@ -873,11 +878,10 @@ func NewRouter(d Deps) http.Handler {
 				return
 			}
 
-			refRows, _ := conn.Query(`SELECT referrer_host, referrer, COUNT(*) AS cnt, COUNT(DISTINCT ip_hash) AS uv FROM click_events WHERE link_id = ? GROUP BY referrer_host, referrer ORDER BY cnt DESC LIMIT 20`, id)
+			refRows, _ := conn.QueryContext(r.Context(), `SELECT referrer_host, referrer, COUNT(*) AS cnt, COUNT(DISTINCT ip_hash) AS uv FROM click_events WHERE link_id = ? GROUP BY referrer_host, referrer ORDER BY cnt DESC LIMIT 20`, id)
 			sites := make([]map[string]any, 0)
 			var totalEvents int64
 			if refRows != nil {
-				defer refRows.Close()
 				for refRows.Next() {
 					var host, chanName string
 					var cnt, uv int64
@@ -886,6 +890,7 @@ func NewRouter(d Deps) http.Handler {
 						sites = append(sites, map[string]any{"host": host, "channel": chanName, "clicks": cnt, "uniqueVisitors": uv})
 					}
 				}
+				_ = refRows.Close()
 			}
 			for i := range sites {
 				cnt := sites[i]["clicks"].(int64)
@@ -896,10 +901,9 @@ func NewRouter(d Deps) http.Handler {
 				sites[i]["share"] = share
 			}
 
-			recentRows, _ := conn.Query(`SELECT id, referrer_host, referrer_url, referrer, country_code, region, device, created_at FROM click_events WHERE link_id = ? ORDER BY created_at DESC LIMIT 30`, id)
+			recentRows, _ := conn.QueryContext(r.Context(), `SELECT id, referrer_host, referrer_url, referrer, country_code, region, device, created_at FROM click_events WHERE link_id = ? ORDER BY created_at DESC LIMIT 30`, id)
 			recent := make([]map[string]any, 0)
 			if recentRows != nil {
-				defer recentRows.Close()
 				for recentRows.Next() {
 					var cid, rHost, rURL, rChan, cc, reg, dev string
 					var ts time.Time
@@ -916,6 +920,7 @@ func NewRouter(d Deps) http.Handler {
 						})
 					}
 				}
+				_ = recentRows.Close()
 			}
 
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -1039,10 +1044,9 @@ func NewRouter(d Deps) http.Handler {
 		var totalClicks, uniqueClicks, activeLinks int64
 		_ = conn.QueryRow(`SELECT COALESCE(SUM(clicks),0), COALESCE(SUM(unique_clicks),0), COALESCE(SUM(CASE WHEN enabled THEN 1 ELSE 0 END),0) FROM short_links`).Scan(&totalClicks, &uniqueClicks, &activeLinks)
 
-		geoRows, _ := conn.Query(`SELECT country_code, region, COUNT(*) AS cnt FROM click_events GROUP BY country_code, region ORDER BY cnt DESC LIMIT 12`)
+		geoRows, _ := conn.QueryContext(r.Context(), `SELECT country_code, region, COUNT(*) AS cnt FROM click_events GROUP BY country_code, region ORDER BY cnt DESC LIMIT 12`)
 		geoList := make([]map[string]any, 0)
 		if geoRows != nil {
-			defer geoRows.Close()
 			for geoRows.Next() {
 				var cc, reg string
 				var cnt int64
@@ -1050,13 +1054,13 @@ func NewRouter(d Deps) http.Handler {
 					geoList = append(geoList, map[string]any{"countryCode": cc, "region": reg, "clicks": cnt})
 				}
 			}
+			_ = geoRows.Close()
 		}
 
-		siteRows, _ := conn.Query(`SELECT referrer_host, referrer, COUNT(*) AS cnt, COUNT(DISTINCT ip_hash) AS uv FROM click_events GROUP BY referrer_host, referrer ORDER BY cnt DESC LIMIT 20`)
+		siteRows, _ := conn.QueryContext(r.Context(), `SELECT referrer_host, referrer, COUNT(*) AS cnt, COUNT(DISTINCT ip_hash) AS uv FROM click_events GROUP BY referrer_host, referrer ORDER BY cnt DESC LIMIT 20`)
 		sites := make([]map[string]any, 0)
 		var totalRef int64
 		if siteRows != nil {
-			defer siteRows.Close()
 			for siteRows.Next() {
 				var host, chanName string
 				var cnt, uv int64
@@ -1065,6 +1069,7 @@ func NewRouter(d Deps) http.Handler {
 					sites = append(sites, map[string]any{"host": host, "channel": chanName, "clicks": cnt, "uniqueVisitors": uv})
 				}
 			}
+			_ = siteRows.Close()
 		}
 		for i := range sites {
 			cnt := sites[i]["clicks"].(int64)
@@ -1075,13 +1080,12 @@ func NewRouter(d Deps) http.Handler {
 			sites[i]["share"] = share
 		}
 
-		recentRows, _ := conn.Query(`
+		recentRows, _ := conn.QueryContext(r.Context(), `
 			SELECT c.id, COALESCE(l.slug,''), COALESCE(l.domain,''), c.referrer_host, c.referrer_url, c.referrer, c.country_code, c.region, c.device, COALESCE(l.redirect_code,302), c.created_at
 			FROM click_events c LEFT JOIN short_links l ON l.id = c.link_id
 			ORDER BY c.created_at DESC LIMIT 30`)
 		recent := make([]map[string]any, 0)
 		if recentRows != nil {
-			defer recentRows.Close()
 			for recentRows.Next() {
 				var cid, slug, dom, rHost, rURL, rChan, cc, reg, dev string
 				var redir int
@@ -1094,6 +1098,7 @@ func NewRouter(d Deps) http.Handler {
 					})
 				}
 			}
+			_ = recentRows.Close()
 		}
 
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -1407,7 +1412,13 @@ func NewRouter(d Deps) http.Handler {
 
 		switch r.Method {
 		case http.MethodGet:
-			rows, err := conn.Query(`SELECT id, host, is_default, root_redirect_enabled, root_redirect_url, allowed_tiers, dns_verified, created_at FROM domains ORDER BY is_default DESC, created_at ASC`)
+			rows, err := conn.QueryContext(r.Context(), `
+				SELECT d.id, d.host, d.is_default, d.root_redirect_enabled, d.root_redirect_url, d.allowed_tiers, d.dns_verified, d.created_at,
+				       COUNT(l.id) AS link_count, COALESCE(SUM(l.clicks), 0) AS total_clicks
+				FROM domains d
+				LEFT JOIN short_links l ON l.domain = d.host
+				GROUP BY d.id, d.host, d.is_default, d.root_redirect_enabled, d.root_redirect_url, d.allowed_tiers, d.dns_verified, d.created_at
+				ORDER BY d.is_default DESC, d.created_at ASC`)
 			if err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 				return
@@ -1418,10 +1429,8 @@ func NewRouter(d Deps) http.Handler {
 				var id, host, rootURL, tiersCSV string
 				var isDef, rootEn, dnsVer bool
 				var createdAt time.Time
-				if rows.Scan(&id, &host, &isDef, &rootEn, &rootURL, &tiersCSV, &dnsVer, &createdAt) == nil {
-					var linkCount int64
-					var totalClicks int64
-					_ = conn.QueryRow(`SELECT COUNT(1), COALESCE(SUM(clicks), 0) FROM short_links WHERE domain = ?`, host).Scan(&linkCount, &totalClicks)
+				var linkCount, totalClicks int64
+				if rows.Scan(&id, &host, &isDef, &rootEn, &rootURL, &tiersCSV, &dnsVer, &createdAt, &linkCount, &totalClicks) == nil {
 					tiers := make([]string, 0)
 					for _, t := range strings.Split(tiersCSV, ",") {
 						if tr := strings.TrimSpace(t); tr != "" {
@@ -1647,7 +1656,13 @@ func NewRouter(d Deps) http.Handler {
 
 		switch r.Method {
 		case http.MethodGet:
-			rows, err := conn.Query(`SELECT id, email, name, role, tier, status, auth_provider, last_login_at, created_at FROM users ORDER BY created_at ASC`)
+			rows, err := conn.QueryContext(r.Context(), `
+				SELECT u.id, u.email, u.name, u.role, u.tier, u.status, u.auth_provider, u.last_login_at, u.created_at,
+				       COUNT(l.id) AS link_count
+				FROM users u
+				LEFT JOIN short_links l ON l.owner_id = u.id AND l.is_system_protected = FALSE
+				GROUP BY u.id, u.email, u.name, u.role, u.tier, u.status, u.auth_provider, u.last_login_at, u.created_at
+				ORDER BY u.created_at ASC`)
 			if err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 				return
@@ -1658,9 +1673,8 @@ func NewRouter(d Deps) http.Handler {
 				var id, email, name, role, tier, status, provider string
 				var lastLogin sql.NullTime
 				var createdAt time.Time
-				if rows.Scan(&id, &email, &name, &role, &tier, &status, &provider, &lastLogin, &createdAt) == nil {
-					var linkCount int
-					_ = conn.QueryRow(`SELECT COUNT(1) FROM short_links WHERE owner_id = ? AND is_system_protected = FALSE`, id).Scan(&linkCount)
+				var linkCount int
+				if rows.Scan(&id, &email, &name, &role, &tier, &status, &provider, &lastLogin, &createdAt, &linkCount) == nil {
 					var lastStr any = nil
 					if lastLogin.Valid {
 						lastStr = lastLogin.Time.UTC().Format(time.RFC3339)

@@ -18,12 +18,14 @@ import (
 	"github.com/wimotek/url/internal/config"
 )
 
-// Store wraps SQLite3 (WAL + serialized writer mutex to prevent SQLITE_BUSY/deadlocks)
-// and MySQL (pooled connections) behind a unified concurrency-safe interface.
+// Store wraps SQLite3 (WAL mode with separate concurrent read pool + serialized writer pool
+// to prevent SQLITE_BUSY and connection-pool self-deadlocks) and MySQL (pooled connections)
+// behind a unified concurrency-safe interface.
 type Store struct {
 	mu      sync.RWMutex
 	writeMu sync.Mutex
-	db      *sql.DB
+	readDB  *sql.DB
+	writeDB *sql.DB
 	driver  string
 	dsn     string
 	dataDir string
@@ -34,7 +36,7 @@ func NewStore(dataDir string) *Store {
 }
 
 func (s *Store) TestConnection(cfg config.DatabaseConfig) error {
-	driverName, dsn, err := resolveDriver(cfg)
+	driverName, dsn, err := resolveDriver(cfg, false)
 	if err != nil {
 		return err
 	}
@@ -50,19 +52,22 @@ func (s *Store) TestConnection(cfg config.DatabaseConfig) error {
 }
 
 func (s *Store) Connect(cfg config.DatabaseConfig) error {
-	driverName, dsn, err := resolveDriver(cfg)
+	driverName, writeDSN, err := resolveDriver(cfg, false)
 	if err != nil {
 		return err
 	}
-	conn, err := sql.Open(driverName, dsn)
+	writeConn, err := sql.Open(driverName, writeDSN)
 	if err != nil {
 		return err
 	}
 
+	var readConn *sql.DB
+
 	if cfg.Driver == "sqlite3" {
-		conn.SetMaxOpenConns(1)
-		conn.SetMaxIdleConns(1)
-		conn.SetConnMaxLifetime(0)
+		writeConn.SetMaxOpenConns(1)
+		writeConn.SetMaxIdleConns(1)
+		writeConn.SetConnMaxLifetime(0)
+
 		pragmas := []string{
 			"PRAGMA journal_mode=WAL;",
 			"PRAGMA synchronous=NORMAL;",
@@ -71,39 +76,101 @@ func (s *Store) Connect(cfg config.DatabaseConfig) error {
 			"PRAGMA temp_store=MEMORY;",
 		}
 		for _, p := range pragmas {
-			if _, err := conn.Exec(p); err != nil {
-				_ = conn.Close()
+			if _, err := writeConn.Exec(p); err != nil {
+				_ = writeConn.Close()
 				return fmt.Errorf("sqlite pragma %s failed: %w", p, err)
 			}
 		}
-	} else {
-		conn.SetMaxOpenConns(40)
-		conn.SetMaxIdleConns(10)
-		conn.SetConnMaxLifetime(30 * time.Minute)
-	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := conn.PingContext(ctx); err != nil {
-		_ = conn.Close()
-		return err
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := writeConn.PingContext(ctx); err != nil {
+			cancel()
+			_ = writeConn.Close()
+			return err
+		}
+		cancel()
+
+		if isInMemorySQLite(cfg.DSN) {
+			readConn = writeConn
+		} else {
+			_, readDSN, err := resolveDriver(cfg, true)
+			if err != nil {
+				_ = writeConn.Close()
+				return err
+			}
+			rc, err := sql.Open(driverName, readDSN)
+			if err != nil {
+				_ = writeConn.Close()
+				return err
+			}
+			rc.SetMaxOpenConns(16)
+			rc.SetMaxIdleConns(8)
+			rc.SetConnMaxLifetime(5 * time.Minute)
+			rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if err := rc.PingContext(rctx); err != nil {
+				rcancel()
+				_ = rc.Close()
+				_ = writeConn.Close()
+				return err
+			}
+			rcancel()
+			readConn = rc
+		}
+	} else {
+		writeConn.SetMaxOpenConns(40)
+		writeConn.SetMaxIdleConns(10)
+		writeConn.SetConnMaxLifetime(30 * time.Minute)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := writeConn.PingContext(ctx); err != nil {
+			cancel()
+			_ = writeConn.Close()
+			return err
+		}
+		cancel()
+		readConn = writeConn
 	}
 
 	s.mu.Lock()
-	if s.db != nil {
-		_ = s.db.Close()
-	}
-	s.db = conn
+	oldRead := s.readDB
+	oldWrite := s.writeDB
+	s.readDB = readConn
+	s.writeDB = writeConn
 	s.driver = cfg.Driver
 	s.dsn = cfg.DSN
 	s.mu.Unlock()
+
+	if oldRead != nil && oldRead != oldWrite {
+		_ = oldRead.Close()
+	}
+	if oldWrite != nil {
+		_ = oldWrite.Close()
+	}
 	return nil
 }
 
-func resolveDriver(cfg config.DatabaseConfig) (string, string, error) {
+func isInMemorySQLite(dsn string) bool {
+	trimmed := strings.TrimSpace(dsn)
+	return trimmed == ":memory:" || strings.HasPrefix(trimmed, "file::memory:")
+}
+
+func resolveDriver(cfg config.DatabaseConfig, readOnly bool) (string, string, error) {
 	switch cfg.Driver {
 	case "sqlite3":
-		return "sqlite", cfg.DSN, nil
+		dsn := strings.TrimSpace(cfg.DSN)
+		if isInMemorySQLite(dsn) {
+			return "sqlite", dsn, nil
+		}
+		sep := "?"
+		if strings.Contains(dsn, "?") {
+			sep = "&"
+		}
+		if readOnly {
+			dsn += sep + "_pragma=busy_timeout(8000)&_pragma=query_only(ON)&_pragma=temp_store(MEMORY)"
+		} else {
+			dsn += sep + "_pragma=busy_timeout(8000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)"
+		}
+		return "sqlite", dsn, nil
 	case "mysql":
 		dsn := cfg.DSN
 		if !strings.Contains(dsn, "parseTime=") {
@@ -119,10 +186,11 @@ func resolveDriver(cfg config.DatabaseConfig) (string, string, error) {
 	}
 }
 
+// DB returns the concurrent read connection pool (separate WAL reader pool for SQLite3; shared pool for MySQL).
 func (s *Store) DB() *sql.DB {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.db
+	return s.readDB
 }
 
 func (s *Store) Driver() string {
@@ -133,17 +201,33 @@ func (s *Store) Driver() string {
 
 func (s *Store) Close() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db != nil {
-		return s.db.Close()
+	readConn := s.readDB
+	writeConn := s.writeDB
+	s.readDB = nil
+	s.writeDB = nil
+	s.mu.Unlock()
+
+	var firstErr error
+	if readConn != nil && readConn != writeConn {
+		if err := readConn.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
-	return nil
+	if writeConn != nil {
+		if err := writeConn.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
+// WithWriteLock serializes all SQL mutations against the dedicated writer pool.
 func (s *Store) WithWriteLock(fn func(db *sql.DB) error) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	conn := s.DB()
+	s.mu.RLock()
+	conn := s.writeDB
+	s.mu.RUnlock()
 	if conn == nil {
 		return fmt.Errorf("database not initialized")
 	}

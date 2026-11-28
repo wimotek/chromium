@@ -101,6 +101,8 @@ func main() {
 		Addr:              httpAddr,
 		Handler:           router,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
 
@@ -109,6 +111,8 @@ func main() {
 		Handler:           router,
 		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
 
@@ -136,6 +140,7 @@ func main() {
 	sched.Stop()
 	_ = httpSrv.Shutdown(ctx)
 	_ = httpsSrv.Shutdown(ctx)
+	auditLogger.Close()
 	_ = store.Close()
 }
 
