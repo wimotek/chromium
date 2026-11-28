@@ -2,10 +2,12 @@ package wimotekoauth
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -332,3 +334,55 @@ func decodeJWTPayloadUnsafe(jwt string) map[string]any {
 	}
 	return out
 }
+
+// SanitizeReturnTo validates a relative in-app returnTo URL to prevent open redirects and auth loops.
+func SanitizeReturnTo(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || !strings.HasPrefix(s, "/") || strings.HasPrefix(s, "//") || strings.HasPrefix(s, "/\\") {
+		return "/"
+	}
+	if strings.ContainsAny(s, "\r\n\x00") {
+		return "/"
+	}
+	pathOnly := s
+	if idx := strings.IndexAny(pathOnly, "?#"); idx >= 0 {
+		pathOnly = pathOnly[:idx]
+	}
+	lower := strings.ToLower(pathOnly)
+	if lower == "/login" || lower == "/logout" || lower == "/logged-out" || lower == "/callback" || lower == "/auth/callback" || strings.HasPrefix(lower, "/oauth/") {
+		return "/"
+	}
+	return s
+}
+
+// IsSameHostURL returns true when targetURL resolves to the same host as selfOrigin (preventing self-redirect loops).
+func IsSameHostURL(targetURL, selfOrigin string) bool {
+	t := strings.TrimSpace(targetURL)
+	o := strings.TrimSpace(selfOrigin)
+	if t == "" || o == "" {
+		return false
+	}
+	tu, err1 := url.Parse(t)
+	ou, err2 := url.Parse(o)
+	if err1 != nil || err2 != nil || tu.Host == "" || ou.Host == "" {
+		return false
+	}
+	return strings.EqualFold(tu.Host, ou.Host)
+}
+
+// VerifyWebhookSignature validates X-Wimotek-Signature-256 (HMAC-SHA256) in constant time.
+func VerifyWebhookSignature(rawBody []byte, signatureHeader, secret string) bool {
+	sec := strings.TrimSpace(secret)
+	sig := strings.TrimSpace(signatureHeader)
+	if strings.HasPrefix(strings.ToLower(sig), "sha256=") {
+		sig = strings.TrimSpace(sig[7:])
+	}
+	if sec == "" || sig == "" {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(sec))
+	mac.Write(rawBody)
+	expected := hex.EncodeToString(mac.Sum(nil))
+	return subtle.ConstantTimeCompare([]byte(strings.ToLower(sig)), []byte(expected)) == 1
+}
+

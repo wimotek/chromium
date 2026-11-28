@@ -83,6 +83,7 @@ export default function App() {
   const [username, setUsername] = useState<string>('admin');
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
   const [previewMode, setPreviewMode] = useState(false);
+  const [wimotekOAuthEnabled, setWimotekOAuthEnabled] = useState(false);
   const [activeTab, setActiveTabState] = useState<TabKey>(() => readTabFromHash());
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
@@ -185,6 +186,22 @@ export default function App() {
     }
   }, [token, refreshData]);
 
+  useEffect(() => {
+    if (!token) return;
+    let active = true;
+    api
+      .getOAuthProviders()
+      .then((res) => {
+        if (!active) return;
+        const w = (res.providers || []).find((p) => p.provider === 'wimotek');
+        setWimotekOAuthEnabled(Boolean(w?.configured && !w?.misconfigured));
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [token]);
+
   const handleAuthenticated = (
     newToken: string,
     user: string,
@@ -204,6 +221,12 @@ export default function App() {
   };
 
   const handleSignOut = () => {
+    const inIframe = typeof window !== 'undefined' && window.self !== window.top;
+    if (!inIframe && !previewMode && wimotekOAuthEnabled) {
+      api.setToken(null);
+      window.location.assign('/logout');
+      return;
+    }
     api.logout().catch(() => {});
     api.setToken(null);
     setToken(null);

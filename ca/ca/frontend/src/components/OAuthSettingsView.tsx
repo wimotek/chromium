@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { KeyRound, Link2, RotateCcw, Settings2, Unlink, X } from 'lucide-react';
+import { AlertTriangle, KeyRound, Link2, RotateCcw, Settings2, Unlink, X } from 'lucide-react';
 import {
   api,
   type DirectOAuthProviderConfig,
@@ -48,9 +48,6 @@ export const OAuthSettingsView: React.FC<OAuthSettingsViewProps> = ({
   const [gwClearSecret, setGwClearSecret] = useState(false);
   const [gwRedirectUri, setGwRedirectUri] = useState('');
   const [gwScopes, setGwScopes] = useState('openid profile email');
-  const [gwAuthEndpoint, setGwAuthEndpoint] = useState('');
-  const [gwTokenEndpoint, setGwTokenEndpoint] = useState('');
-  const [gwUserinfoEndpoint, setGwUserinfoEndpoint] = useState('');
   const [gwSaving, setGwSaving] = useState(false);
 
   // Direct IdP config modal state
@@ -74,6 +71,42 @@ export const OAuthSettingsView: React.FC<OAuthSettingsViewProps> = ({
     [originFallback]
   );
 
+  const deriveIssuerEndpoints = useCallback(
+    (issuerRaw: string, cfg?: OAuthGatewayConfig | null) => {
+      const clean = issuerRaw.trim().replace(/\/+$/, '');
+      if (clean && /^https?:\/\//i.test(clean)) {
+        return {
+          authorization: `${clean}/oauth/authorize`,
+          token: `${clean}/oauth/token`,
+          userinfo: `${clean}/oauth/userinfo`,
+          discovery: `${clean}/.well-known/openid-configuration`,
+          jwks: `${clean}/.well-known/jwks.json`,
+          logout: `${clean}/oauth/logout`,
+        };
+      }
+      const fallbackBase = (cfg?.issuer || 'https://auth.wimotek.com').trim().replace(/\/+$/, '');
+      return {
+        authorization: cfg?.default_authorization_endpoint || `${fallbackBase}/oauth/authorize`,
+        token: cfg?.default_token_endpoint || `${fallbackBase}/oauth/token`,
+        userinfo: cfg?.default_userinfo_endpoint || `${fallbackBase}/oauth/userinfo`,
+        discovery: `${fallbackBase}/.well-known/openid-configuration`,
+        jwks: cfg?.jwks_uri || `${fallbackBase}/.well-known/jwks.json`,
+        logout: cfg?.end_session_endpoint || `${fallbackBase}/oauth/logout`,
+      };
+    },
+    []
+  );
+
+  const isSameHostAsCurrent = useCallback((rawUrl: string): boolean => {
+    if (typeof window === 'undefined' || !rawUrl.trim()) return false;
+    try {
+      const parsed = new URL(rawUrl.trim());
+      return parsed.host.toLowerCase() === window.location.host.toLowerCase();
+    } catch {
+      return false;
+    }
+  }, []);
+
   const getDefaultDirectCallback = useCallback(
     (prov: DirectProviderKey, cfg?: DirectOAuthProviderConfig | null) =>
       cfg?.default_callback_url || `${originFallback}/api/auth/oauth/${prov}/callback`,
@@ -91,9 +124,6 @@ export const OAuthSettingsView: React.FC<OAuthSettingsViewProps> = ({
       // Prefill actual default callback URL rather than leaving empty
       setGwRedirectUri(cfg.redirect_uri?.trim() || defCb);
       setGwScopes(cfg.scopes || 'openid profile email');
-      setGwAuthEndpoint(cfg.authorization_endpoint || '');
-      setGwTokenEndpoint(cfg.token_endpoint || '');
-      setGwUserinfoEndpoint(cfg.userinfo_endpoint || '');
     },
     [getDefaultGatewayCallback]
   );
@@ -226,23 +256,32 @@ export const OAuthSettingsView: React.FC<OAuthSettingsViewProps> = ({
 
   const handleSaveGateway = async (e: React.FormEvent) => {
     e.preventDefault();
-    setGwSaving(true);
     setError('');
     setNotice('');
+
+    const trimmedIssuer = gwIssuer.trim();
+    if (trimmedIssuer && isSameHostAsCurrent(trimmedIssuer)) {
+      setError(
+        `OIDC Issuer (${trimmedIssuer}) cannot point to this CA server (${window.location.host}), as that causes an infinite redirect loop. Use your wimotek/OAuth host (e.g. https://auth.wimotek.com).`
+      );
+      return;
+    }
+
+    setGwSaving(true);
     try {
       const defCb = getDefaultGatewayCallback(gwConfig);
       const trimmedRedirect = gwRedirectUri.trim();
       const res = await api.saveOAuthGatewayConfig({
-        issuer: gwIssuer.trim(),
+        issuer: trimmedIssuer,
         client_id: gwClientId.trim(),
         client_secret: gwClientSecret.trim() || undefined,
         clear_secret: gwClearSecret,
         // Save empty override when equal to default so host changes continue to auto-resolve
         redirect_uri: trimmedRedirect === defCb ? '' : trimmedRedirect,
         scopes: gwScopes.trim() || 'openid profile email',
-        authorization_endpoint: gwAuthEndpoint.trim(),
-        token_endpoint: gwTokenEndpoint.trim(),
-        userinfo_endpoint: gwUserinfoEndpoint.trim(),
+        authorization_endpoint: '',
+        token_endpoint: '',
+        userinfo_endpoint: '',
       });
       applyAdminResponse(res);
       setGwEditorOpen(false);
@@ -391,11 +430,17 @@ export const OAuthSettingsView: React.FC<OAuthSettingsViewProps> = ({
 
   const wMeta = providers.find((p) => p.provider === 'wimotek');
   const activeIssuer = gwConfig?.issuer || wMeta?.issuer || '';
-  const isGatewayConfigured = Boolean(gwConfig ? gwConfig.configured : wMeta?.configured);
+  const isGatewayMisconfigured = Boolean(gwConfig?.misconfigured || wMeta?.misconfigured);
+  const gatewayMisconfiguredReason =
+    gwConfig?.misconfigured_reason || wMeta?.misconfigured_reason || '';
+  const isGatewayConfigured =
+    Boolean(gwConfig ? gwConfig.configured : wMeta?.configured) && !isGatewayMisconfigured;
   const defaultGatewayCallback = getDefaultGatewayCallback(gwConfig);
   const activeGatewayCallback =
     gwConfig?.callback_url || wMeta?.callback_url || defaultGatewayCallback;
   const isCustomGatewayCallback = Boolean(gwConfig?.redirect_uri?.trim());
+  const modalDerivedEndpoints = deriveIssuerEndpoints(gwIssuer, gwConfig);
+  const modalIssuerSameHost = isSameHostAsCurrent(gwIssuer);
 
   const linkedMap = new Map((user?.social_accounts || []).map((s) => [s.provider, s]));
   const wLinked = linkedMap.get('wimotek');
@@ -449,10 +494,16 @@ export const OAuthSettingsView: React.FC<OAuthSettingsViewProps> = ({
                   </h3>
                   <span
                     className={`text-xs font-semibold ${
-                      isGatewayConfigured ? 'text-emerald-700' : 'text-amber-700'
+                      isGatewayMisconfigured
+                        ? 'text-red-700'
+                        : isGatewayConfigured
+                        ? 'text-emerald-700'
+                        : 'text-amber-700'
                     }`}
                   >
-                    {isGatewayConfigured
+                    {isGatewayMisconfigured
+                      ? 'Misconfigured'
+                      : isGatewayConfigured
                       ? t.profile.gatewayConfigured
                       : t.profile.gatewayNotConfigured}
                   </span>
@@ -537,6 +588,20 @@ export const OAuthSettingsView: React.FC<OAuthSettingsViewProps> = ({
                   ))}
               </div>
             </div>
+
+            {/* Misconfiguration Alert */}
+            {isGatewayMisconfigured && (
+              <div
+                role="alert"
+                className="px-5 sm:px-6 py-3 bg-red-50 border-b border-red-200 text-xs text-red-800 flex items-start gap-2.5"
+              >
+                <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
+                <div className="leading-relaxed">
+                  {gatewayMisconfiguredReason ||
+                    'OIDC Issuer points to this CA host and would trigger a redirect loop. Click Configure to set the real wimotek/OAuth issuer (e.g. https://auth.wimotek.com).'}
+                </div>
+              </div>
+            )}
 
             {/* Compact Configuration Summary Rows */}
             <dl className="px-5 sm:px-6 divide-y divide-slate-100 text-xs bg-slate-50/50">
@@ -755,9 +820,18 @@ export const OAuthSettingsView: React.FC<OAuthSettingsViewProps> = ({
                     type="url"
                     value={gwIssuer}
                     onChange={(e) => setGwIssuer(e.target.value)}
-                    placeholder={t.profile.gatewayIssuerPlaceholder}
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono text-slate-900 placeholder:text-slate-400 focus:border-teal-600 focus:outline-none"
+                    placeholder="https://auth.wimotek.com"
+                    className={`w-full rounded-lg border px-3 py-2 text-xs font-mono text-slate-900 placeholder:text-slate-400 focus:outline-none ${
+                      modalIssuerSameHost
+                        ? 'border-red-400 focus:border-red-600 bg-red-50/40'
+                        : 'border-slate-300 focus:border-teal-600'
+                    }`}
                   />
+                  {modalIssuerSameHost && (
+                    <p className="mt-1 text-[11px] text-red-700">
+                      Issuer cannot use the same host as this CA server ({typeof window !== 'undefined' ? window.location.host : ''}) — use your wimotek/OAuth server URL (e.g. https://auth.wimotek.com).
+                    </p>
+                  )}
                 </div>
 
                 <div>
@@ -860,50 +934,32 @@ export const OAuthSettingsView: React.FC<OAuthSettingsViewProps> = ({
 
               <details className="text-xs border-t border-slate-100 pt-3">
                 <summary className="cursor-pointer font-medium text-slate-600 hover:text-slate-900 select-none">
-                  {t.profile.gatewayAdvancedEndpoints}
+                  OIDC Auto-Discovery Endpoints (Read-Only)
                 </summary>
-                <p className="mt-2 text-[11px] text-slate-500 leading-relaxed">
-                  Optional: if the CA container cannot resolve your public OAuth hostname via Docker DNS (127.0.0.11), set internal container/LAN URLs for Token &amp; Userinfo endpoints below while keeping Issuer set to your public browser URL.
-                </p>
-                <div className="mt-3 grid grid-cols-1 gap-3">
-                  <div>
-                    <label htmlFor="gw-auth-ep" className="block text-[11px] font-medium text-slate-600 mb-1">
-                      Authorization Endpoint (Browser)
-                    </label>
-                    <input
-                      id="gw-auth-ep"
-                      type="url"
-                      value={gwAuthEndpoint}
-                      onChange={(e) => setGwAuthEndpoint(e.target.value)}
-                      placeholder="Auto — e.g. https://auth.example.com/oauth/authorize"
-                      className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-mono text-slate-900 placeholder:text-slate-400 focus:border-teal-600 focus:outline-none"
-                    />
+                <div className="mt-2.5 rounded-lg bg-slate-50 border border-slate-200/80 p-3 space-y-1.5 text-[11px] text-slate-600 font-mono">
+                  <div className="truncate">
+                    <span className="font-sans text-slate-500">Discovery: </span>
+                    {modalDerivedEndpoints.discovery}
                   </div>
-                  <div>
-                    <label htmlFor="gw-token-ep" className="block text-[11px] font-medium text-slate-600 mb-1">
-                      Token Endpoint (Server-to-Server / Internal)
-                    </label>
-                    <input
-                      id="gw-token-ep"
-                      type="url"
-                      value={gwTokenEndpoint}
-                      onChange={(e) => setGwTokenEndpoint(e.target.value)}
-                      placeholder="Auto — e.g. http://oauth-service:8080/oauth/token"
-                      className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-mono text-slate-900 placeholder:text-slate-400 focus:border-teal-600 focus:outline-none"
-                    />
+                  <div className="truncate">
+                    <span className="font-sans text-slate-500">Authorize: </span>
+                    {modalDerivedEndpoints.authorization}
                   </div>
-                  <div>
-                    <label htmlFor="gw-userinfo-ep" className="block text-[11px] font-medium text-slate-600 mb-1">
-                      Userinfo Endpoint (Server-to-Server / Internal)
-                    </label>
-                    <input
-                      id="gw-userinfo-ep"
-                      type="url"
-                      value={gwUserinfoEndpoint}
-                      onChange={(e) => setGwUserinfoEndpoint(e.target.value)}
-                      placeholder="Auto — e.g. http://oauth-service:8080/oauth/userinfo"
-                      className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-mono text-slate-900 placeholder:text-slate-400 focus:border-teal-600 focus:outline-none"
-                    />
+                  <div className="truncate">
+                    <span className="font-sans text-slate-500">Token: </span>
+                    {modalDerivedEndpoints.token}
+                  </div>
+                  <div className="truncate">
+                    <span className="font-sans text-slate-500">Userinfo: </span>
+                    {modalDerivedEndpoints.userinfo}
+                  </div>
+                  <div className="truncate">
+                    <span className="font-sans text-slate-500">JWKS (RS256): </span>
+                    {modalDerivedEndpoints.jwks}
+                  </div>
+                  <div className="truncate">
+                    <span className="font-sans text-slate-500">Logout: </span>
+                    {modalDerivedEndpoints.logout}
                   </div>
                 </div>
               </details>

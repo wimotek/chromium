@@ -264,6 +264,8 @@ export interface OAuthProviderInfo {
   callback_url: string;
   default_callback_url?: string;
   issuer?: string;
+  misconfigured?: boolean;
+  misconfigured_reason?: string;
 }
 
 export interface DirectOAuthProviderConfig {
@@ -290,10 +292,17 @@ export interface OAuthGatewayConfig {
   authorization_endpoint: string;
   token_endpoint: string;
   userinfo_endpoint: string;
+  default_authorization_endpoint?: string;
+  default_token_endpoint?: string;
+  default_userinfo_endpoint?: string;
+  jwks_uri?: string;
+  end_session_endpoint?: string;
   callback_url: string;
   default_callback_url?: string;
   alias_callback_url?: string;
   configured: boolean;
+  misconfigured?: boolean;
+  misconfigured_reason?: string;
   source: 'database' | 'env' | 'unconfigured';
 }
 

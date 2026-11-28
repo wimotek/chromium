@@ -65,12 +65,14 @@ type resolvedDirectOAuth struct {
 }
 
 type oauthProviderMeta struct {
-	Provider           string `json:"provider"`
-	Label              string `json:"label"`
-	Configured         bool   `json:"configured"`
-	CallbackURL        string `json:"callback_url"`
-	DefaultCallbackURL string `json:"default_callback_url,omitempty"`
-	Issuer             string `json:"issuer,omitempty"`
+	Provider            string `json:"provider"`
+	Label               string `json:"label"`
+	Configured          bool   `json:"configured"`
+	Misconfigured       bool   `json:"misconfigured,omitempty"`
+	MisconfiguredReason string `json:"misconfigured_reason,omitempty"`
+	CallbackURL         string `json:"callback_url"`
+	DefaultCallbackURL  string `json:"default_callback_url,omitempty"`
+	Issuer              string `json:"issuer,omitempty"`
 }
 
 type oauthIdentity struct {
@@ -247,6 +249,15 @@ func (s *Server) loadStoredDirectOAuth(ctx context.Context, provider string) (*s
 	return &rec, true
 }
 
+func envFirstNonEmpty(keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 func (s *Server) wimotekOAuthClient(ctx context.Context, r *http.Request, callbackPath string) (*wimotekoauth.Client, bool, string, string, string) {
 	var (
 		issuer         string
@@ -271,20 +282,17 @@ func (s *Server) wimotekOAuthClient(ctx context.Context, r *http.Request, callba
 		userinfoURL = strings.TrimSpace(saved.UserinfoEndpoint)
 		source = "database"
 	} else {
-		issuer = strings.TrimSpace(os.Getenv("WIMOTEK_OAUTH_ISSUER"))
-		clientID = strings.TrimSpace(os.Getenv("WIMOTEK_OAUTH_CLIENT_ID"))
-		clientSecret = strings.TrimSpace(os.Getenv("OAUTH_SECRET"))
-		if clientSecret == "" {
-			clientSecret = strings.TrimSpace(os.Getenv("WIMOTEK_OAUTH_CLIENT_SECRET"))
-		}
-		customRedirect = strings.TrimSpace(os.Getenv("WIMOTEK_OAUTH_REDIRECT_URI"))
-		rawScopes := strings.TrimSpace(os.Getenv("WIMOTEK_OAUTH_SCOPES"))
+		issuer = envFirstNonEmpty("OAUTH_ISSUER", "WIMOTEK_OAUTH_ISSUER")
+		clientID = envFirstNonEmpty("OAUTH_CLIENT_ID", "WIMOTEK_OAUTH_CLIENT_ID")
+		clientSecret = envFirstNonEmpty("OAUTH_SECRET", "WIMOTEK_OAUTH_CLIENT_SECRET")
+		customRedirect = envFirstNonEmpty("OAUTH_REDIRECT_URI", "WIMOTEK_OAUTH_REDIRECT_URI")
+		rawScopes := envFirstNonEmpty("WIMOTEK_OAUTH_SCOPES", "OAUTH_SCOPES")
 		if rawScopes != "" {
 			scopes = strings.Fields(strings.ReplaceAll(rawScopes, ",", " "))
 		}
-		authURL = strings.TrimSpace(os.Getenv("WIMOTEK_OAUTH_AUTH_URL"))
-		tokenURL = strings.TrimSpace(os.Getenv("WIMOTEK_OAUTH_TOKEN_URL"))
-		userinfoURL = strings.TrimSpace(os.Getenv("WIMOTEK_OAUTH_USERINFO_URL"))
+		authURL = envFirstNonEmpty("WIMOTEK_OAUTH_AUTH_URL", "OAUTH_AUTHORIZATION_ENDPOINT")
+		tokenURL = envFirstNonEmpty("WIMOTEK_OAUTH_TOKEN_URL", "OAUTH_TOKEN_ENDPOINT")
+		userinfoURL = envFirstNonEmpty("WIMOTEK_OAUTH_USERINFO_URL", "OAUTH_USERINFO_ENDPOINT")
 		if issuer != "" || clientID != "" || clientSecret != "" || customRedirect != "" {
 			source = "env"
 		}
@@ -323,6 +331,17 @@ func (s *Server) wimotekOAuthClient(ctx context.Context, r *http.Request, callba
 	}
 	configured := issuer != "" && clientID != "" && clientSecret != ""
 	return c, configured, source, customRedirect, defaultCallback
+}
+
+func (s *Server) wimotekGatewayMisconfiguration(c *wimotekoauth.Client, r *http.Request) string {
+	base := s.resolveRequestBaseURL(r)
+	if c.Issuer != "" && wimotekoauth.IsSameHostURL(c.Issuer, base) {
+		return "Issuer URL points to this CA server itself (causes redirect loop). Set Issuer to your wimotek/OAuth host, e.g. https://auth.wimotek.com."
+	}
+	if c.AuthorizationEndpoint != "" && wimotekoauth.IsSameHostURL(c.AuthorizationEndpoint, base) {
+		return "Authorization Endpoint points to this CA server itself (causes redirect loop)."
+	}
+	return ""
 }
 
 func (s *Server) resolveDirectOAuthConfig(ctx context.Context, r *http.Request, provider string) resolvedDirectOAuth {
@@ -403,14 +422,18 @@ func (s *Server) oauthProvidersMeta(r *http.Request) []oauthProviderMeta {
 		ctx = r.Context()
 	}
 	c, configured, _, _, defaultCallback := s.wimotekOAuthClient(ctx, r, "")
+	misReason := s.wimotekGatewayMisconfiguration(c, r)
+	effectiveConfigured := configured && misReason == ""
 	out := []oauthProviderMeta{
 		{
-			Provider:           "wimotek",
-			Label:              "wimotek/OAuth (Unified IdP)",
-			Configured:         configured,
-			CallbackURL:        c.RedirectURI,
-			DefaultCallbackURL: defaultCallback,
-			Issuer:             c.Issuer,
+			Provider:            "wimotek",
+			Label:               "wimotek/OAuth (Unified IdP)",
+			Configured:          effectiveConfigured,
+			Misconfigured:       misReason != "",
+			MisconfiguredReason: misReason,
+			CallbackURL:         c.RedirectURI,
+			DefaultCallbackURL:  defaultCallback,
+			Issuer:              c.Issuer,
 		},
 	}
 	for _, p := range []string{"microsoft", "github", "google"} {
@@ -431,8 +454,18 @@ func (s *Server) registerOAuthGatewayRoutes() {
 	s.mux.HandleFunc("GET /api/auth/oauth/{provider}/url", s.handleOAuthURL)
 	s.mux.HandleFunc("GET /api/auth/oauth/{provider}/callback", s.handleOAuthCallbackByProvider)
 	s.mux.HandleFunc("GET /auth/callback", s.handleWimotekOAuthCallback)
+	s.mux.HandleFunc("GET /auth/callback/", s.handleWimotekOAuthCallback)
+	s.mux.HandleFunc("GET /callback", s.handleWimotekOAuthCallback)
+	s.mux.HandleFunc("GET /callback/", s.handleWimotekOAuthCallback)
 	s.mux.HandleFunc("GET /login", s.handleWimotekOAuthDirectLogin)
 	s.mux.HandleFunc("GET /logout", s.handleWimotekOAuthLogout)
+	s.mux.HandleFunc("GET /logged-out", s.handleLoggedOutPage)
+	s.mux.HandleFunc("POST /webhooks/oauth-events", s.handleOAuthWebhookEvents)
+
+	// Guard against misconfigured same-origin Issuer hitting /oauth/* on the CA host itself
+	s.mux.HandleFunc("GET /oauth/{rest...}", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/?auth=local&oauth_error=misconfigured_same_origin_issuer", http.StatusFound)
+	})
 
 	// Linked social account management for signed-in user
 	s.mux.HandleFunc("DELETE /api/profile/social/{provider}", s.requireSession(s.handleUnlinkSocialAccount))
@@ -445,21 +478,42 @@ func (s *Server) registerOAuthGatewayRoutes() {
 
 func (s *Server) handleGetOAuthGatewayConfig(w http.ResponseWriter, r *http.Request, _ *auth.SessionInfo) {
 	c, configured, source, customRedirect, defaultCallback := s.wimotekOAuthClient(r.Context(), r, "")
+	misReason := s.wimotekGatewayMisconfiguration(c, r)
+	issuerBase := strings.TrimRight(c.Issuer, "/")
+	defaultAuthEP := ""
+	defaultTokenEP := ""
+	defaultUserinfoEP := ""
+	defaultJWKS := ""
+	defaultLogoutEP := ""
+	if issuerBase != "" {
+		defaultAuthEP = issuerBase + "/oauth/authorize"
+		defaultTokenEP = issuerBase + "/oauth/token"
+		defaultUserinfoEP = issuerBase + "/oauth/userinfo"
+		defaultJWKS = issuerBase + "/.well-known/jwks.json"
+		defaultLogoutEP = issuerBase + "/oauth/logout"
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"gateway": map[string]any{
-			"issuer":                 c.Issuer,
-			"client_id":              c.ClientID,
-			"has_client_secret":      c.ClientSecret != "",
-			"client_secret_masked":   maskOAuthSecret(c.ClientSecret),
-			"redirect_uri":           customRedirect,
-			"scopes":                 strings.Join(c.Scopes, " "),
-			"authorization_endpoint": c.AuthorizationEndpoint,
-			"token_endpoint":         c.TokenEndpoint,
-			"userinfo_endpoint":      c.UserinfoEndpoint,
-			"callback_url":           c.RedirectURI,
-			"default_callback_url":   defaultCallback,
-			"configured":             configured,
-			"source":                 source,
+			"issuer":                         c.Issuer,
+			"client_id":                      c.ClientID,
+			"has_client_secret":              c.ClientSecret != "",
+			"client_secret_masked":           maskOAuthSecret(c.ClientSecret),
+			"redirect_uri":                   customRedirect,
+			"scopes":                         strings.Join(c.Scopes, " "),
+			"authorization_endpoint":         c.AuthorizationEndpoint,
+			"token_endpoint":                 c.TokenEndpoint,
+			"userinfo_endpoint":              c.UserinfoEndpoint,
+			"default_authorization_endpoint": defaultAuthEP,
+			"default_token_endpoint":         defaultTokenEP,
+			"default_userinfo_endpoint":      defaultUserinfoEP,
+			"jwks_uri":                       defaultJWKS,
+			"end_session_endpoint":           defaultLogoutEP,
+			"callback_url":                   c.RedirectURI,
+			"default_callback_url":           defaultCallback,
+			"configured":                     configured && misReason == "",
+			"misconfigured":                  misReason != "",
+			"misconfigured_reason":           misReason,
+			"source":                         source,
 		},
 		"direct_providers": s.directProvidersPayload(r.Context(), r),
 		"providers":        s.oauthProvidersMeta(r),
@@ -483,11 +537,16 @@ func (s *Server) handleSaveOAuthGatewayConfig(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	baseOrigin := s.resolveRequestBaseURL(r)
 	issuer := strings.TrimSpace(body.Issuer)
 	if issuer != "" {
 		norm, err := wimotekoauth.NormalizeIssuer(issuer)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if wimotekoauth.IsSameHostURL(norm, baseOrigin) {
+			writeErr(w, http.StatusBadRequest, "Issuer URL cannot point to this CA server itself (causes an infinite redirect loop). Enter your wimotek/OAuth server URL, e.g. https://auth.wimotek.com.")
 			return
 		}
 		issuer = norm
@@ -501,6 +560,10 @@ func (s *Server) handleSaveOAuthGatewayConfig(w http.ResponseWriter, r *http.Req
 	authURL, err := validateOptionalHTTPURL(body.AuthorizationEndpoint)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "authorization_endpoint: "+err.Error())
+		return
+	}
+	if authURL != "" && wimotekoauth.IsSameHostURL(authURL, baseOrigin) {
+		writeErr(w, http.StatusBadRequest, "Authorization Endpoint cannot point to this CA server itself (causes a redirect loop).")
 		return
 	}
 	tokenURL, err := validateOptionalHTTPURL(body.TokenEndpoint)
@@ -770,6 +833,10 @@ func (s *Server) handleOAuthURL(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleWimotekOAuthURL(w http.ResponseWriter, r *http.Request) {
 	client, configured, _, _, _ := s.wimotekOAuthClient(r.Context(), r, "")
+	if misReason := s.wimotekGatewayMisconfiguration(client, r); misReason != "" {
+		writeErr(w, http.StatusBadRequest, misReason)
+		return
+	}
 	if !configured {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"configured":   false,
@@ -783,15 +850,21 @@ func (s *Server) handleWimotekOAuthURL(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, status, err.Error())
 		return
 	}
+	returnTo := wimotekoauth.SanitizeReturnTo(r.URL.Query().Get("returnTo"))
 	loginURL, state, verifier := client.BuildLoginURLWithParams(r.Context(), "", "")
+	if wimotekoauth.IsSameHostURL(loginURL, s.resolveRequestBaseURL(r)) {
+		writeErr(w, http.StatusBadRequest, "OAuth authorization endpoint resolves to this CA host (redirect loop prevented)")
+		return
+	}
 	payload, _ := json.Marshal(map[string]string{
 		"state":        state,
 		"verifier":     verifier,
 		"mode":         mode,
 		"actor":        actor,
 		"redirect_uri": client.RedirectURI,
+		"return_to":    returnTo,
 	})
-	_ = s.cache.Set(r.Context(), "oauth:pkce:"+state, payload, 10*time.Minute)
+	_ = s.cache.Set(r.Context(), "oauth:pkce:"+state, payload, 5*time.Minute)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"configured":   true,
@@ -802,25 +875,35 @@ func (s *Server) handleWimotekOAuthURL(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleWimotekOAuthDirectLogin mirrors the standard OIDC /login redirect handler (supports ?mode=local fallback).
+// handleWimotekOAuthDirectLogin implements Method A standard OIDC /login redirect (supports ?mode=local fallback and safe returnTo).
 func (s *Server) handleWimotekOAuthDirectLogin(w http.ResponseWriter, r *http.Request) {
 	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("mode")), "local") {
 		http.Redirect(w, r, "/?auth=local", http.StatusFound)
 		return
 	}
 	client, configured, _, _, _ := s.wimotekOAuthClient(r.Context(), r, "")
+	if misReason := s.wimotekGatewayMisconfiguration(client, r); misReason != "" {
+		http.Redirect(w, r, "/?auth=local&oauth_error="+url.QueryEscape(misReason), http.StatusFound)
+		return
+	}
 	if !configured {
 		http.Redirect(w, r, "/?auth=local", http.StatusFound)
 		return
 	}
+	returnTo := wimotekoauth.SanitizeReturnTo(r.URL.Query().Get("returnTo"))
 	loginURL, state, verifier := client.BuildLoginURLWithParams(r.Context(), "", "")
+	if wimotekoauth.IsSameHostURL(loginURL, s.resolveRequestBaseURL(r)) {
+		http.Redirect(w, r, "/?auth=local&oauth_error="+url.QueryEscape("OAuth authorization endpoint points to this CA host (redirect loop prevented)."), http.StatusFound)
+		return
+	}
 	payload, _ := json.Marshal(map[string]string{
 		"state":        state,
 		"verifier":     verifier,
 		"mode":         "login",
 		"redirect_uri": client.RedirectURI,
+		"return_to":    returnTo,
 	})
-	_ = s.cache.Set(r.Context(), "oauth:pkce:"+state, payload, 10*time.Minute)
+	_ = s.cache.Set(r.Context(), "oauth:pkce:"+state, payload, 5*time.Minute)
 	secure := isRequestHTTPS(r)
 	sameSite := http.SameSiteLaxMode
 	if secure {
@@ -828,25 +911,158 @@ func (s *Server) handleWimotekOAuthDirectLogin(w http.ResponseWriter, r *http.Re
 	}
 	http.SetCookie(w, &http.Cookie{Name: "oauth_state", Value: state, Path: "/", HttpOnly: true, Secure: secure, SameSite: sameSite, MaxAge: 300})
 	http.SetCookie(w, &http.Cookie{Name: "oauth_verifier", Value: verifier, Path: "/", HttpOnly: true, Secure: secure, SameSite: sameSite, MaxAge: 300})
+	http.SetCookie(w, &http.Cookie{Name: "oauth_return_to", Value: returnTo, Path: "/", HttpOnly: true, Secure: secure, SameSite: sameSite, MaxAge: 300})
 	http.Redirect(w, r, loginURL, http.StatusFound)
 }
 
 func (s *Server) handleWimotekOAuthLogout(w http.ResponseWriter, r *http.Request) {
 	s.clearSessionCookie(w, r)
 	base := s.resolveRequestBaseURL(r)
+	loggedOutURL := base + "/logged-out"
 	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("local")), "1") {
-		http.Redirect(w, r, "/", http.StatusFound)
+		http.Redirect(w, r, "/logged-out", http.StatusFound)
 		return
 	}
 	client, configured, _, _, _ := s.wimotekOAuthClient(r.Context(), r, "")
-	if configured {
-		logoutURL := client.BuildLogoutURL(r.Context(), base+"/")
-		if logoutURL != "" {
+	if configured && s.wimotekGatewayMisconfiguration(client, r) == "" {
+		logoutURL := client.BuildLogoutURL(r.Context(), loggedOutURL)
+		if logoutURL != "" && !wimotekoauth.IsSameHostURL(logoutURL, base) {
 			http.Redirect(w, r, logoutURL, http.StatusFound)
 			return
 		}
 	}
-	http.Redirect(w, r, "/", http.StatusFound)
+	http.Redirect(w, r, "/logged-out", http.StatusFound)
+}
+
+// handleLoggedOutPage serves a static signed-out page that NEVER auto-redirects (prevents logout redirect loops).
+func (s *Server) handleLoggedOutPage(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = io.WriteString(w, `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Signed Out · Wimotek CA</title>
+  <style>
+    body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#F8FAFC;color:#0F172A;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:24px;}
+    .card{max-width:420px;width:100%;background:#FFFFFF;border:1px solid #E2E8F0;border-radius:16px;padding:32px;box-shadow:0 1px 3px rgba(15,23,42,.06);text-align:center;}
+    h1{margin:0 0 8px;font-size:20px;font-weight:700;}
+    p{margin:0 0 24px;font-size:14px;color:#475569;line-height:1.5;}
+    .actions{display:flex;flex-direction:column;gap:10px;}
+    a.primary{display:inline-block;padding:11px 16px;border-radius:10px;background:#0F766E;color:#FFFFFF;text-decoration:none;font-size:14px;font-weight:600;}
+    a.primary:hover{background:#115E59;}
+    a.secondary{display:inline-block;padding:10px 16px;border-radius:10px;border:1px solid #CBD5E1;color:#334155;text-decoration:none;font-size:13px;font-weight:500;}
+    a.secondary:hover{background:#F1F5F9;}
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>Signed Out / 已退出登录</h1>
+    <p>Your Wimotek CA session has ended safely. You will not be automatically redirected.</p>
+    <div class="actions">
+      <a class="primary" href="/login">Sign In Again / 重新登录</a>
+      <a class="secondary" href="/?auth=local">Use Local Account / 使用本地账号登录</a>
+    </div>
+  </main>
+</body>
+</html>`)
+}
+
+// handleOAuthWebhookEvents handles instant revocation events (e.g. user.banned) signed with X-Wimotek-Signature-256.
+func (s *Server) handleOAuthWebhookEvents(w http.ResponseWriter, r *http.Request) {
+	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 256*1024))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "failed to read webhook body")
+		return
+	}
+	secret := envFirstNonEmpty("OAUTH_WEBHOOK_SECRET", "WIMOTEK_OAUTH_WEBHOOK_SECRET")
+	if secret == "" {
+		c, _, _, _, _ := s.wimotekOAuthClient(r.Context(), r, "")
+		secret = c.ClientSecret
+	}
+	if secret == "" {
+		writeErr(w, http.StatusServiceUnavailable, "OAuth webhook secret is not configured")
+		return
+	}
+	sigHeader := r.Header.Get("X-Wimotek-Signature-256")
+	if !wimotekoauth.VerifyWebhookSignature(bodyBytes, sigHeader, secret) {
+		writeErr(w, http.StatusUnauthorized, "invalid X-Wimotek-Signature-256 signature")
+		return
+	}
+
+	var evt struct {
+		Event string `json:"event"`
+		Type  string `json:"type"`
+		Sub   string `json:"sub"`
+		Email string `json:"email"`
+		Data  struct {
+			Sub    string `json:"sub"`
+			UserID string `json:"user_id"`
+			Email  string `json:"email"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(bodyBytes, &evt); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON webhook payload")
+		return
+	}
+	eventType := strings.ToLower(strings.TrimSpace(evt.Event))
+	if eventType == "" {
+		eventType = strings.ToLower(strings.TrimSpace(evt.Type))
+	}
+	if eventType != "user.banned" {
+		writeJSON(w, http.StatusOK, map[string]any{"received": true, "ignored": eventType})
+		return
+	}
+
+	sub := strings.TrimSpace(evt.Data.Sub)
+	if sub == "" {
+		sub = strings.TrimSpace(evt.Data.UserID)
+	}
+	if sub == "" {
+		sub = strings.TrimSpace(evt.Sub)
+	}
+	email := strings.ToLower(strings.TrimSpace(evt.Data.Email))
+	if email == "" {
+		email = strings.ToLower(strings.TrimSpace(evt.Email))
+	}
+
+	var targetUser *store.UserRecord
+	if sub != "" {
+		if uname, err := s.store.FindUsernameBySocialAccount(r.Context(), "wimotek", sub); err == nil && uname != "" {
+			targetUser, _ = s.store.GetUser(r.Context(), uname)
+		}
+	}
+	if targetUser == nil && email != "" {
+		if all, err := s.store.ListUsers(r.Context()); err == nil {
+			for i := range all {
+				if strings.EqualFold(strings.TrimSpace(all[i].Email), email) {
+					targetUser, _ = s.store.GetUser(r.Context(), all[i].Username)
+					break
+				}
+			}
+		}
+	}
+
+	if targetUser != nil {
+		now := time.Now().Unix()
+		targetUser.Enabled = false
+		targetUser.UpdatedAt = now
+		_ = s.store.UpsertUser(r.Context(), *targetUser)
+		_ = s.cache.Set(r.Context(), "oauth:revoked:"+targetUser.Username, []byte(fmt.Sprintf("%d", now)), 24*time.Hour)
+		_ = s.store.AppendAudit(r.Context(), store.AuditRecord{
+			ID:         store.GenerateRandomID(8),
+			Actor:      "oauth_webhook",
+			Action:     "oauth.webhook_user_banned",
+			ClientIP:   clientIP(r),
+			DetailJSON: fmt.Sprintf(`{"username":%q,"sub":%q}`, targetUser.Username, sub),
+			CreatedAt:  now,
+		})
+		writeJSON(w, http.StatusOK, map[string]any{"received": true, "revoked_user": targetUser.Username})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"received": true, "revoked_user": ""})
 }
 
 func (s *Server) handleOAuthCallbackByProvider(w http.ResponseWriter, r *http.Request) {
@@ -863,6 +1079,17 @@ func (s *Server) handleOAuthCallbackByProvider(w http.ResponseWriter, r *http.Re
 }
 
 func (s *Server) handleWimotekOAuthCallback(w http.ResponseWriter, r *http.Request) {
+	// Always clear transient OAuth PKCE cookies on response headers before writing any body
+	// (r.Cookie still reads incoming request headers normally).
+	secure := isRequestHTTPS(r)
+	sameSite := http.SameSiteLaxMode
+	if secure {
+		sameSite = http.SameSiteNoneMode
+	}
+	http.SetCookie(w, &http.Cookie{Name: "oauth_state", Value: "", Path: "/", HttpOnly: true, Secure: secure, SameSite: sameSite, MaxAge: -1})
+	http.SetCookie(w, &http.Cookie{Name: "oauth_verifier", Value: "", Path: "/", HttpOnly: true, Secure: secure, SameSite: sameSite, MaxAge: -1})
+	http.SetCookie(w, &http.Cookie{Name: "oauth_return_to", Value: "", Path: "/", HttpOnly: true, Secure: secure, SameSite: sameSite, MaxAge: -1})
+
 	client, configured, _, _, _ := s.wimotekOAuthClient(r.Context(), r, "")
 	if !configured {
 		writeOAuthPopupHTML(w, map[string]any{"type": "OAUTH_AUTH_ERROR", "error": "wimotek/OAuth is not configured"})
@@ -886,6 +1113,7 @@ func (s *Server) handleWimotekOAuthCallback(w http.ResponseWriter, r *http.Reque
 
 	var expectedState, verifier, bindActor string
 	mode := "login"
+	returnTo := "/"
 
 	if raw, hit, _ := s.cache.Get(r.Context(), "oauth:pkce:"+state); hit && len(raw) > 0 {
 		_ = s.cache.Del(r.Context(), "oauth:pkce:"+state)
@@ -900,6 +1128,9 @@ func (s *Server) handleWimotekOAuthCallback(w http.ResponseWriter, r *http.Reque
 			if saved["redirect_uri"] != "" {
 				client.RedirectURI = saved["redirect_uri"]
 			}
+			if saved["return_to"] != "" {
+				returnTo = wimotekoauth.SanitizeReturnTo(saved["return_to"])
+			}
 		}
 	} else {
 		sc, err1 := r.Cookie("oauth_state")
@@ -909,15 +1140,9 @@ func (s *Server) handleWimotekOAuthCallback(w http.ResponseWriter, r *http.Reque
 			verifier = vc.Value
 		}
 	}
-
-	// Clear transient cookies if present
-	secure := isRequestHTTPS(r)
-	sameSite := http.SameSiteLaxMode
-	if secure {
-		sameSite = http.SameSiteNoneMode
+	if rc, err := r.Cookie("oauth_return_to"); err == nil && strings.TrimSpace(rc.Value) != "" && returnTo == "/" {
+		returnTo = wimotekoauth.SanitizeReturnTo(rc.Value)
 	}
-	http.SetCookie(w, &http.Cookie{Name: "oauth_state", Value: "", Path: "/", HttpOnly: true, Secure: secure, SameSite: sameSite, MaxAge: -1})
-	http.SetCookie(w, &http.Cookie{Name: "oauth_verifier", Value: "", Path: "/", HttpOnly: true, Secure: secure, SameSite: sameSite, MaxAge: -1})
 
 	res, err := client.HandleCallback(r.Context(), code, state, expectedState, verifier)
 	if err != nil {
@@ -955,7 +1180,7 @@ func (s *Server) handleWimotekOAuthCallback(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	s.completeOAuthIdentity(w, r, mode, bindActor, oauthIdentity{
+	s.completeOAuthIdentity(w, r, mode, bindActor, returnTo, oauthIdentity{
 		Provider:      "wimotek",
 		ProviderID:    sub,
 		Email:         email,
@@ -1016,7 +1241,7 @@ func (s *Server) handleDirectOAuthCallback(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	s.completeOAuthIdentity(w, r, mode, bindActor, ident)
+	s.completeOAuthIdentity(w, r, mode, bindActor, "/", ident)
 }
 
 func formatOAuthNetError(stage string, err error) error {
@@ -1290,7 +1515,8 @@ func exchangeDirectOAuth(ctx context.Context, cfg resolvedDirectOAuth, code, red
 	return ident, errors.New("unsupported OAuth provider")
 }
 
-func (s *Server) completeOAuthIdentity(w http.ResponseWriter, r *http.Request, mode, bindActor string, ident oauthIdentity) {
+func (s *Server) completeOAuthIdentity(w http.ResponseWriter, r *http.Request, mode, bindActor, returnTo string, ident oauthIdentity) {
+	returnTo = wimotekoauth.SanitizeReturnTo(returnTo)
 	now := time.Now().Unix()
 	subHash := fmt.Sprintf("%x", sha256.Sum256([]byte(ident.Provider+":"+ident.ProviderID)))
 	legacyWimotekKey := ""
@@ -1437,32 +1663,64 @@ func (s *Server) completeOAuthIdentity(w http.ResponseWriter, r *http.Request, m
 	})
 
 	writeOAuthPopupHTML(w, map[string]any{
-		"type":     "OAUTH_AUTH_SUCCESS",
-		"mode":     mode,
-		"provider": ident.Provider,
-		"token":    token,
-		"username": userRec.Username,
-		"role":     userRec.Role,
-		"user":     userRec,
+		"type":      "OAUTH_AUTH_SUCCESS",
+		"mode":      mode,
+		"provider":  ident.Provider,
+		"token":     token,
+		"username":  userRec.Username,
+		"role":      userRec.Role,
+		"user":      userRec,
+		"return_to": returnTo,
 	})
 }
 
 func writeOAuthPopupHTML(w http.ResponseWriter, payload map[string]any) {
 	raw, _ := json.Marshal(payload)
 	safe := strings.ReplaceAll(string(raw), "<", `\u003c`)
+	isError := fmt.Sprintf("%v", payload["type"]) == "OAUTH_AUTH_ERROR"
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	if isError {
+		w.WriteHeader(http.StatusBadRequest)
+	}
 	_, _ = fmt.Fprintf(w, `<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><title>Wimotek CA OAuth</title></head>
-<body style="font-family:system-ui,sans-serif;padding:24px;color:#0f172a;background:#f8fafc;">
-<p>Authentication complete. Returning to Wimotek CA...</p>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Wimotek CA OAuth</title>
+  <style>
+    body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#F8FAFC;color:#0F172A;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:24px;}
+    .card{max-width:440px;width:100%%;background:#FFFFFF;border:1px solid #E2E8F0;border-radius:16px;padding:30px;box-shadow:0 1px 3px rgba(15,23,42,.06);}
+    h1{margin:0 0 8px;font-size:19px;font-weight:700;}
+    p{margin:0 0 18px;font-size:13.5px;color:#475569;line-height:1.55;word-break:break-word;}
+    .err{background:#FEF2F2;border:1px solid #FECACA;color:#991B1B;border-radius:10px;padding:12px 14px;font-size:13px;margin-bottom:20px;word-break:break-word;}
+    .actions{display:flex;flex-direction:column;gap:10px;}
+    a.primary{display:block;text-align:center;padding:10px 16px;border-radius:10px;background:#0F766E;color:#FFFFFF;text-decoration:none;font-size:14px;font-weight:600;}
+    a.primary:hover{background:#115E59;}
+    a.secondary{display:block;text-align:center;padding:10px 16px;border-radius:10px;border:1px solid #CBD5E1;color:#334155;text-decoration:none;font-size:13px;font-weight:500;}
+    a.secondary:hover{background:#F1F5F9;}
+  </style>
+</head>
+<body>
+  <main class="card" id="oauth-card">
+    <h1 id="oauth-title">Authentication complete</h1>
+    <p id="oauth-msg">Returning to Wimotek CA...</p>
+    <div id="oauth-err" class="err" style="display:none"></div>
+    <div id="oauth-actions" class="actions" style="display:none">
+      <a class="primary" href="/login">Sign In Again / 重新登录</a>
+      <a class="secondary" href="/?auth=local">Use Local Account / 使用本地账号登录</a>
+    </div>
+  </main>
 <script>
 (function(){
   var data = %s;
   if (window.opener) {
     window.opener.postMessage(data, window.location.origin);
     window.close();
-  } else if (data && data.mode === 'bind') {
+    return;
+  }
+  if (data && data.mode === 'bind') {
     if (data.type === 'OAUTH_AUTH_SUCCESS') {
       var prov = encodeURIComponent(String(data.provider || 'wimotek'));
       window.location.replace('/?oauth_linked=' + prov + '#oauth');
@@ -1470,12 +1728,20 @@ func writeOAuthPopupHTML(w http.ResponseWriter, payload map[string]any) {
       var bErr = encodeURIComponent(String((data && data.error) || 'oauth_bind_failed'));
       window.location.replace('/?oauth_bind_error=' + bErr + '#oauth');
     }
-  } else if (data && data.type === 'OAUTH_AUTH_SUCCESS') {
-    window.location.replace('/');
-  } else {
-    var msg = (data && data.error) ? encodeURIComponent(data.error) : 'oauth_failed';
-    window.location.replace('/?oauth_error=' + msg);
+    return;
   }
+  if (data && data.type === 'OAUTH_AUTH_SUCCESS') {
+    var target = (typeof data.return_to === 'string' && data.return_to.charAt(0) === '/' && data.return_to.indexOf('//') !== 0) ? data.return_to : '/';
+    window.location.replace(target);
+    return;
+  }
+  // Stay directly on callback error page with NO auto-redirect to prevent redirect loops
+  document.getElementById('oauth-title').textContent = 'Sign-In Failed / 登录验证失败';
+  document.getElementById('oauth-msg').textContent = 'OAuth callback verification failed. Automatic redirect has been paused to prevent a redirect loop.';
+  var errBox = document.getElementById('oauth-err');
+  errBox.textContent = (data && data.error) ? String(data.error) : 'OAuth authentication failed';
+  errBox.style.display = 'block';
+  document.getElementById('oauth-actions').style.display = 'flex';
 })();
 </script>
 </body></html>`, safe)

@@ -17,6 +17,7 @@ import (
 	"github.com/wimotek/ca/internal/i18n"
 	"github.com/wimotek/ca/internal/notify"
 	"github.com/wimotek/ca/internal/store"
+	"github.com/wimotek/ca/internal/wimotekoauth"
 )
 
 // ServerOptions configures HTTP server dependencies.
@@ -1070,6 +1071,11 @@ func (s *Server) requireSession(next func(http.ResponseWriter, *http.Request, *a
 			writeErr(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
+		if u, err := s.store.GetUser(r.Context(), sess.Username); err == nil && u != nil && !u.Enabled {
+			s.clearSessionCookie(w, r)
+			writeErr(w, http.StatusUnauthorized, "account disabled")
+			return
+		}
 		next(w, r, sess)
 	}
 }
@@ -1109,18 +1115,66 @@ func (s *Server) requireAuthOrProvisioner(next func(http.ResponseWriter, *http.R
 	}
 }
 
+func (s *Server) shouldDirectRedirectToOAuth(r *http.Request) bool {
+	if r.Method != http.MethodGet {
+		return false
+	}
+	if !strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html") {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest")), "iframe") {
+		return false
+	}
+	q := r.URL.Query()
+	if strings.EqualFold(q.Get("auth"), "local") ||
+		strings.EqualFold(q.Get("mode"), "local") ||
+		q.Get("oauth_error") != "" ||
+		q.Get("logged_out") == "1" {
+		return false
+	}
+	if needsSetup, err := s.auth.NeedsInitialSetup(r.Context()); err != nil || needsSetup {
+		return false
+	}
+	// Already authenticated with an active enabled session? Do not redirect.
+	if token, _ := extractSessionToken(r); token != "" {
+		if sess, err := s.auth.VerifySession(token); err == nil {
+			if u, uErr := s.store.GetUser(r.Context(), sess.Username); uErr != nil || u == nil || u.Enabled {
+				return false
+			}
+		}
+	}
+	client, configured, _, _, _ := s.wimotekOAuthClient(r.Context(), r, "")
+	if !configured || s.wimotekGatewayMisconfiguration(client, r) != "" {
+		return false
+	}
+	return true
+}
+
 func (s *Server) handleSPA() http.Handler {
 	fileServer := http.FileServer(http.FS(s.webFS))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		clean := strings.TrimPrefix(r.URL.Path, "/")
-		if clean == "" {
-			clean = "index.html"
+		isPageRoute := clean == "" || clean == "index.html"
+		if !isPageRoute {
+			if f, err := s.webFS.Open(clean); err == nil {
+				_ = f.Close()
+				fileServer.ServeHTTP(w, r)
+				return
+			}
+			isPageRoute = true
 		}
-		if f, err := s.webFS.Open(clean); err == nil {
-			_ = f.Close()
-			fileServer.ServeHTTP(w, r)
+
+		// Method A: unauthenticated browser navigation to protected SPA route redirects 302 directly to /login
+		if isPageRoute && s.shouldDirectRedirectToOAuth(r) {
+			returnTo := wimotekoauth.SanitizeReturnTo(r.URL.RequestURI())
+			target := "/login"
+			if returnTo != "/" {
+				target = "/login?returnTo=" + url.QueryEscape(returnTo)
+			}
+			http.Redirect(w, r, target, http.StatusFound)
 			return
 		}
+
 		data, err := fs.ReadFile(s.webFS, "index.html")
 		if err != nil {
 			http.NotFound(w, r)

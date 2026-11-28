@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ShieldCheck,
   Lock,
@@ -14,6 +14,7 @@ import {
   Mail,
   Layers,
   Webhook,
+  AlertTriangle,
 } from 'lucide-react';
 import {
   api,
@@ -44,6 +45,36 @@ function bufferToBase64Url(buf: ArrayBuffer): string {
   let bin = '';
   for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
   return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+const OAUTH_LOOP_GUARD_KEY = 'wimotek_oauth_auto_ts';
+const OAUTH_LOOP_WINDOW_MS = 10_000;
+
+function buildSafeLoginRedirectUrl(): string {
+  if (typeof window === 'undefined') return '/login';
+  const path = window.location.pathname || '/';
+  const lower = path.toLowerCase();
+  const excluded =
+    lower === '/login' ||
+    lower === '/logout' ||
+    lower === '/logged-out' ||
+    lower === '/callback' ||
+    lower === '/auth/callback' ||
+    lower.startsWith('/oauth/') ||
+    lower === '/oauth';
+  if (excluded || !path.startsWith('/') || path.startsWith('//') || path.startsWith('/\\')) {
+    return '/login';
+  }
+  const params = new URLSearchParams(window.location.search);
+  params.delete('auth');
+  params.delete('mode');
+  params.delete('oauth_error');
+  params.delete('logged_out');
+  const qs = params.toString();
+  const hash = window.location.hash || '';
+  const rel = `${path}${qs ? `?${qs}` : ''}${hash}`;
+  if (rel === '/') return '/login';
+  return `/login?returnTo=${encodeURIComponent(rel)}`;
 }
 
 interface AuthGateProps {
@@ -133,10 +164,46 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     if (typeof window === 'undefined') return false;
     const params = new URLSearchParams(window.location.search);
     const inIframe = window.self !== window.top;
-    return inIframe || Boolean(params.get('oauth_error')) || params.get('logged_out') === '1';
+    const isLoggedOutPage = window.location.pathname.replace(/\/+$/, '').toLowerCase() === '/logged-out';
+    return (
+      inIframe ||
+      isLoggedOutPage ||
+      params.get('auth') === 'local' ||
+      params.get('mode') === 'local' ||
+      Boolean(params.get('oauth_error')) ||
+      params.get('logged_out') === '1'
+    );
   });
   const [autoRedirecting, setAutoRedirecting] = useState(false);
   const [oauthProviders, setOauthProviders] = useState<OAuthProviderInfo[]>([]);
+  const redirectTimerRef = useRef<number | null>(null);
+  const autoRedirectCancelledRef = useRef(false);
+
+  const switchToLocalLogin = () => {
+    autoRedirectCancelledRef.current = true;
+    if (redirectTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(redirectTimerRef.current);
+      redirectTimerRef.current = null;
+    }
+    if (typeof window !== 'undefined') {
+      try {
+        window.stop();
+      } catch {
+        // ignore if unsupported
+      }
+      try {
+        window.sessionStorage.removeItem(OAUTH_LOOP_GUARD_KEY);
+      } catch {
+        // ignore storage errors
+      }
+      const nextUrl = `/?auth=local${window.location.hash || ''}`;
+      window.history.replaceState(null, '', nextUrl);
+    }
+    setAutoRedirecting(false);
+    setSkipAutoRedirect(true);
+    setUseLocalFallback(true);
+    setError('');
+  };
 
   // Registration + Email verification state
   const [regUsername, setRegUsername] = useState('');
@@ -188,6 +255,15 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         setPreviewMode(Boolean(st.preview_mode));
         if (st.oauth_providers) {
           setOauthProviders(st.oauth_providers);
+          const wMeta = st.oauth_providers.find((p) => p.provider === 'wimotek');
+          if (wMeta?.misconfigured) {
+            setSkipAutoRedirect(true);
+            setUseLocalFallback(true);
+            setError(
+              wMeta.misconfigured_reason ||
+                'wimotek/OAuth Gateway Issuer points to this CA server and would cause a redirect loop. Sign in with a local admin account to update OAuth settings.'
+            );
+          }
         }
         if (st.org_name) setOrgName(st.org_name);
         if (st.base_url) setBaseUrl(st.base_url);
@@ -220,6 +296,13 @@ export const AuthGate: React.FC<AuthGateProps> = ({
       return;
     }
     if (res.token && res.username) {
+      if (typeof window !== 'undefined') {
+        try {
+          window.sessionStorage.removeItem(OAUTH_LOOP_GUARD_KEY);
+        } catch {
+          // ignore
+        }
+      }
       onAuthenticated(res.token, res.username, isPreview, res.user);
     }
   };
@@ -430,10 +513,24 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     setError('');
     try {
       const inIframe = typeof window !== 'undefined' && window.self !== window.top;
-      if (provider === 'wimotek' && !inIframe) {
+      if (provider === 'wimotek') {
         const wMeta = oauthProviders.find((p) => p.provider === 'wimotek');
-        if (wMeta?.configured) {
-          window.location.href = '/login';
+        if (wMeta?.misconfigured) {
+          setError(
+            wMeta.misconfigured_reason ||
+              'wimotek/OAuth Gateway Issuer is misconfigured. Sign in with a local admin account to fix it.'
+          );
+          return;
+        }
+        if (typeof window !== 'undefined') {
+          try {
+            window.sessionStorage.removeItem(OAUTH_LOOP_GUARD_KEY);
+          } catch {
+            // ignore
+          }
+        }
+        if (!inIframe && wMeta?.configured) {
+          window.location.href = buildSafeLoginRedirectUrl();
           return;
         }
       }
@@ -551,28 +648,69 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   };
 
   const wimotekMeta = oauthProviders.find((p) => p.provider === 'wimotek');
-  const wimotekConfigured = Boolean(wimotekMeta?.configured);
+  const wimotekMisconfigured = Boolean(wimotekMeta?.misconfigured);
+  const wimotekConfigured = Boolean(wimotekMeta?.configured) && !wimotekMisconfigured;
   const showOAuthPrimary = wimotekConfigured && !useLocalFallback;
 
-  // When wimotek/OAuth is enabled in a standalone browser, redirect immediately to /login (no extra click)
+  // Method A: When wimotek/OAuth is enabled in a standalone browser, redirect directly to /login
+  // with returnTo preservation and a 10s redirect-loop circuit breaker.
   useEffect(() => {
     if (
       loadingStatus ||
       needsSetup ||
       !wimotekConfigured ||
+      wimotekMisconfigured ||
       useLocalFallback ||
       skipAutoRedirect ||
       justSignedOut ||
-      Boolean(error)
+      Boolean(error) ||
+      autoRedirectCancelledRef.current
     ) {
       return;
     }
+
+    if (typeof window !== 'undefined') {
+      try {
+        const lastAttemptRaw = window.sessionStorage.getItem(OAUTH_LOOP_GUARD_KEY);
+        const lastAttempt = lastAttemptRaw ? Number(lastAttemptRaw) : 0;
+        if (Number.isFinite(lastAttempt) && lastAttempt > 0 && Date.now() - lastAttempt < OAUTH_LOOP_WINDOW_MS) {
+          window.sessionStorage.removeItem(OAUTH_LOOP_GUARD_KEY);
+          setAutoRedirecting(false);
+          setSkipAutoRedirect(true);
+          setError(
+            'Automatic redirect to wimotek/OAuth was paused to prevent a redirect loop. Please verify OAuth Gateway settings or sign in locally.'
+          );
+          return;
+        }
+        window.sessionStorage.setItem(OAUTH_LOOP_GUARD_KEY, String(Date.now()));
+      } catch {
+        // ignore storage errors in restricted contexts
+      }
+    }
+
     setAutoRedirecting(true);
-    const timer = window.setTimeout(() => {
-      window.location.replace('/login');
-    }, 60);
-    return () => window.clearTimeout(timer);
-  }, [loadingStatus, needsSetup, wimotekConfigured, useLocalFallback, skipAutoRedirect, justSignedOut, error]);
+    const target = buildSafeLoginRedirectUrl();
+    redirectTimerRef.current = window.setTimeout(() => {
+      redirectTimerRef.current = null;
+      if (autoRedirectCancelledRef.current) return;
+      window.location.replace(target);
+    }, 80);
+    return () => {
+      if (redirectTimerRef.current !== null) {
+        window.clearTimeout(redirectTimerRef.current);
+        redirectTimerRef.current = null;
+      }
+    };
+  }, [
+    loadingStatus,
+    needsSetup,
+    wimotekConfigured,
+    wimotekMisconfigured,
+    useLocalFallback,
+    skipAutoRedirect,
+    justSignedOut,
+    error,
+  ]);
 
   const issuerHost = (() => {
     if (!wimotekMeta?.issuer) return '';
@@ -1271,12 +1409,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
               <div className="pt-4 border-t border-slate-200 text-center">
                 <button
                   type="button"
-                  onClick={() => {
-                    setAutoRedirecting(false);
-                    setSkipAutoRedirect(true);
-                    setUseLocalFallback(true);
-                    setError('');
-                  }}
+                  onClick={switchToLocalLogin}
                   className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-teal-700 transition-colors cursor-pointer"
                 >
                   <Lock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
@@ -1348,11 +1481,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
               <div className="pt-4 border-t border-slate-200 text-center">
                 <button
                   type="button"
-                  onClick={() => {
-                    setSkipAutoRedirect(true);
-                    setUseLocalFallback(true);
-                    setError('');
-                  }}
+                  onClick={switchToLocalLogin}
                   className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-teal-700 transition-colors cursor-pointer"
                 >
                   <Lock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
@@ -1363,11 +1492,48 @@ export const AuthGate: React.FC<AuthGateProps> = ({
           ) : (
             /* Classic Local Sign-In / Register View (default when OAuth is off, or fallback when OAuth is unavailable) */
             <div className="space-y-5">
+              {wimotekMisconfigured && (
+                <div
+                  role="alert"
+                  className="rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900 flex items-start gap-2.5"
+                >
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" aria-hidden="true" />
+                  <div className="space-y-0.5 leading-relaxed">
+                    <div className="font-semibold">wimotek/OAuth Gateway Misconfigured</div>
+                    <div>
+                      {wimotekMeta?.misconfigured_reason ||
+                        'OAuth Issuer points to this CA host. Sign in with a local admin account to update OAuth Gateway settings.'}
+                    </div>
+                  </div>
+                </div>
+              )}
+
               <div className="space-y-2">
                 {wimotekConfigured && (
                   <button
                     type="button"
                     onClick={() => {
+                      if (typeof window !== 'undefined') {
+                        try {
+                          window.sessionStorage.removeItem(OAUTH_LOOP_GUARD_KEY);
+                        } catch {
+                          // ignore
+                        }
+                        const inIframe = window.self !== window.top;
+                        if (!inIframe) {
+                          window.location.href = buildSafeLoginRedirectUrl();
+                          return;
+                        }
+                        const params = new URLSearchParams(window.location.search);
+                        params.delete('auth');
+                        params.delete('mode');
+                        const qs = params.toString();
+                        window.history.replaceState(
+                          null,
+                          '',
+                          `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`
+                        );
+                      }
                       setUseLocalFallback(false);
                       setError('');
                     }}
