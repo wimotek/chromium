@@ -14,6 +14,7 @@ import {
   Globe,
   Globe2,
   Link2,
+  Loader2,
   Lock,
   LogOut,
   Plug,
@@ -307,6 +308,9 @@ export default function App() {
   const [newCode, setNewCode] = useState<301 | 302 | 307>(302);
   const [newTtl, setNewTtl] = useState(300);
   const [linkMsg, setLinkMsg] = useState('');
+  const [creatingLink, setCreatingLink] = useState(false);
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [busyLinkId, setBusyLinkId] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [batchCode, setBatchCode] = useState<301 | 302 | 307>(301);
   const [batchTtl, setBatchTtl] = useState(300);
@@ -379,15 +383,16 @@ export default function App() {
   }, []);
 
   const loadWorkspace = useCallback(async () => {
+    const opts: RequestInit = { credentials: 'include', cache: 'no-store' };
     const requests = [
-      fetch('/api/links', { credentials: 'include' }),
-      fetch('/api/analytics', { credentials: 'include' }),
-      fetch('/api/interstitial', { credentials: 'include' }),
-      fetch('/api/settings', { credentials: 'include' }),
-      fetch('/api/domains', { credentials: 'include' }),
-      fetch('/api/apikeys', { credentials: 'include' }),
-      isAdmin ? fetch('/api/users', { credentials: 'include' }) : Promise.resolve(null),
-      isAdmin ? fetch('/api/audit-cron', { credentials: 'include' }) : Promise.resolve(null),
+      fetch('/api/links', opts),
+      fetch('/api/analytics', opts),
+      fetch('/api/interstitial', opts),
+      fetch('/api/settings', opts),
+      fetch('/api/domains', opts),
+      fetch('/api/apikeys', opts),
+      isAdmin ? fetch('/api/users', opts) : Promise.resolve(null),
+      isAdmin ? fetch('/api/audit-cron', opts) : Promise.resolve(null),
     ];
     const [lRes, aRes, iRes, sRes, dRes, kRes, uRes, acRes] = await Promise.all(requests);
     if (lRes && lRes.ok) {
@@ -433,8 +438,8 @@ export default function App() {
 
   useEffect(() => {
     Promise.all([
-      fetch('/api/setup/status').then((r) => r.json()).catch(() => null),
-      fetch('/api/auth/me', { credentials: 'include' }).then((r) => r.json()).catch(() => null),
+      fetch('/api/setup/status', { cache: 'no-store' }).then((r) => r.json()).catch(() => null),
+      fetch('/api/auth/me', { credentials: 'include', cache: 'no-store' }).then((r) => r.json()).catch(() => null),
     ]).then(([st, me]) => {
       if (st) setStatus(st);
       if (me?.authenticated && me.user) {
@@ -448,8 +453,8 @@ export default function App() {
     if (user) {
       loadWorkspace();
     } else if (status?.initialized && authChecked && !loggedOut) {
-      // Mode A: ONLY auto-redirect when OAuth is genuinely configured & enabled!
-      if (status.oauth_active && status.oauth_auto_redirect && !isLocalFallback) {
+      // Default behavior: auto-redirect to hosted OAuth login whenever OAuth is connected & enabled
+      if (status.oauth_active && !isLocalFallback) {
         const ret = encodeURIComponent(window.location.pathname + window.location.search);
         window.location.replace(`/login?returnTo=${ret}`);
         return;
@@ -564,74 +569,114 @@ export default function App() {
 
   async function handleCreateLink(e: FormEvent) {
     e.preventDefault();
+    if (creatingLink) return;
+    setCreatingLink(true);
     setLinkMsg('');
-    const res = await fetch('/api/links', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      credentials: 'include',
-      body: JSON.stringify({
-        targetUrl: newTarget,
-        domain: newDomain,
-        slug: newSlug.trim(),
-        title: newTitle.trim(),
-        redirectCode: isAdmin ? newCode : 302,
-        cacheTtlSeconds: isAdmin && newCode === 301 ? newTtl : 0,
-      }),
-    });
-    const body = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      setLinkMsg(body.error || '创建失败');
-      return;
+    try {
+      const res = await fetch('/api/links', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          targetUrl: newTarget,
+          domain: newDomain,
+          slug: newSlug.trim(),
+          title: newTitle.trim(),
+          redirectCode: isAdmin ? newCode : 302,
+          cacheTtlSeconds: isAdmin && newCode === 301 ? newTtl : 0,
+        }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setLinkMsg(body.error || '创建失败');
+        return;
+      }
+      setNewTarget('');
+      setNewSlug('');
+      setNewTitle('');
+      setLinkMsg(`已创建短链 /${body.slug} (HTTP ${body.redirectCode})`);
+      await loadWorkspace();
+    } finally {
+      setCreatingLink(false);
     }
-    setNewTarget('');
-    setNewSlug('');
-    setNewTitle('');
-    setLinkMsg(`已创建短链 /${body.slug} (HTTP ${body.redirectCode})`);
-    await loadWorkspace();
   }
 
   async function handleBatchRedirect() {
-    if (!isAdmin || selectedIds.length === 0) return;
-    const res = await fetch('/api/links/batch', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      credentials: 'include',
-      body: JSON.stringify({
-        ids: selectedIds,
-        action: 'set_redirect',
-        redirectCode: batchCode,
-        cacheTtlSeconds: batchCode === 301 ? batchTtl : 0,
-      }),
-    });
-    const body = await res.json().catch(() => ({}));
-    if (res.ok) {
-      setLinkMsg(`已批量更新 ${body.affected} 条短链为 HTTP ${batchCode}${batchCode === 301 ? ` (TTL ${batchTtl}s)` : ''}`);
-      setSelectedIds([]);
-      await loadWorkspace();
-    } else {
-      setLinkMsg(body.error || '批量操作失败');
+    if (!isAdmin || selectedIds.length === 0 || batchBusy) return;
+    setBatchBusy(true);
+    try {
+      const res = await fetch('/api/links/batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          ids: selectedIds,
+          action: 'set_redirect',
+          redirectCode: batchCode,
+          cacheTtlSeconds: batchCode === 301 ? batchTtl : 0,
+        }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (res.ok) {
+        setLinkMsg(`已批量更新 ${body.affected} 条短链为 HTTP ${batchCode}${batchCode === 301 ? ` (TTL ${batchTtl}s)` : ''}`);
+        setSelectedIds([]);
+        await loadWorkspace();
+      } else {
+        setLinkMsg(body.error || '批量操作失败');
+      }
+    } finally {
+      setBatchBusy(false);
     }
   }
 
   async function handleToggleLockLink(link: ShortLinkItem) {
-    const res = await fetch(`/api/links/${link.id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      credentials: 'include',
-      body: JSON.stringify({ isSystemProtected: !link.isSystemProtected }),
-    });
-    if (res.ok) {
-      await loadWorkspace();
+    if (busyLinkId === link.id) return;
+    const nextLocked = !link.isSystemProtected;
+    setBusyLinkId(link.id);
+    setLinkMsg('');
+    setLinks((prev) => prev.map((item) => (item.id === link.id ? { ...item, isSystemProtected: nextLocked } : item)));
+    try {
+      const res = await fetch(`/api/links/${link.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ isSystemProtected: nextLocked }),
+      });
+      if (res.ok) {
+        setLinkMsg(nextLocked ? `已锁定短链 /${link.slug}（防误删已开启）` : `已解锁短链 /${link.slug}，现在可正常删除`);
+        await loadWorkspace();
+      } else {
+        const b = await res.json().catch(() => ({}));
+        setLinks((prev) => prev.map((item) => (item.id === link.id ? { ...item, isSystemProtected: !nextLocked } : item)));
+        setLinkMsg(b.error || '切换锁定状态失败');
+      }
+    } catch {
+      setLinks((prev) => prev.map((item) => (item.id === link.id ? { ...item, isSystemProtected: !nextLocked } : item)));
+      setLinkMsg('网络异常，切换锁定状态失败');
+    } finally {
+      setBusyLinkId((cur) => (cur === link.id ? null : cur));
     }
   }
 
-  async function handleDeleteLink(id: string) {
-    const res = await fetch(`/api/links/${id}`, { method: 'DELETE', credentials: 'include' });
-    if (res.ok) {
-      await loadWorkspace();
-    } else {
-      const b = await res.json().catch(() => ({}));
-      setLinkMsg(b.error || '删除失败');
+  async function handleDeleteLink(link: ShortLinkItem) {
+    if (link.isSystemProtected || busyLinkId === link.id) return;
+    setBusyLinkId(link.id);
+    setLinkMsg('');
+    try {
+      const res = await fetch(`/api/links/${link.id}`, { method: 'DELETE', credentials: 'include' });
+      if (res.ok || res.status === 404) {
+        setLinks((prev) => prev.filter((item) => item.id !== link.id));
+        setSelectedIds((prev) => prev.filter((x) => x !== link.id));
+        setLinkMsg(res.ok ? `已删除短链 /${link.slug}` : `短链 /${link.slug} 已不存在，已刷新列表`);
+        void loadWorkspace();
+      } else {
+        const b = await res.json().catch(() => ({}));
+        setLinkMsg(b.error || '删除失败');
+      }
+    } catch {
+      setLinkMsg('网络异常，删除短链失败');
+    } finally {
+      setBusyLinkId((cur) => (cur === link.id ? null : cur));
     }
   }
 
@@ -677,7 +722,7 @@ export default function App() {
         oauthIssuerUrl: settings.oauthIssuerUrl,
         oauthClientId: settings.oauthClientId,
         oauthRedirectUri: settings.oauthRedirectUri,
-        oauthAutoRedirect: settings.oauthAutoRedirect,
+        oauthAutoRedirect: true,
       };
       if (oauthClientSecret.trim()) {
         payload.oauthClientSecret = oauthClientSecret.trim();
@@ -732,7 +777,7 @@ export default function App() {
     if (!settings || !isAdmin) return;
     setSettingsMsg('');
     const { oauthEnabled: _ignoreOAuthEnabled, ...restSettings } = settings;
-    const payload: Record<string, unknown> = { ...restSettings };
+    const payload: Record<string, unknown> = { ...restSettings, oauthAutoRedirect: true };
     if (oauthClientSecret.trim()) {
       payload.oauthClientSecret = oauthClientSecret.trim();
     }
@@ -1131,8 +1176,8 @@ export default function App() {
                     <option value={86400}>TTL 86400s</option>
                   </select>
                 )}
-                <button type="button" onClick={handleBatchRedirect} className="px-3 py-1 rounded bg-blue-600 text-white font-medium">
-                  批量应用跳转策略
+                <button type="button" disabled={batchBusy} onClick={handleBatchRedirect} className="px-3 py-1 rounded bg-blue-600 text-white font-medium disabled:opacity-60">
+                  {batchBusy ? '应用中...' : '批量应用跳转策略'}
                 </button>
               </div>
             )}
@@ -1202,25 +1247,32 @@ export default function App() {
                         </button>
                         <button
                           type="button"
+                          disabled={busyLinkId === l.id}
                           onClick={() => handleToggleLockLink(l)}
                           title={l.isSystemProtected ? '已锁定防删除，点击解锁' : '点击锁定防删除'}
                           aria-label={l.isSystemProtected ? `解锁 ${l.slug}` : `锁定 ${l.slug}`}
-                          className={`p-1.5 rounded-md ${
+                          className={`p-1.5 rounded-md disabled:opacity-50 ${
                             l.isSystemProtected
                               ? 'text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/40'
                               : 'text-slate-400 hover:text-amber-600'
                           }`}
                         >
-                          {l.isSystemProtected ? <Lock className="w-4 h-4" /> : <Unlock className="w-4 h-4" />}
+                          {busyLinkId === l.id ? (
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                          ) : l.isSystemProtected ? (
+                            <Lock className="w-4 h-4" />
+                          ) : (
+                            <Unlock className="w-4 h-4" />
+                          )}
                         </button>
                         <button
                           type="button"
-                          disabled={l.isSystemProtected}
-                          onClick={() => handleDeleteLink(l.id)}
+                          disabled={l.isSystemProtected || busyLinkId === l.id}
+                          onClick={() => handleDeleteLink(l)}
                           title={l.isSystemProtected ? '已锁定防删除，请先解锁' : '删除短链'}
                           className="p-1.5 text-slate-500 hover:text-red-600 disabled:opacity-30 disabled:cursor-not-allowed"
                         >
-                          <Trash2 className="w-4 h-4" />
+                          {busyLinkId === l.id ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4" />}
                         </button>
                       </td>
                     </tr>
@@ -1429,12 +1481,13 @@ export default function App() {
           </div>
         )}
 
-        {/* Settings: Root 301, wimotek/Oauth PKCE, Anti-Bot & Rate Limits */}
+        {/* Settings: Reorganized into 3 Clean Sections */}
         {activeTab === 'settings' && settings && (
-          <form onSubmit={handleSaveSettings} className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] p-5 space-y-5 text-xs">
-            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+          <form onSubmit={handleSaveSettings} className="space-y-6 text-xs">
+            {/* Unified Top Action Bar */}
+            <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] px-5 py-4 flex flex-wrap items-center justify-between gap-4">
               <div>
-                <h2 className="text-sm font-semibold">根路径 301 · wimotek/Oauth (PKCE S256) · 防机器人与限流</h2>
+                <h2 className="text-sm font-semibold">系统设置与 OAuth 集成</h2>
                 <p className="text-slate-500 mt-0.5">
                   OAuth 状态:{' '}
                   <strong className={settings.oauthEnabled ? 'text-emerald-600' : 'text-amber-600'}>
@@ -1445,171 +1498,239 @@ export default function App() {
                   · 已拦截异常请求: {settings.blockedRequestsCount}
                 </p>
               </div>
-              {isAdmin && (
-                <button type="submit" className="px-4 py-2 rounded-lg bg-blue-600 text-white font-medium">
-                  保存配置
-                </button>
-              )}
+              <div className="flex items-center gap-3">
+                {settingsMsg && <span className="text-emerald-600 font-medium">{settingsMsg}</span>}
+                {isAdmin && (
+                  <button type="submit" className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-medium whitespace-nowrap shrink-0">
+                    保存配置
+                  </button>
+                )}
+              </div>
             </div>
 
-            {/* Dedicated OAuth Connect / Disconnect Status Bar */}
-            <div
-              className={`p-3.5 rounded-lg border flex flex-wrap items-center justify-between gap-3 ${
-                settings.oauthEnabled
-                  ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/60 dark:bg-emerald-950/20'
-                  : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/50'
-              }`}
-            >
-              <div className="space-y-0.5 min-w-0">
-                <div className="font-semibold flex items-center gap-2">
-                  <span className={`inline-block w-2 h-2 rounded-full ${settings.oauthEnabled ? 'bg-emerald-500' : 'bg-slate-400'}`} />
-                  {settings.oauthEnabled ? 'wimotek/Oauth 已连接 · 启用状态' : 'wimotek/Oauth 未连接 · 未启用'}
+            {/* Section 1: System Basics & Root Path Routing */}
+            <section className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] p-5 space-y-4">
+              <div className="flex items-center gap-2 border-b border-slate-200 dark:border-slate-800 pb-3">
+                <Globe className="w-4 h-4 text-blue-600 shrink-0" />
+                <div>
+                  <h3 className="text-sm font-semibold">系统基础与路由设置</h3>
+                  <p className="text-slate-500">管理后台入口路径与站点根路径 `/` 的 301 跳转规则。</p>
                 </div>
-                <p className="text-slate-500">
-                  {settings.oauthEnabled
-                    ? `当前已连接 ${settings.oauthIssuerUrl} (Client ID: ${settings.oauthClientId})。`
-                    : '填写 Issuer URL、Client ID 与 Client Secret 后，点击右侧「连接 OAuth」校验通过才会启用。'}
-                </p>
-                {oauthConnectError && <p className="text-red-600 font-medium">{oauthConnectError}</p>}
-                {oauthConnectMsg && <p className="text-emerald-600 font-medium">{oauthConnectMsg}</p>}
               </div>
-              {isAdmin && (
-                <div className="flex items-center gap-2 shrink-0">
-                  {settings.oauthEnabled ? (
-                    <>
+
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/40 p-4 space-y-3">
+                <label className="flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    disabled={!isAdmin}
+                    checked={settings.rootRedirectEnabled}
+                    onChange={(e) => setSettings({ ...settings, rootRedirectEnabled: e.target.checked })}
+                    className="mt-0.5"
+                  />
+                  <span>
+                    <strong className="block text-slate-900 dark:text-slate-100">根路径 `/` 固定 HTTP 301 永久跳转</strong>
+                    <span className="block text-slate-500 mt-0.5">
+                      {settings.rootRedirectEnabled
+                        ? `已启用：访问 / 固定返回 HTTP 301 至下方目标网址（管理后台请通过 ${settings.adminPath || '/admin'} 进入）。`
+                        : '未启用：访问 `/` 将展示默认入口页；勾选后可配置 301 跳转目标网址。'}
+                    </span>
+                  </span>
+                </label>
+
+                {settings.rootRedirectEnabled && (
+                  <label className="block space-y-1 pl-6 pt-1">
+                    <span className="text-slate-600 dark:text-slate-400 font-medium">根路径 `/` 301 跳转目标网址</span>
+                    <input
+                      type="url"
+                      required
+                      disabled={!isAdmin}
+                      value={settings.rootRedirectUrl}
+                      onChange={(e) => setSettings({ ...settings, rootRedirectUrl: e.target.value })}
+                      placeholder="https://wimotek.com"
+                      className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                    />
+                  </label>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <label className="space-y-1">
+                  <span className="text-slate-600 dark:text-slate-400">自定义管理后台入口路径</span>
+                  <input
+                    disabled={!isAdmin}
+                    value={settings.adminPath}
+                    onChange={(e) => setSettings({ ...settings, adminPath: e.target.value })}
+                    placeholder="/admin"
+                    className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                  />
+                </label>
+              </div>
+            </section>
+
+            {/* Section 2: wimotek/Oauth Unified Authentication */}
+            <section className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] p-5 space-y-4">
+              <div className="flex items-center gap-2 border-b border-slate-200 dark:border-slate-800 pb-3">
+                <Lock className="w-4 h-4 text-blue-600 shrink-0" />
+                <div>
+                  <h3 className="text-sm font-semibold">wimotek/Oauth 统一身份认证 (OIDC PKCE S256)</h3>
+                  <p className="text-slate-500">配置 OIDC 参数后，点击「连接 OAuth」校验通过才会启用。</p>
+                </div>
+              </div>
+
+              {/* Dedicated OAuth Connect / Disconnect Status Bar */}
+              <div
+                className={`p-3.5 rounded-lg border flex flex-wrap items-center justify-between gap-3 ${
+                  settings.oauthEnabled
+                    ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/60 dark:bg-emerald-950/20'
+                    : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/50'
+                }`}
+              >
+                <div className="space-y-0.5 min-w-0">
+                  <div className="font-semibold flex items-center gap-2">
+                    <span className={`inline-block w-2 h-2 rounded-full ${settings.oauthEnabled ? 'bg-emerald-500' : 'bg-slate-400'}`} />
+                    {settings.oauthEnabled ? 'wimotek/Oauth 已连接 · 启用状态' : 'wimotek/Oauth 未连接 · 未启用'}
+                  </div>
+                  <p className="text-slate-500">
+                    {settings.oauthEnabled
+                      ? `当前已连接 ${settings.oauthIssuerUrl} (Client ID: ${settings.oauthClientId})。`
+                      : '填写 Issuer URL、Client ID、Client Secret 与 Callback 回调地址后，点击右侧「连接 OAuth」校验通过才会启用。'}
+                  </p>
+                  {oauthConnectError && <p className="text-red-600 font-medium">{oauthConnectError}</p>}
+                  {oauthConnectMsg && <p className="text-emerald-600 font-medium">{oauthConnectMsg}</p>}
+                </div>
+                {isAdmin && (
+                  <div className="flex items-center gap-2 shrink-0">
+                    {settings.oauthEnabled ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={oauthConnecting}
+                          onClick={handleConnectOAuth}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-medium"
+                        >
+                          <Plug className="w-3.5 h-3.5" />
+                          {oauthConnecting ? '校验中...' : '重新连接'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={oauthConnecting}
+                          onClick={handleDisconnectOAuth}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-red-300 dark:border-red-900/70 bg-white dark:bg-slate-900 text-red-600 font-medium"
+                        >
+                          <Unplug className="w-3.5 h-3.5" />
+                          断开连接
+                        </button>
+                      </>
+                    ) : (
                       <button
                         type="button"
                         disabled={oauthConnecting}
                         onClick={handleConnectOAuth}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-medium"
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-medium"
                       >
                         <Plug className="w-3.5 h-3.5" />
-                        {oauthConnecting ? '校验中...' : '重新连接'}
+                        {oauthConnecting ? '正在连接...' : '连接 OAuth'}
                       </button>
-                      <button
-                        type="button"
-                        disabled={oauthConnecting}
-                        onClick={handleDisconnectOAuth}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-red-300 dark:border-red-900/70 bg-white dark:bg-slate-900 text-red-600 font-medium"
-                      >
-                        <Unplug className="w-3.5 h-3.5" />
-                        断开连接
-                      </button>
-                    </>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={oauthConnecting}
-                      onClick={handleConnectOAuth}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-medium"
-                    >
-                      <Plug className="w-3.5 h-3.5" />
-                      {oauthConnecting ? '正在连接...' : '连接 OAuth'}
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <label className="flex items-start gap-2.5 p-3 rounded-lg border border-slate-200 dark:border-slate-800">
-                <input type="checkbox" disabled={!isAdmin} checked={settings.rootRedirectEnabled} onChange={(e) => setSettings({ ...settings, rootRedirectEnabled: e.target.checked })} />
-                <span>
-                  <strong>根路径 `/` 固定 HTTP 301 永久跳转</strong>
-                  <span className="block text-slate-500 mt-0.5">开启后访问 `/` 固定返回 HTTP 301 至目标官网（管理后台请通过 {settings.adminPath} 进入）。</span>
-                </span>
-              </label>
-
-              <label className="space-y-1">
-                <span>根路径 `/` 301 跳转目标 URL</span>
-                <input disabled={!isAdmin} value={settings.rootRedirectUrl} onChange={(e) => setSettings({ ...settings, rootRedirectUrl: e.target.value })} className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent" />
-              </label>
-
-              <label className="space-y-1">
-                <span>自定义管理后台入口路径</span>
-                <input disabled={!isAdmin} value={settings.adminPath} onChange={(e) => setSettings({ ...settings, adminPath: e.target.value })} placeholder="/admin" className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent" />
-              </label>
-
-              <label className="flex items-start gap-2.5 p-3 rounded-lg border border-slate-200 dark:border-slate-800">
-                <input type="checkbox" disabled={!isAdmin} checked={settings.oauthAutoRedirect} onChange={(e) => setSettings({ ...settings, oauthAutoRedirect: e.target.checked })} />
-                <span>
-                  <strong>方式 A：已连接 OAuth 时未登录直跳托管登录页</strong>
-                  <span className="block text-slate-500 mt-0.5">退出后停留 /logged-out 防循环；应急本地登录请访问 /?local=1。</span>
-                </span>
-              </label>
-
-              <label className="space-y-1">
-                <span>OIDC Issuer URL</span>
-                <input disabled={!isAdmin} value={settings.oauthIssuerUrl} onChange={(e) => setSettings({ ...settings, oauthIssuerUrl: e.target.value })} className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent" />
-              </label>
-              <label className="space-y-1">
-                <span>OIDC Client ID</span>
-                <input disabled={!isAdmin} value={settings.oauthClientId} onChange={(e) => setSettings({ ...settings, oauthClientId: e.target.value })} className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent" />
-              </label>
-
-              <div className="space-y-1">
-                <label htmlFor="prod-oauth-secret" className="block">OAuth Client Secret（留空保持已配置密钥不变）</label>
-                <div className="relative">
-                  <input
-                    id="prod-oauth-secret"
-                    type={showClientSecret ? 'text' : 'password'}
-                    autoComplete="new-password"
-                    disabled={!isAdmin}
-                    value={oauthClientSecret}
-                    onChange={(e) => setOauthClientSecret(e.target.value)}
-                    placeholder={settings.oauthConfigured ? `已配置 (${settings.oauthSecretHint || '••••'})，输入新密钥可覆盖` : '输入 OAuth Client Secret'}
-                    className="w-full px-3 py-2 pr-9 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowClientSecret((v) => !v)}
-                    aria-label={showClientSecret ? '隐藏 Client Secret' : '显示 Client Secret'}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
-                  >
-                    {showClientSecret ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
+                    )}
+                  </div>
+                )}
               </div>
 
-              <label className="space-y-1">
-                <span>防机器人校验模式</span>
-                <select disabled={!isAdmin} value={settings.antiBotMode} onChange={(e) => setSettings({ ...settings, antiBotMode: e.target.value as SettingsState['antiBotMode'] })} className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent">
-                  <option value="builtin">内置防AI验证（矢量扭曲图形 + SHA-256 算力 + 失败触发滑块 + IP绑定）</option>
-                  <option value="turnstile">Cloudflare Turnstile</option>
-                  <option value="off">仅 IP 限流</option>
-                </select>
-              </label>
-            </div>
+              {/* Core OAuth Fields (Callback placed directly outside Advanced) */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <label className="space-y-1">
+                  <span className="text-slate-600 dark:text-slate-400">OIDC Issuer URL</span>
+                  <input
+                    disabled={!isAdmin}
+                    value={settings.oauthIssuerUrl}
+                    onChange={(e) => setSettings({ ...settings, oauthIssuerUrl: e.target.value })}
+                    className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                  />
+                </label>
 
-            {/* Collapsible Advanced OAuth Section (Hidden by Default) */}
-            <div className="rounded-lg border border-slate-200 dark:border-slate-800 overflow-hidden">
-              <button
-                type="button"
-                onClick={() => setShowOAuthAdvanced((v) => !v)}
-                aria-expanded={showOAuthAdvanced}
-                className="w-full px-4 py-2.5 bg-slate-50 dark:bg-slate-900/50 hover:bg-slate-100 dark:hover:bg-slate-800/60 flex items-center justify-between gap-2 text-left"
-              >
-                <span className="inline-flex items-center gap-2 font-semibold text-slate-800 dark:text-slate-200">
-                  {showOAuthAdvanced ? <ChevronDown className="w-4 h-4 text-slate-500" /> : <ChevronRight className="w-4 h-4 text-slate-500" />}
-                  <SlidersHorizontal className="w-3.5 h-3.5 text-blue-600" />
-                  高级配置 (Advanced · Redirect URI / Discovery / Webhook)
-                </span>
-                <span className="text-[11px] text-slate-500">反代或检测域名不一致时展开修改</span>
-              </button>
+                <label className="space-y-1">
+                  <span className="text-slate-600 dark:text-slate-400">OIDC Client ID (PKCE S256)</span>
+                  <input
+                    disabled={!isAdmin}
+                    value={settings.oauthClientId}
+                    onChange={(e) => setSettings({ ...settings, oauthClientId: e.target.value })}
+                    className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                  />
+                </label>
 
-              {showOAuthAdvanced && (
-                <div className="p-4 space-y-4 border-t border-slate-200 dark:border-slate-800">
-                  <p className="text-[11px] text-slate-500">
-                    仅当站点部署在反向代理后或自动检测的回调域名与认证中心登记不一致时，才需要手动覆盖 Redirect URI 或查看 OIDC 端点。
-                  </p>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    <label className="space-y-1">
-                      <span>OAuth Redirect URI (Callback 覆写)</span>
-                      <input disabled={!isAdmin} value={settings.oauthRedirectUri} onChange={(e) => setSettings({ ...settings, oauthRedirectUri: e.target.value })} className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent" />
-                    </label>
-                    <div className="space-y-1">
-                      <label htmlFor="prod-webhook-secret" className="block">Webhook Signing Secret（可选）</label>
-                      <div className="relative">
+                <div className="space-y-1">
+                  <label htmlFor="prod-oauth-secret" className="text-slate-600 dark:text-slate-400 block">
+                    OAuth Client Secret（留空保持已配置密钥不变）
+                  </label>
+                  <div className="relative">
+                    <input
+                      id="prod-oauth-secret"
+                      type={showClientSecret ? 'text' : 'password'}
+                      autoComplete="new-password"
+                      disabled={!isAdmin}
+                      value={oauthClientSecret}
+                      onChange={(e) => setOauthClientSecret(e.target.value)}
+                      placeholder={settings.oauthConfigured ? `已配置 (${settings.oauthSecretHint || '••••'})，输入新密钥可覆盖` : '输入 OAuth Client Secret'}
+                      className="w-full px-3 py-2 pr-9 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowClientSecret((v) => !v)}
+                      aria-label={showClientSecret ? '隐藏 Client Secret' : '显示 Client Secret'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                    >
+                      {showClientSecret ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                <label className="space-y-1">
+                  <span className="text-slate-600 dark:text-slate-400">OAuth Callback URL (Redirect URI)</span>
+                  <input
+                    disabled={!isAdmin}
+                    value={settings.oauthRedirectUri}
+                    onChange={(e) => setSettings({ ...settings, oauthRedirectUri: e.target.value })}
+                    placeholder="https://u.wimotek.com/auth/callback"
+                    className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                  />
+                </label>
+              </div>
+
+              {/* Collapsible Advanced OAuth Section (Hidden by Default) */}
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setShowOAuthAdvanced((v) => !v)}
+                  aria-expanded={showOAuthAdvanced}
+                  className="w-full px-4 py-2.5 bg-slate-50 dark:bg-slate-900/50 hover:bg-slate-100 dark:hover:bg-slate-800/60 flex items-center justify-between gap-2 text-left"
+                >
+                  <span className="inline-flex items-center gap-2 font-semibold text-slate-800 dark:text-slate-200">
+                    {showOAuthAdvanced ? <ChevronDown className="w-4 h-4 text-slate-500" /> : <ChevronRight className="w-4 h-4 text-slate-500" />}
+                    <SlidersHorizontal className="w-3.5 h-3.5 text-blue-600" />
+                    高级配置 (Advanced · Discovery 端点 / 封禁事件 Webhook)
+                  </span>
+                  <span className="text-[11px] text-slate-500">可选高级能力，默认折叠</span>
+                </button>
+
+                {showOAuthAdvanced && (
+                  <div className="p-4 space-y-4 border-t border-slate-200 dark:border-slate-800">
+                    <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 grid grid-cols-1 md:grid-cols-2 gap-1.5 text-[11px] font-mono text-slate-600 dark:text-slate-300">
+                      <div>Discovery: {settings.oauthIssuerUrl.replace(/\/+$/, '')}/.well-known/openid-configuration</div>
+                      <div>JWKS (RS256): {settings.oauthIssuerUrl.replace(/\/+$/, '')}/.well-known/jwks.json</div>
+                      <div>Authorize: {settings.oauthIssuerUrl.replace(/\/+$/, '')}/oauth/authorize</div>
+                      <div>Token: {settings.oauthIssuerUrl.replace(/\/+$/, '')}/oauth/token</div>
+                      <div>Userinfo: {settings.oauthIssuerUrl.replace(/\/+$/, '')}/oauth/userinfo</div>
+                      <div>Event Webhook: POST /webhooks/oauth-events</div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label htmlFor="prod-webhook-secret" className="block font-medium text-slate-700 dark:text-slate-300">
+                        OAuth 封禁同步 Webhook 签名密钥（可选）
+                      </label>
+                      <p className="text-[11px] text-slate-500">
+                        用途：校验 wimotek/Oauth 认证中心主动推送给本服务的用户封禁通知（POST /webhooks/oauth-events 的 user.banned 事件，请求头 X-Wimotek-Signature-256），以便立即踢下线。未启用 Webhook 推送时留空即可（留空默认复用 Client Secret）。
+                      </p>
+                      <div className="relative max-w-xl">
                         <input
                           id="prod-webhook-secret"
                           type={showWebhookSecret ? 'text' : 'password'}
@@ -1617,7 +1738,7 @@ export default function App() {
                           disabled={!isAdmin}
                           value={oauthWebhookSecret}
                           onChange={(e) => setOauthWebhookSecret(e.target.value)}
-                          placeholder={settings.oauthWebhookSecretConfigured ? '已配置 Webhook Secret，留空保持不变' : '留空默认复用 Client Secret'}
+                          placeholder={settings.oauthWebhookSecretConfigured ? '已配置签名密钥，留空保持不变' : '可选：留空默认复用 Client Secret'}
                           className="w-full px-3 py-2 pr-9 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
                         />
                         <button
@@ -1631,34 +1752,91 @@ export default function App() {
                       </div>
                     </div>
                   </div>
-                  <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 grid grid-cols-1 md:grid-cols-2 gap-1.5 text-[11px] font-mono text-slate-600 dark:text-slate-300">
-                    <div>Discovery: {settings.oauthIssuerUrl.replace(/\/+$/, '')}/.well-known/openid-configuration</div>
-                    <div>JWKS (RS256): {settings.oauthIssuerUrl.replace(/\/+$/, '')}/.well-known/jwks.json</div>
-                    <div>Authorize: {settings.oauthIssuerUrl.replace(/\/+$/, '')}/oauth/authorize</div>
-                    <div>Token: {settings.oauthIssuerUrl.replace(/\/+$/, '')}/oauth/token</div>
-                    <div>Userinfo: {settings.oauthIssuerUrl.replace(/\/+$/, '')}/oauth/userinfo</div>
-                    <div>Webhook: POST /webhooks/oauth-events</div>
+                )}
+              </div>
+            </section>
+
+            {/* Section 3: Anti-Bot Verification & Rate-Limit Protection */}
+            <section className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 pb-3">
+                <div className="flex items-center gap-2">
+                  <ShieldCheck className="w-4 h-4 text-blue-600 shrink-0" />
+                  <div>
+                    <h3 className="text-sm font-semibold">防机器人与防刷限流保护</h3>
+                    <p className="text-slate-500">统一配置本地登录防机器人校验模式与防爆破 / 短链防刷阈值。</p>
                   </div>
                 </div>
-              )}
-            </div>
+                <span className="font-mono text-slate-500">已拦截异常请求: {settings.blockedRequestsCount}</span>
+              </div>
 
-            <div className="grid grid-cols-3 gap-3">
-              <label className="space-y-1">
-                <span>登录最大失败次数</span>
-                <input type="number" min={3} max={50} disabled={!isAdmin} value={settings.loginRateLimitMax} onChange={(e) => setSettings({ ...settings, loginRateLimitMax: Number(e.target.value) })} className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent" />
-              </label>
-              <label className="space-y-1">
-                <span>登录封禁窗口 (分)</span>
-                <input type="number" min={1} max={120} disabled={!isAdmin} value={settings.loginRateLimitWindowMin} onChange={(e) => setSettings({ ...settings, loginRateLimitWindowMin: Number(e.target.value) })} className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent" />
-              </label>
-              <label className="space-y-1">
-                <span>短链防刷限流 (次/分/IP)</span>
-                <input type="number" min={10} max={10000} disabled={!isAdmin} value={settings.redirectRateLimitPerMin} onChange={(e) => setSettings({ ...settings, redirectRateLimitPerMin: Number(e.target.value) })} className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent" />
-              </label>
-            </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <label className="space-y-1">
+                  <span className="text-slate-600 dark:text-slate-400">防机器人校验模式</span>
+                  <select
+                    disabled={!isAdmin}
+                    value={settings.antiBotMode}
+                    onChange={(e) => setSettings({ ...settings, antiBotMode: e.target.value as SettingsState['antiBotMode'] })}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                  >
+                    <option value="builtin">内置防AI验证（矢量扭曲图形 + SHA-256 算力 + 失败触发滑块 + IP绑定）</option>
+                    <option value="turnstile">Cloudflare Turnstile</option>
+                    <option value="off">仅 IP 限流</option>
+                  </select>
+                </label>
 
-            {settingsMsg && <p className="text-emerald-600">{settingsMsg}</p>}
+                {settings.antiBotMode === 'turnstile' && (
+                  <label className="space-y-1">
+                    <span className="text-slate-600 dark:text-slate-400">Cloudflare Turnstile Site Key</span>
+                    <input
+                      disabled={!isAdmin}
+                      value={settings.turnstileSiteKey || ''}
+                      onChange={(e) => setSettings({ ...settings, turnstileSiteKey: e.target.value })}
+                      placeholder="0x4AAAAAAA..."
+                      className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                    />
+                  </label>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <label className="space-y-1">
+                  <span className="text-slate-600 dark:text-slate-400">登录最大失败次数</span>
+                  <input
+                    type="number"
+                    min={3}
+                    max={50}
+                    disabled={!isAdmin}
+                    value={settings.loginRateLimitMax}
+                    onChange={(e) => setSettings({ ...settings, loginRateLimitMax: Number(e.target.value) })}
+                    className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-slate-600 dark:text-slate-400">登录封禁窗口 (分)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={120}
+                    disabled={!isAdmin}
+                    value={settings.loginRateLimitWindowMin}
+                    onChange={(e) => setSettings({ ...settings, loginRateLimitWindowMin: Number(e.target.value) })}
+                    className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-slate-600 dark:text-slate-400">短链防刷限流 (次/分/IP)</span>
+                  <input
+                    type="number"
+                    min={10}
+                    max={10000}
+                    disabled={!isAdmin}
+                    value={settings.redirectRateLimitPerMin}
+                    onChange={(e) => setSettings({ ...settings, redirectRateLimitPerMin: Number(e.target.value) })}
+                    className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                  />
+                </label>
+              </div>
+            </section>
           </form>
         )}
       </main>

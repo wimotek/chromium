@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/wimotek/url/internal/audit"
 	"github.com/wimotek/url/internal/cache"
@@ -50,12 +51,26 @@ func (s *Server) authenticateRequest(r *http.Request) (actor string, ok bool) {
 		if rawKey != "" {
 			sum := sha256.Sum256([]byte(rawKey))
 			keyHash := hex.EncodeToString(sum[:])
-			var keyID, keyName string
+			var keyID, keyName, scopesCSV string
+			var expiresAt sql.NullTime
 			err := conn.QueryRow(
-				`SELECT id, name FROM api_keys WHERE key_hash = ? AND revoked = FALSE LIMIT 1`,
+				`SELECT id, name, scopes, expires_at FROM api_keys WHERE key_hash = ? AND revoked = FALSE LIMIT 1`,
 				keyHash,
-			).Scan(&keyID, &keyName)
+			).Scan(&keyID, &keyName, &scopesCSV, &expiresAt)
 			if err == nil {
+				if expiresAt.Valid && time.Now().UTC().After(expiresAt.Time.UTC()) {
+					return "", false
+				}
+				hasMCP := false
+				for _, sc := range strings.Split(scopesCSV, ",") {
+					if strings.TrimSpace(sc) == "mcp:invoke" {
+						hasMCP = true
+						break
+					}
+				}
+				if !hasMCP {
+					return "", false
+				}
 				go func(id string) {
 					_ = s.store.WithWriteLock(func(c *sql.DB) error {
 						_, e := c.Exec(`UPDATE api_keys SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?`, id)

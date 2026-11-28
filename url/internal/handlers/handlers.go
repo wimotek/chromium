@@ -1016,7 +1016,7 @@ func NewRouter(d Deps) http.Handler {
 			writeJSON(w, http.StatusOK, map[string]any{"updated": true, "isSystemProtected": protected, "redirectCode": curCode, "cacheTtlSeconds": curTTL})
 
 		case http.MethodDelete:
-			if protected || strings.EqualFold("/"+slug, d.Config.Get().AdminPath) {
+			if protected {
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": "该短链已开启防删除锁定，请先解锁后再删除"})
 				return
 			}
@@ -1228,10 +1228,8 @@ func NewRouter(d Deps) http.Handler {
 			if req.RootRedirectURL != nil && isSafeHTTPURL(*req.RootRedirectURL) {
 				cfg.RootRedirectURL = strings.TrimSpace(*req.RootRedirectURL)
 			}
-			// Note: OAuth is ONLY enabled via explicit POST /api/oauth/connect
-			if req.OAuthAutoRedirect != nil {
-				cfg.OAuth.AutoRedirect = *req.OAuthAutoRedirect
-			}
+			// Note: OAuth is ONLY enabled via explicit POST /api/oauth/connect; auto-redirect is always enabled by default
+			cfg.OAuth.AutoRedirect = true
 			if req.OAuthIssuerURL != nil && isSafeHTTPURL(*req.OAuthIssuerURL) {
 				cfg.OAuth.IssuerURL = strings.TrimRight(strings.TrimSpace(*req.OAuthIssuerURL), "/")
 			}
@@ -1356,9 +1354,7 @@ func NewRouter(d Deps) http.Handler {
 		if req.OAuthRedirectURI != nil && isSafeHTTPURL(*req.OAuthRedirectURI) {
 			cfg.OAuth.RedirectURI = strings.TrimSpace(*req.OAuthRedirectURI)
 		}
-		if req.OAuthAutoRedirect != nil {
-			cfg.OAuth.AutoRedirect = *req.OAuthAutoRedirect
-		}
+		cfg.OAuth.AutoRedirect = true
 		cfg.OAuth.Enabled = true
 
 		if err := d.Config.Save(cfg); err != nil {
@@ -1784,8 +1780,12 @@ func NewRouter(d Deps) http.Handler {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
 				return
 			}
-			if targetRole == "super_admin" && req.Status != nil && *req.Status != "active" {
-				writeJSON(w, http.StatusForbidden, map[string]string{"error": "不能停用超级管理员账号"})
+			if req.Password != nil && *req.Password != "" && len(*req.Password) < 8 {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "新密码长度不能少于 8 位"})
+				return
+			}
+			if (targetRole == "super_admin" || id == u.ID) && req.Status != nil && *req.Status != "active" {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "不能停用超级管理员或当前登录账号"})
 				return
 			}
 			if req.Role != nil && targetRole != "super_admin" && (*req.Role == "admin" || *req.Role == "member") {
@@ -1845,9 +1845,9 @@ func NewRouter(d Deps) http.Handler {
 			var rows *sql.Rows
 			var err error
 			if isAdminRole(u.Role) {
-				rows, err = conn.Query(`SELECT id, name, key_prefix, scopes, revoked, last_used_at, created_at FROM api_keys ORDER BY created_at DESC`)
+				rows, err = conn.Query(`SELECT id, name, key_prefix, scopes, revoked, expires_at, last_used_at, created_at FROM api_keys ORDER BY created_at DESC`)
 			} else {
-				rows, err = conn.Query(`SELECT id, name, key_prefix, scopes, revoked, last_used_at, created_at FROM api_keys WHERE user_id = ? ORDER BY created_at DESC`, u.ID)
+				rows, err = conn.Query(`SELECT id, name, key_prefix, scopes, revoked, expires_at, last_used_at, created_at FROM api_keys WHERE user_id = ? ORDER BY created_at DESC`, u.ID)
 			}
 			if err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -1858,12 +1858,17 @@ func NewRouter(d Deps) http.Handler {
 			for rows.Next() {
 				var id, name, prefix, scopesCSV string
 				var revoked bool
+				var expiresAt sql.NullTime
 				var lastUsed sql.NullTime
 				var createdAt time.Time
-				if rows.Scan(&id, &name, &prefix, &scopesCSV, &revoked, &lastUsed, &createdAt) == nil {
+				if rows.Scan(&id, &name, &prefix, &scopesCSV, &revoked, &expiresAt, &lastUsed, &createdAt) == nil {
 					var lastStr any = nil
 					if lastUsed.Valid {
 						lastStr = lastUsed.Time.UTC().Format(time.RFC3339)
+					}
+					var expStr any = nil
+					if expiresAt.Valid {
+						expStr = expiresAt.Time.UTC().Format(time.RFC3339)
 					}
 					scopes := make([]string, 0)
 					for _, sc := range strings.Split(scopesCSV, ",") {
@@ -1877,6 +1882,7 @@ func NewRouter(d Deps) http.Handler {
 						"prefix":     prefix,
 						"scopes":     scopes,
 						"revoked":    revoked,
+						"expiresAt":  expStr,
 						"lastUsedAt": lastStr,
 						"createdAt":  createdAt.UTC().Format(time.RFC3339),
 					})
@@ -1886,8 +1892,9 @@ func NewRouter(d Deps) http.Handler {
 
 		case http.MethodPost:
 			var req struct {
-				Name   string   `json:"name"`
-				Scopes []string `json:"scopes"`
+				Name      string   `json:"name"`
+				Scopes    []string `json:"scopes"`
+				ExpiresAt *string  `json:"expiresAt"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
@@ -1897,9 +1904,32 @@ func NewRouter(d Deps) http.Handler {
 			if name == "" {
 				name = "API / MCP Key"
 			}
-			scopes := req.Scopes
+			allowedScopes := map[string]bool{
+				"links:read":     true,
+				"links:write":    true,
+				"analytics:read": true,
+				"domains:read":   true,
+				"mcp:invoke":     true,
+			}
+			scopes := make([]string, 0)
+			seenScope := map[string]bool{}
+			for _, sc := range req.Scopes {
+				clean := strings.TrimSpace(sc)
+				if allowedScopes[clean] && !seenScope[clean] {
+					seenScope[clean] = true
+					scopes = append(scopes, clean)
+				}
+			}
 			if len(scopes) == 0 {
 				scopes = []string{"links:read", "links:write", "analytics:read", "mcp:invoke"}
+			}
+			var expVal any = nil
+			var expResp any = nil
+			if req.ExpiresAt != nil && strings.TrimSpace(*req.ExpiresAt) != "" {
+				if parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(*req.ExpiresAt)); err == nil {
+					expVal = parsed.UTC()
+					expResp = parsed.UTC().Format(time.RFC3339)
+				}
 			}
 			rawSecret := "wmk_live_" + auth.RandomToken(20)
 			prefix := rawSecret[:15]
@@ -1909,8 +1939,8 @@ func NewRouter(d Deps) http.Handler {
 
 			err := d.Store.WithWriteLock(func(c *sql.DB) error {
 				_, e := c.Exec(
-					`INSERT INTO api_keys (id, user_id, name, key_prefix, key_hash, scopes, revoked) VALUES (?, ?, ?, ?, ?, ?, FALSE)`,
-					newID, u.ID, name, prefix, keyHash, strings.Join(scopes, ","),
+					`INSERT INTO api_keys (id, user_id, name, key_prefix, key_hash, scopes, revoked, expires_at) VALUES (?, ?, ?, ?, ?, ?, FALSE, ?)`,
+					newID, u.ID, name, prefix, keyHash, strings.Join(scopes, ","), expVal,
 				)
 				return e
 			})
@@ -1925,6 +1955,7 @@ func NewRouter(d Deps) http.Handler {
 				"prefix":    prefix,
 				"secretKey": rawSecret, // Shown ONCE to user
 				"scopes":    scopes,
+				"expiresAt": expResp,
 			})
 
 		default:
@@ -1937,21 +1968,116 @@ func NewRouter(d Deps) http.Handler {
 		if !ok {
 			return
 		}
-		if r.Method != http.MethodDelete {
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
-			return
-		}
 		id := strings.TrimPrefix(r.URL.Path, "/api/apikeys/")
-		_ = d.Store.WithWriteLock(func(c *sql.DB) error {
-			if isAdminRole(u.Role) {
-				_, e := c.Exec(`UPDATE api_keys SET revoked = TRUE WHERE id = ?`, id)
-				return e
+		switch r.Method {
+		case http.MethodPatch:
+			var req struct {
+				Name      *string  `json:"name"`
+				Scopes    []string `json:"scopes"`
+				HasScopes bool     `json:"-"`
+				ExpiresAt *string  `json:"expiresAt"`
+				ClearExp  bool     `json:"clearExpiresAt"`
+				Revoked   *bool    `json:"revoked"`
 			}
-			_, e := c.Exec(`UPDATE api_keys SET revoked = TRUE WHERE id = ? AND user_id = ?`, id, u.ID)
-			return e
-		})
-		d.Audit.Record(u.Email, "apikey.revoke", id, clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Revoked API key")
-		writeJSON(w, http.StatusOK, map[string]any{"revoked": true})
+			rawBody, err := io.ReadAll(io.LimitReader(r.Body, 1<<16))
+			if err != nil || json.Unmarshal(rawBody, &req) != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+				return
+			}
+			var rawMap map[string]any
+			_ = json.Unmarshal(rawBody, &rawMap)
+			_, hasScopes := rawMap["scopes"]
+			_, hasExpires := rawMap["expiresAt"]
+
+			conn := d.Store.DB()
+			var ownerID, curName, curScopes string
+			var curRevoked bool
+			var curExp sql.NullTime
+			if err := conn.QueryRow(`SELECT user_id, name, scopes, revoked, expires_at FROM api_keys WHERE id = ?`, id).Scan(&ownerID, &curName, &curScopes, &curRevoked, &curExp); err == sql.ErrNoRows {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "API Key 不存在"})
+				return
+			}
+			if !isAdminRole(u.Role) && ownerID != u.ID {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+				return
+			}
+			if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
+				curName = strings.TrimSpace(*req.Name)
+			}
+			if hasScopes {
+				allowedScopes := map[string]bool{
+					"links:read":     true,
+					"links:write":    true,
+					"analytics:read": true,
+					"domains:read":   true,
+					"mcp:invoke":     true,
+				}
+				cleaned := make([]string, 0)
+				seen := map[string]bool{}
+				for _, sc := range req.Scopes {
+					s := strings.TrimSpace(sc)
+					if allowedScopes[s] && !seen[s] {
+						seen[s] = true
+						cleaned = append(cleaned, s)
+					}
+				}
+				if len(cleaned) > 0 {
+					curScopes = strings.Join(cleaned, ",")
+				}
+			}
+			var nextExp any = nil
+			if curExp.Valid {
+				nextExp = curExp.Time.UTC()
+			}
+			if req.ClearExp || (hasExpires && (req.ExpiresAt == nil || strings.TrimSpace(*req.ExpiresAt) == "")) {
+				nextExp = nil
+			} else if req.ExpiresAt != nil && strings.TrimSpace(*req.ExpiresAt) != "" {
+				if parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(*req.ExpiresAt)); err == nil {
+					nextExp = parsed.UTC()
+				}
+			}
+			if req.Revoked != nil {
+				curRevoked = *req.Revoked
+			}
+			_ = d.Store.WithWriteLock(func(c *sql.DB) error {
+				_, e := c.Exec(
+					`UPDATE api_keys SET name = ?, scopes = ?, revoked = ?, expires_at = ? WHERE id = ?`,
+					curName, curScopes, curRevoked, nextExp, id,
+				)
+				return e
+			})
+			d.Audit.Record(u.Email, "apikey.update", id, clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Updated API key")
+			writeJSON(w, http.StatusOK, map[string]any{"updated": true})
+
+		case http.MethodDelete:
+			permanent := r.URL.Query().Get("permanent") == "1" || r.URL.Query().Get("permanent") == "true"
+			if permanent {
+				_ = d.Store.WithWriteLock(func(c *sql.DB) error {
+					if isAdminRole(u.Role) {
+						_, e := c.Exec(`DELETE FROM api_keys WHERE id = ?`, id)
+						return e
+					}
+					_, e := c.Exec(`DELETE FROM api_keys WHERE id = ? AND user_id = ?`, id, u.ID)
+					return e
+				})
+				d.Audit.Record(u.Email, "apikey.delete", id, clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Permanently deleted API key")
+				writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+				return
+			}
+			_ = d.Store.WithWriteLock(func(c *sql.DB) error {
+				if isAdminRole(u.Role) {
+					_, e := c.Exec(`UPDATE api_keys SET revoked = TRUE WHERE id = ?`, id)
+					return e
+				}
+				_, e := c.Exec(`UPDATE api_keys SET revoked = TRUE WHERE id = ? AND user_id = ?`, id, u.ID)
+				return e
+			})
+			d.Audit.Record(u.Email, "apikey.revoke", id, clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Revoked API key")
+			writeJSON(w, http.StatusOK, map[string]any{"revoked": true})
+
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		}
 	})
 
 	// Authenticated dashboard MCP test endpoint (proxies to MCP server with current user's identity)

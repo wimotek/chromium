@@ -311,6 +311,7 @@ func (s *Store) Migrate() error {
 				key_hash VARCHAR(255) NOT NULL,
 				scopes VARCHAR(255) NOT NULL DEFAULT 'links:read,links:write',
 				revoked BOOLEAN NOT NULL DEFAULT FALSE,
+				expires_at TIMESTAMP NULL,
 				last_used_at TIMESTAMP NULL,
 				created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 			);`,
@@ -351,6 +352,7 @@ func (s *Store) Migrate() error {
 			`ALTER TABLE short_links ADD COLUMN cache_ttl_seconds INTEGER NOT NULL DEFAULT 0`,
 			`ALTER TABLE click_events ADD COLUMN referrer_host VARCHAR(255) NOT NULL DEFAULT 'direct'`,
 			`ALTER TABLE click_events ADD COLUMN referrer_url TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE api_keys ADD COLUMN expires_at TIMESTAMP NULL`,
 		}
 		for _, alter := range alters {
 			_, _ = conn.Exec(alter)
