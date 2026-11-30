@@ -29,7 +29,22 @@ const (
 	oauthEncKeySettingKey  = "oauth:wimotek_enc_key"
 )
 
-var validTenantRe = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,128}$`)
+var (
+	validTenantRe        = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,128}$`)
+	validLocalUsernameRe = regexp.MustCompile(`^[a-zA-Z0-9._-]{2,64}$`)
+)
+
+type pendingOAuthOnboarding struct {
+	Provider      string `json:"provider"`
+	ProviderID    string `json:"provider_id"`
+	Email         string `json:"email"`
+	EmailVerified bool   `json:"email_verified"`
+	DisplayName   string `json:"display_name"`
+	PreferredUser string `json:"preferred_username"`
+	ReturnTo      string `json:"return_to"`
+	Attempts      int    `json:"attempts"`
+	CreatedAt     int64  `json:"created_at"`
+}
 
 type storedOAuthGateway struct {
 	Issuer                string   `json:"issuer"`
@@ -100,6 +115,8 @@ func isValidOAuthProvider(provider string) bool {
 
 func directProviderLabel(provider string) string {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "wimotek":
+		return "wimotek/OAuth"
 	case "microsoft":
 		return "Microsoft Entra ID"
 	case "github":
@@ -451,6 +468,9 @@ func (s *Server) oauthProvidersMeta(r *http.Request) []oauthProviderMeta {
 
 func (s *Server) registerOAuthGatewayRoutes() {
 	s.mux.HandleFunc("GET /api/auth/oauth/providers", s.handleOAuthProviders)
+	s.mux.HandleFunc("GET /api/auth/oauth/pending", s.handleGetOAuthPending)
+	s.mux.HandleFunc("POST /api/auth/oauth/onboarding/bind", s.handleOAuthOnboardingBind)
+	s.mux.HandleFunc("POST /api/auth/oauth/onboarding/create", s.handleOAuthOnboardingCreate)
 	s.mux.HandleFunc("GET /api/auth/oauth/{provider}/url", s.handleOAuthURL)
 	s.mux.HandleFunc("GET /api/auth/oauth/{provider}/callback", s.handleOAuthCallbackByProvider)
 	s.mux.HandleFunc("GET /auth/callback", s.handleWimotekOAuthCallback)
@@ -804,6 +824,7 @@ func (s *Server) handleOAuthURL(w http.ResponseWriter, r *http.Request) {
 		q.Set("redirect_uri", cfg.CallbackURL)
 		q.Set("response_mode", "query")
 		q.Set("scope", "openid profile email User.Read")
+		q.Set("prompt", "select_account")
 		q.Set("state", state)
 		authURL = fmt.Sprintf("https://login.microsoftonline.com/%s/oauth2/v2.0/authorize?%s", url.PathEscape(cfg.TenantID), q.Encode())
 	case "github":
@@ -820,6 +841,7 @@ func (s *Server) handleOAuthURL(w http.ResponseWriter, r *http.Request) {
 		q.Set("response_type", "code")
 		q.Set("scope", "openid email profile")
 		q.Set("access_type", "online")
+		q.Set("prompt", "select_account")
 		q.Set("state", state)
 		authURL = "https://accounts.google.com/o/oauth2/v2/auth?" + q.Encode()
 	}
@@ -917,56 +939,35 @@ func (s *Server) handleWimotekOAuthDirectLogin(w http.ResponseWriter, r *http.Re
 
 func (s *Server) handleWimotekOAuthLogout(w http.ResponseWriter, r *http.Request) {
 	s.clearSessionCookie(w, r)
-	base := s.resolveRequestBaseURL(r)
-	loggedOutURL := base + "/logged-out"
+	w.Header().Set("Cache-Control", "no-store")
 	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("local")), "1") {
-		http.Redirect(w, r, "/logged-out", http.StatusFound)
+		http.Redirect(w, r, "/?auth=local", http.StatusFound)
 		return
 	}
+	base := s.resolveRequestBaseURL(r)
+	loginReturnURL := base + "/login"
 	client, configured, _, _, _ := s.wimotekOAuthClient(r.Context(), r, "")
 	if configured && s.wimotekGatewayMisconfiguration(client, r) == "" {
-		logoutURL := client.BuildLogoutURL(r.Context(), loggedOutURL)
+		logoutURL := client.BuildLogoutURL(r.Context(), loginReturnURL)
 		if logoutURL != "" && !wimotekoauth.IsSameHostURL(logoutURL, base) {
 			http.Redirect(w, r, logoutURL, http.StatusFound)
 			return
 		}
+		http.Redirect(w, r, "/login", http.StatusFound)
+		return
 	}
-	http.Redirect(w, r, "/logged-out", http.StatusFound)
+	http.Redirect(w, r, "/", http.StatusFound)
 }
 
-// handleLoggedOutPage serves a static signed-out page that NEVER auto-redirects (prevents logout redirect loops).
-func (s *Server) handleLoggedOutPage(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+// handleLoggedOutPage redirects legacy post-logout callbacks directly back to the login page.
+func (s *Server) handleLoggedOutPage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	_, _ = io.WriteString(w, `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Signed Out · Wimotek CA</title>
-  <style>
-    body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#F8FAFC;color:#0F172A;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:24px;}
-    .card{max-width:420px;width:100%;background:#FFFFFF;border:1px solid #E2E8F0;border-radius:16px;padding:32px;box-shadow:0 1px 3px rgba(15,23,42,.06);text-align:center;}
-    h1{margin:0 0 8px;font-size:20px;font-weight:700;}
-    p{margin:0 0 24px;font-size:14px;color:#475569;line-height:1.5;}
-    .actions{display:flex;flex-direction:column;gap:10px;}
-    a.primary{display:inline-block;padding:11px 16px;border-radius:10px;background:#0F766E;color:#FFFFFF;text-decoration:none;font-size:14px;font-weight:600;}
-    a.primary:hover{background:#115E59;}
-    a.secondary{display:inline-block;padding:10px 16px;border-radius:10px;border:1px solid #CBD5E1;color:#334155;text-decoration:none;font-size:13px;font-weight:500;}
-    a.secondary:hover{background:#F1F5F9;}
-  </style>
-</head>
-<body>
-  <main class="card">
-    <h1>Signed Out / 已退出登录</h1>
-    <p>Your Wimotek CA session has ended safely. You will not be automatically redirected.</p>
-    <div class="actions">
-      <a class="primary" href="/login">Sign In Again / 重新登录</a>
-      <a class="secondary" href="/?auth=local">Use Local Account / 使用本地账号登录</a>
-    </div>
-  </main>
-</body>
-</html>`)
+	client, configured, _, _, _ := s.wimotekOAuthClient(r.Context(), r, "")
+	if configured && s.wimotekGatewayMisconfiguration(client, r) == "" {
+		http.Redirect(w, r, "/login", http.StatusFound)
+		return
+	}
+	http.Redirect(w, r, "/", http.StatusFound)
 }
 
 // handleOAuthWebhookEvents handles instant revocation events (e.g. user.banned) signed with X-Wimotek-Signature-256.
@@ -1515,10 +1516,39 @@ func exchangeDirectOAuth(ctx context.Context, cfg resolvedDirectOAuth, code, red
 	return ident, errors.New("unsupported OAuth provider")
 }
 
+func (s *Server) suggestOAuthUsername(ctx context.Context, ident oauthIdentity) string {
+	subHash := fmt.Sprintf("%x", sha256.Sum256([]byte(ident.Provider+":"+ident.ProviderID)))
+	baseUsername := strings.TrimSpace(ident.PreferredUser)
+	if baseUsername == "" {
+		if idx := strings.Index(ident.Email, "@"); idx > 0 {
+			baseUsername = ident.Email[:idx]
+		} else {
+			baseUsername = "sso_" + subHash[:10]
+		}
+	}
+	baseUsername = strings.ToLower(strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' || r == '.' {
+			return r
+		}
+		return '_'
+	}, baseUsername))
+	baseUsername = strings.Trim(baseUsername, "._-")
+	if len(baseUsername) > 40 {
+		baseUsername = baseUsername[:40]
+	}
+	if len(baseUsername) < 2 {
+		baseUsername = "sso_" + subHash[:10]
+	}
+	candidate := baseUsername
+	if existing, _ := s.store.GetUser(ctx, candidate); existing != nil {
+		candidate = baseUsername + "_" + subHash[:6]
+	}
+	return candidate
+}
+
 func (s *Server) completeOAuthIdentity(w http.ResponseWriter, r *http.Request, mode, bindActor, returnTo string, ident oauthIdentity) {
 	returnTo = wimotekoauth.SanitizeReturnTo(returnTo)
 	now := time.Now().Unix()
-	subHash := fmt.Sprintf("%x", sha256.Sum256([]byte(ident.Provider+":"+ident.ProviderID)))
 	legacyWimotekKey := ""
 	if ident.Provider == "wimotek" {
 		wHash := fmt.Sprintf("%x", sha256.Sum256([]byte(ident.ProviderID)))
@@ -1529,6 +1559,10 @@ func (s *Server) completeOAuthIdentity(w http.ResponseWriter, r *http.Request, m
 		actorRec, err := s.store.GetUser(r.Context(), bindActor)
 		if err != nil || actorRec == nil {
 			writeOAuthPopupHTML(w, map[string]any{"type": "OAUTH_AUTH_ERROR", "mode": "bind", "error": "target user account not found"})
+			return
+		}
+		if existingOwner, err := s.store.FindUsernameBySocialAccount(r.Context(), ident.Provider, ident.ProviderID); err == nil && existingOwner != "" && existingOwner != actorRec.Username {
+			writeOAuthPopupHTML(w, map[string]any{"type": "OAUTH_AUTH_ERROR", "mode": "bind", "error": "this OAuth identity is already linked to another local account"})
 			return
 		}
 		if err := s.store.UpsertUserSocialAccount(r.Context(), store.SocialAccountRecord{
@@ -1567,68 +1601,52 @@ func (s *Server) completeOAuthIdentity(w http.ResponseWriter, r *http.Request, m
 	}
 
 	var userRec *store.UserRecord
-	// 1. Primary mapping: user_social_accounts (provider, provider_id)
+	// Strictly match ONLY already-bound OAuth identities (no silent email matching or silent auto-registration).
 	if mappedUsername, err := s.store.FindUsernameBySocialAccount(r.Context(), ident.Provider, ident.ProviderID); err == nil && mappedUsername != "" {
 		userRec, _ = s.store.GetUser(r.Context(), mappedUsername)
 	}
-	// 1b. Legacy wimotek sub mapping in system_settings
 	if userRec == nil && legacyWimotekKey != "" {
 		if mappedUsername, err := s.store.GetSetting(r.Context(), legacyWimotekKey); err == nil && strings.TrimSpace(mappedUsername) != "" {
 			userRec, _ = s.store.GetUser(r.Context(), strings.TrimSpace(mappedUsername))
 		}
 	}
 
-	// 2. Email linking: ONLY link by email when email_verified === true
-	if userRec == nil && ident.Email != "" && ident.EmailVerified {
-		if allUsers, err := s.store.ListUsers(r.Context()); err == nil {
-			for i := range allUsers {
-				if strings.EqualFold(strings.TrimSpace(allUsers[i].Email), ident.Email) {
-					userRec, _ = s.store.GetUser(r.Context(), allUsers[i].Username)
-					break
-				}
-			}
-		}
-	}
-
 	if userRec == nil {
-		baseUsername := strings.TrimSpace(ident.PreferredUser)
-		if baseUsername == "" {
-			if idx := strings.Index(ident.Email, "@"); idx > 0 {
-				baseUsername = ident.Email[:idx]
-			} else {
-				baseUsername = "sso_" + subHash[:10]
-			}
+		pendingToken := store.GenerateRandomID(24)
+		pending := pendingOAuthOnboarding{
+			Provider:      ident.Provider,
+			ProviderID:    ident.ProviderID,
+			Email:         ident.Email,
+			EmailVerified: ident.EmailVerified,
+			DisplayName:   ident.DisplayName,
+			PreferredUser: ident.PreferredUser,
+			ReturnTo:      returnTo,
+			Attempts:      0,
+			CreatedAt:     now,
 		}
-		baseUsername = strings.ToLower(strings.Map(func(r rune) rune {
-			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' || r == '.' {
-				return r
-			}
-			return '_'
-		}, baseUsername))
-		if len(baseUsername) > 40 {
-			baseUsername = baseUsername[:40]
+		if raw, err := json.Marshal(pending); err != nil || s.cache.Set(r.Context(), "oauth:pending:"+pendingToken, raw, 10*time.Minute) != nil {
+			writeOAuthPopupHTML(w, map[string]any{"type": "OAUTH_AUTH_ERROR", "mode": "login", "error": "failed to initialize OAuth account onboarding session"})
+			return
 		}
-		if baseUsername == "" {
-			baseUsername = "sso_" + subHash[:10]
+		suggested := s.suggestOAuthUsername(r.Context(), ident)
+		profile := map[string]any{
+			"provider":           ident.Provider,
+			"provider_label":     directProviderLabel(ident.Provider),
+			"email":              ident.Email,
+			"email_verified":     ident.EmailVerified,
+			"display_name":       ident.DisplayName,
+			"preferred_username": ident.PreferredUser,
+			"suggested_username": suggested,
 		}
-		username := baseUsername
-		if existing, _ := s.store.GetUser(r.Context(), username); existing != nil {
-			username = baseUsername + "_" + subHash[:6]
-		}
-
-		newUser := store.UserRecord{
-			Username:  username,
-			Role:      store.RoleStandard,
-			CertQuota: store.DefaultQuotaForRole(store.RoleStandard),
-			FullName:  ident.DisplayName,
-			Email:     ident.Email,
-			UPN:       ident.Email,
-			Enabled:   true,
-			CreatedAt: now,
-			UpdatedAt: now,
-		}
-		_ = s.store.UpsertUser(r.Context(), newUser)
-		userRec = &newUser
+		writeOAuthPopupHTML(w, map[string]any{
+			"type":          "OAUTH_ONBOARDING_REQUIRED",
+			"mode":          "login",
+			"provider":      ident.Provider,
+			"pending_token": pendingToken,
+			"profile":       profile,
+			"return_to":     returnTo,
+		})
+		return
 	}
 
 	if !userRec.Enabled {
@@ -1636,7 +1654,7 @@ func (s *Server) completeOAuthIdentity(w http.ResponseWriter, r *http.Request, m
 		return
 	}
 
-	// Persist stable (provider, provider_id) -> username link
+	// Keep bound social account metadata fresh
 	_ = s.store.UpsertUserSocialAccount(r.Context(), store.SocialAccountRecord{
 		Provider:    ident.Provider,
 		ProviderID:  ident.ProviderID,
@@ -1671,6 +1689,265 @@ func (s *Server) completeOAuthIdentity(w http.ResponseWriter, r *http.Request, m
 		"role":      userRec.Role,
 		"user":      userRec,
 		"return_to": returnTo,
+	})
+}
+
+func (s *Server) loadPendingOAuth(ctx context.Context, pendingToken string) (*pendingOAuthOnboarding, bool) {
+	tok := strings.TrimSpace(pendingToken)
+	if len(tok) < 16 || len(tok) > 128 {
+		return nil, false
+	}
+	raw, hit, err := s.cache.Get(ctx, "oauth:pending:"+tok)
+	if err != nil || !hit || len(raw) == 0 {
+		return nil, false
+	}
+	var p pendingOAuthOnboarding
+	if json.Unmarshal(raw, &p) != nil || p.Provider == "" || p.ProviderID == "" {
+		return nil, false
+	}
+	return &p, true
+}
+
+func (s *Server) handleGetOAuthPending(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	tok := strings.TrimSpace(r.URL.Query().Get("token"))
+	p, ok := s.loadPendingOAuth(r.Context(), tok)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "OAuth onboarding session expired or invalid")
+		return
+	}
+	suggested := s.suggestOAuthUsername(r.Context(), oauthIdentity{
+		Provider:      p.Provider,
+		ProviderID:    p.ProviderID,
+		Email:         p.Email,
+		DisplayName:   p.DisplayName,
+		PreferredUser: p.PreferredUser,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"valid":              true,
+		"provider":           p.Provider,
+		"provider_label":     directProviderLabel(p.Provider),
+		"email":              p.Email,
+		"email_verified":     p.EmailVerified,
+		"display_name":       p.DisplayName,
+		"preferred_username": p.PreferredUser,
+		"suggested_username": suggested,
+		"return_to":          wimotekoauth.SanitizeReturnTo(p.ReturnTo),
+	})
+}
+
+func (s *Server) handleOAuthOnboardingBind(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	var body struct {
+		PendingToken string `json:"pending_token"`
+		Username     string `json:"username"`
+		Password     string `json:"password"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json payload")
+		return
+	}
+	tok := strings.TrimSpace(body.PendingToken)
+	username := strings.TrimSpace(body.Username)
+	if tok == "" || username == "" || body.Password == "" {
+		writeErr(w, http.StatusBadRequest, "pending_token, username, and password are required")
+		return
+	}
+	p, ok := s.loadPendingOAuth(r.Context(), tok)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "OAuth onboarding session expired or invalid; please sign in again")
+		return
+	}
+
+	userRec, err := s.auth.VerifyLocalPassword(r.Context(), username, body.Password, clientIP(r))
+	if err != nil {
+		p.Attempts++
+		if p.Attempts >= 5 {
+			_ = s.cache.Del(r.Context(), "oauth:pending:"+tok)
+			writeErr(w, http.StatusTooManyRequests, "too many failed password attempts; please restart OAuth sign-in")
+			return
+		}
+		if raw, mErr := json.Marshal(p); mErr == nil {
+			_ = s.cache.Set(r.Context(), "oauth:pending:"+tok, raw, 10*time.Minute)
+		}
+		if errors.Is(err, auth.ErrLockedOut) {
+			writeErr(w, http.StatusTooManyRequests, err.Error())
+			return
+		}
+		writeErr(w, http.StatusUnauthorized, "invalid local username or password")
+		return
+	}
+
+	if existingOwner, err := s.store.FindUsernameBySocialAccount(r.Context(), p.Provider, p.ProviderID); err == nil && existingOwner != "" && existingOwner != userRec.Username {
+		writeErr(w, http.StatusConflict, "this OAuth identity is already bound to another local account")
+		return
+	}
+
+	now := time.Now().Unix()
+	if err := s.store.UpsertUserSocialAccount(r.Context(), store.SocialAccountRecord{
+		Provider:    p.Provider,
+		ProviderID:  p.ProviderID,
+		Username:    userRec.Username,
+		Email:       p.Email,
+		DisplayName: p.DisplayName,
+		LinkedAt:    now,
+	}); err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to bind OAuth account")
+		return
+	}
+	if p.Provider == "wimotek" {
+		wHash := fmt.Sprintf("%x", sha256.Sum256([]byte(p.ProviderID)))
+		_ = s.store.SetSetting(r.Context(), "oauth:sub:wimotek:"+wHash[:32], userRec.Username)
+	}
+	_ = s.cache.Del(r.Context(), "oauth:pending:"+tok)
+
+	if refreshed, err := s.store.GetUser(r.Context(), userRec.Username); err == nil && refreshed != nil {
+		userRec = refreshed
+	}
+	token := s.auth.IssueSessionTokenWithRole(userRec.Username, userRec.Role)
+	s.setSessionCookie(w, r, token)
+	_ = s.store.AppendAudit(r.Context(), store.AuditRecord{
+		ID:         store.GenerateRandomID(8),
+		Actor:      userRec.Username,
+		Action:     "auth.oauth_onboarding_bind",
+		ClientIP:   clientIP(r),
+		DetailJSON: fmt.Sprintf(`{"provider":%q,"email":%q}`, p.Provider, p.Email),
+		CreatedAt:  now,
+	})
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"token":     token,
+		"username":  userRec.Username,
+		"role":      userRec.Role,
+		"user":      userRec,
+		"return_to": wimotekoauth.SanitizeReturnTo(p.ReturnTo),
+	})
+}
+
+func (s *Server) handleOAuthOnboardingCreate(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	ip := clientIP(r)
+	if n, err := s.cache.IncrWindow(r.Context(), "rl:oauth_create:"+ip, 15*time.Minute); err == nil && n > 20 {
+		writeErr(w, http.StatusTooManyRequests, "too many account creation attempts; try again later")
+		return
+	}
+
+	var body struct {
+		PendingToken string `json:"pending_token"`
+		Username     string `json:"username"`
+		DisplayName  string `json:"display_name"`
+		Password     string `json:"password"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json payload")
+		return
+	}
+	tok := strings.TrimSpace(body.PendingToken)
+	username := strings.ToLower(strings.TrimSpace(body.Username))
+	if tok == "" {
+		writeErr(w, http.StatusBadRequest, "pending_token is required")
+		return
+	}
+	if !validLocalUsernameRe.MatchString(username) {
+		writeErr(w, http.StatusBadRequest, "username must be 2-64 characters using letters, numbers, '.', '_', or '-'")
+		return
+	}
+
+	p, ok := s.loadPendingOAuth(r.Context(), tok)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "OAuth onboarding session expired or invalid; please sign in again")
+		return
+	}
+
+	if existingOwner, err := s.store.FindUsernameBySocialAccount(r.Context(), p.Provider, p.ProviderID); err == nil && existingOwner != "" {
+		writeErr(w, http.StatusConflict, "this OAuth identity is already bound to a local account")
+		return
+	}
+	if existingUser, _ := s.store.GetUser(r.Context(), username); existingUser != nil {
+		writeErr(w, http.StatusConflict, "username is already taken")
+		return
+	}
+
+	passHash := ""
+	if body.Password != "" {
+		if len(body.Password) < 8 || len(body.Password) > 128 {
+			writeErr(w, http.StatusBadRequest, "optional local password must be 8-128 characters")
+			return
+		}
+		h, err := auth.HashPassword(body.Password)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "failed to hash local password")
+			return
+		}
+		passHash = h
+	}
+
+	displayName := strings.TrimSpace(body.DisplayName)
+	if displayName == "" {
+		displayName = strings.TrimSpace(p.DisplayName)
+	}
+	if displayName == "" {
+		displayName = username
+	}
+	if runes := []rune(displayName); len(runes) > 128 {
+		displayName = string(runes[:128])
+	}
+
+	now := time.Now().Unix()
+	newUser := store.UserRecord{
+		Username:     username,
+		Role:         store.RoleStandard,
+		CertQuota:    store.DefaultQuotaForRole(store.RoleStandard),
+		FullName:     displayName,
+		Email:        p.Email,
+		UPN:          p.Email,
+		Enabled:      true,
+		PasswordHash: passHash,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	if err := s.store.UpsertUser(r.Context(), newUser); err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to create local account")
+		return
+	}
+	if err := s.store.UpsertUserSocialAccount(r.Context(), store.SocialAccountRecord{
+		Provider:    p.Provider,
+		ProviderID:  p.ProviderID,
+		Username:    username,
+		Email:       p.Email,
+		DisplayName: displayName,
+		LinkedAt:    now,
+	}); err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to bind OAuth account")
+		return
+	}
+	if p.Provider == "wimotek" {
+		wHash := fmt.Sprintf("%x", sha256.Sum256([]byte(p.ProviderID)))
+		_ = s.store.SetSetting(r.Context(), "oauth:sub:wimotek:"+wHash[:32], username)
+	}
+	_ = s.cache.Del(r.Context(), "oauth:pending:"+tok)
+
+	userRec := &newUser
+	if refreshed, err := s.store.GetUser(r.Context(), username); err == nil && refreshed != nil {
+		userRec = refreshed
+	}
+	token := s.auth.IssueSessionTokenWithRole(userRec.Username, userRec.Role)
+	s.setSessionCookie(w, r, token)
+	_ = s.store.AppendAudit(r.Context(), store.AuditRecord{
+		ID:         store.GenerateRandomID(8),
+		Actor:      userRec.Username,
+		Action:     "auth.oauth_onboarding_create",
+		ClientIP:   ip,
+		DetailJSON: fmt.Sprintf(`{"provider":%q,"has_local_password":%t}`, p.Provider, passHash != ""),
+		CreatedAt:  now,
+	})
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"token":     token,
+		"username":  userRec.Username,
+		"role":      userRec.Role,
+		"user":      userRec,
+		"return_to": wimotekoauth.SanitizeReturnTo(p.ReturnTo),
 	})
 }
 
@@ -1728,6 +2005,10 @@ func writeOAuthPopupHTML(w http.ResponseWriter, payload map[string]any) {
       var bErr = encodeURIComponent(String((data && data.error) || 'oauth_bind_failed'));
       window.location.replace('/?oauth_bind_error=' + bErr + '#oauth');
     }
+    return;
+  }
+  if (data && data.type === 'OAUTH_ONBOARDING_REQUIRED' && data.pending_token) {
+    window.location.replace('/?oauth_pending=' + encodeURIComponent(String(data.pending_token)));
     return;
   }
   if (data && data.type === 'OAUTH_AUTH_SUCCESS') {

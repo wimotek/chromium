@@ -505,6 +505,21 @@ export interface SetupWizardPayload {
   advance_days?: number[];
 }
 
+export interface OAuthPendingProfile {
+  provider: OAuthProvider;
+  provider_label: string;
+  email: string;
+  email_verified: boolean;
+  display_name: string;
+  preferred_username?: string;
+  suggested_username: string;
+}
+
+export interface OAuthPendingInfo extends OAuthPendingProfile {
+  valid: boolean;
+  return_to?: string;
+}
+
 export interface AuthResponse {
   token?: string;
   username?: string;
@@ -515,6 +530,10 @@ export interface AuthResponse {
   methods?: Array<'passkey' | 'email'>;
   email_masked?: string;
   preview_email_code?: string;
+  onboarding_required?: boolean;
+  pending_token?: string;
+  profile?: OAuthPendingProfile;
+  return_to?: string;
 }
 
 class ApiClient {
@@ -723,6 +742,35 @@ class ApiClient {
   // Unified OAuth Gateway (wimotek/oauth PKCE S256 + optional direct IdPs)
   getOAuthProviders() {
     return this.request<{ providers: OAuthProviderInfo[] }>('/api/auth/oauth/providers');
+  }
+
+  getOAuthPending(token: string) {
+    return this.request<OAuthPendingInfo>(
+      `/api/auth/oauth/pending?token=${encodeURIComponent(token)}`
+    );
+  }
+
+  completeOAuthOnboardingBind(payload: {
+    pending_token: string;
+    username: string;
+    password: string;
+  }) {
+    return this.request<AuthResponse>('/api/auth/oauth/onboarding/bind', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  completeOAuthOnboardingCreate(payload: {
+    pending_token: string;
+    username: string;
+    display_name?: string;
+    password?: string;
+  }) {
+    return this.request<AuthResponse>('/api/auth/oauth/onboarding/create', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   }
 
   getOAuthUrl(provider: OAuthProvider, mode: 'login' | 'bind') {

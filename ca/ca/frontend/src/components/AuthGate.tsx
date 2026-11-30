@@ -15,12 +15,15 @@ import {
   Layers,
   Webhook,
   AlertTriangle,
+  Link2,
+  UserPlus,
 } from 'lucide-react';
 import {
   api,
   type AuthResponse,
   type NotifyChannelConfig,
   type NotifyChannelType,
+  type OAuthPendingProfile,
   type OAuthProvider,
   type OAuthProviderInfo,
   type UserProfile,
@@ -69,6 +72,7 @@ function buildSafeLoginRedirectUrl(): string {
   params.delete('auth');
   params.delete('mode');
   params.delete('oauth_error');
+  params.delete('oauth_pending');
   params.delete('logged_out');
   const qs = params.toString();
   const hash = window.location.hash || '';
@@ -164,20 +168,57 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     if (typeof window === 'undefined') return false;
     const params = new URLSearchParams(window.location.search);
     const inIframe = window.self !== window.top;
-    const isLoggedOutPage = window.location.pathname.replace(/\/+$/, '').toLowerCase() === '/logged-out';
     return (
       inIframe ||
-      isLoggedOutPage ||
       params.get('auth') === 'local' ||
       params.get('mode') === 'local' ||
       Boolean(params.get('oauth_error')) ||
-      params.get('logged_out') === '1'
+      Boolean(params.get('oauth_pending'))
     );
   });
   const [autoRedirecting, setAutoRedirecting] = useState(false);
   const [oauthProviders, setOauthProviders] = useState<OAuthProviderInfo[]>([]);
   const redirectTimerRef = useRef<number | null>(null);
   const autoRedirectCancelledRef = useRef(false);
+
+  // First-time OAuth account linking / creation onboarding state
+  const [onboardingState, setOnboardingState] = useState<{
+    pendingToken: string;
+    profile: OAuthPendingProfile;
+    returnTo?: string;
+  } | null>(null);
+  const [loadingPending, setLoadingPending] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return Boolean(new URLSearchParams(window.location.search).get('oauth_pending'));
+  });
+  const [onboardingTab, setOnboardingTab] = useState<'bind' | 'create'>('bind');
+  const [bindUsername, setBindUsername] = useState('');
+  const [bindPassword, setBindPassword] = useState('');
+  const [createUsername, setCreateUsername] = useState('');
+  const [createDisplayName, setCreateDisplayName] = useState('');
+  const [createPassword, setCreatePassword] = useState('');
+
+  const enterOAuthOnboarding = (
+    pendingToken: string,
+    profile: OAuthPendingProfile,
+    returnTo?: string
+  ) => {
+    autoRedirectCancelledRef.current = true;
+    if (redirectTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(redirectTimerRef.current);
+      redirectTimerRef.current = null;
+    }
+    setAutoRedirecting(false);
+    setSkipAutoRedirect(true);
+    setOnboardingState({ pendingToken, profile, returnTo });
+    setOnboardingTab('bind');
+    setBindUsername('');
+    setBindPassword('');
+    setCreateUsername(profile.suggested_username || '');
+    setCreateDisplayName(profile.display_name || profile.suggested_username || '');
+    setCreatePassword('');
+    setError('');
+  };
 
   const switchToLocalLogin = () => {
     autoRedirectCancelledRef.current = true;
@@ -234,12 +275,23 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   };
 
   useEffect(() => {
+    let pendingFromUrl = '';
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
       const oauthErr = params.get('oauth_error');
+      const oauthPending = params.get('oauth_pending');
+      let changedUrl = false;
       if (oauthErr) {
         setError(oauthErr);
         params.delete('oauth_error');
+        changedUrl = true;
+      }
+      if (oauthPending) {
+        pendingFromUrl = oauthPending;
+        params.delete('oauth_pending');
+        changedUrl = true;
+      }
+      if (changedUrl) {
         const nextQuery = params.toString();
         const nextUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}${window.location.hash}`;
         window.history.replaceState(null, '', nextUrl);
@@ -248,6 +300,22 @@ export const AuthGate: React.FC<AuthGateProps> = ({
 
     let active = true;
     (async () => {
+      if (pendingFromUrl) {
+        try {
+          const info = await api.getOAuthPending(pendingFromUrl);
+          if (active && info.valid) {
+            enterOAuthOnboarding(pendingFromUrl, info, info.return_to);
+          }
+        } catch {
+          if (active) {
+            setSkipAutoRedirect(true);
+            setError(t.auth.oauthOnboardingExpired);
+          }
+        } finally {
+          if (active) setLoadingPending(false);
+        }
+      }
+
       try {
         const st = await api.getAuthStatus();
         if (!active) return;
@@ -283,7 +351,12 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   }, []);
 
   const handleAuthResponse = (res: AuthResponse, isPreview = previewMode) => {
+    if (res.onboarding_required && res.pending_token && res.profile) {
+      enterOAuthOnboarding(res.pending_token, res.profile, res.return_to);
+      return;
+    }
     if (res.mfa_required && res.mfa_token) {
+      setOnboardingState(null);
       setMfaState({
         token: res.mfa_token,
         methods: res.methods || ['email'],
@@ -296,6 +369,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
       return;
     }
     if (res.token && res.username) {
+      setOnboardingState(null);
       if (typeof window !== 'undefined') {
         try {
           window.sessionStorage.removeItem(OAUTH_LOOP_GUARD_KEY);
@@ -316,6 +390,26 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         setError(data.error || 'OAuth authentication failed');
         return;
       }
+      if (data.type === 'OAUTH_ONBOARDING_REQUIRED' && data.pending_token) {
+        const tok = String(data.pending_token);
+        if (data.profile) {
+          enterOAuthOnboarding(
+            tok,
+            data.profile as OAuthPendingProfile,
+            typeof data.return_to === 'string' ? data.return_to : undefined
+          );
+        } else {
+          setLoadingPending(true);
+          api
+            .getOAuthPending(tok)
+            .then((info) => {
+              if (info.valid) enterOAuthOnboarding(tok, info, info.return_to);
+            })
+            .catch(() => setError(t.auth.oauthOnboardingExpired))
+            .finally(() => setLoadingPending(false));
+        }
+        return;
+      }
       if (data.type === 'OAUTH_AUTH_SUCCESS' && data.mode === 'login') {
         handleAuthResponse(data as AuthResponse);
       }
@@ -323,6 +417,57 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
   });
+
+  const handleOnboardingBindSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onboardingState) return;
+    setError('');
+    if (!bindUsername.trim() || !bindPassword) {
+      setError(t.auth.invalidCredentials);
+      return;
+    }
+    setSolving(true);
+    try {
+      const res = await api.completeOAuthOnboardingBind({
+        pending_token: onboardingState.pendingToken,
+        username: bindUsername.trim(),
+        password: bindPassword,
+      });
+      handleAuthResponse(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t.auth.invalidCredentials);
+    } finally {
+      setSolving(false);
+    }
+  };
+
+  const handleOnboardingCreateSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onboardingState) return;
+    setError('');
+    if (!createUsername.trim()) {
+      setError('Username is required.');
+      return;
+    }
+    if (createPassword !== '' && createPassword.length < 8) {
+      setError(t.auth.passwordTooShort);
+      return;
+    }
+    setSolving(true);
+    try {
+      const res = await api.completeOAuthOnboardingCreate({
+        pending_token: onboardingState.pendingToken,
+        username: createUsername.trim(),
+        display_name: createDisplayName.trim(),
+        password: createPassword,
+      });
+      handleAuthResponse(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to create local account');
+    } finally {
+      setSolving(false);
+    }
+  };
 
   const handleWizardNext = () => {
     setError('');
@@ -651,21 +796,23 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   const wimotekMisconfigured = Boolean(wimotekMeta?.misconfigured);
   const wimotekConfigured = Boolean(wimotekMeta?.configured) && !wimotekMisconfigured;
   const showOAuthPrimary = wimotekConfigured && !useLocalFallback;
+  const shouldAutoRedirectToOAuth =
+    !loadingStatus &&
+    !loadingPending &&
+    !needsSetup &&
+    !mfaState &&
+    !onboardingState &&
+    wimotekConfigured &&
+    !wimotekMisconfigured &&
+    !useLocalFallback &&
+    !skipAutoRedirect &&
+    !error &&
+    !autoRedirectCancelledRef.current;
 
-  // Method A: When wimotek/OAuth is enabled in a standalone browser, redirect directly to /login
-  // with returnTo preservation and a 10s redirect-loop circuit breaker.
+  // When wimotek/OAuth is enabled in a standalone browser, go directly to /login
+  // (no intermediate login button) with returnTo preservation and a 10s redirect-loop guard.
   useEffect(() => {
-    if (
-      loadingStatus ||
-      needsSetup ||
-      !wimotekConfigured ||
-      wimotekMisconfigured ||
-      useLocalFallback ||
-      skipAutoRedirect ||
-      justSignedOut ||
-      Boolean(error) ||
-      autoRedirectCancelledRef.current
-    ) {
+    if (!shouldAutoRedirectToOAuth) {
       return;
     }
 
@@ -694,23 +841,14 @@ export const AuthGate: React.FC<AuthGateProps> = ({
       redirectTimerRef.current = null;
       if (autoRedirectCancelledRef.current) return;
       window.location.replace(target);
-    }, 80);
+    }, 30);
     return () => {
       if (redirectTimerRef.current !== null) {
         window.clearTimeout(redirectTimerRef.current);
         redirectTimerRef.current = null;
       }
     };
-  }, [
-    loadingStatus,
-    needsSetup,
-    wimotekConfigured,
-    wimotekMisconfigured,
-    useLocalFallback,
-    skipAutoRedirect,
-    justSignedOut,
-    error,
-  ]);
+  }, [shouldAutoRedirectToOAuth]);
 
   const issuerHost = (() => {
     if (!wimotekMeta?.issuer) return '';
@@ -833,7 +971,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
             needsSetup ? 'max-w-xl' : 'max-w-md'
           } rounded-2xl border border-slate-200 bg-white p-7 sm:p-8 shadow-sm space-y-6`}
         >
-          {loadingStatus ? (
+          {loadingStatus || loadingPending ? (
             <div className="space-y-4 py-6" aria-busy="true">
               <div className="h-6 w-2/3 bg-slate-100 rounded animate-pulse" />
               <div className="h-4 w-full bg-slate-100 rounded animate-pulse" />
@@ -1390,7 +1528,212 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                 ← {t.auth.mfaBack}
               </button>
             </div>
-          ) : showOAuthPrimary && autoRedirecting ? (
+          ) : onboardingState ? (
+            /* First-Time OAuth Onboarding: Bind Existing Local Account or Create New Local Account */
+            <div className="space-y-5">
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-2 text-teal-700 text-xs font-semibold">
+                  <Link2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>{t.auth.oauthOnboardingBadge}</span>
+                </div>
+                <h2 className="font-display text-2xl font-bold text-slate-900 wrap-anywhere">
+                  {t.auth.oauthOnboardingTitle}
+                </h2>
+                <p className="text-sm text-slate-600 leading-relaxed wrap-anywhere">
+                  {t.auth.oauthOnboardingSubtitle}
+                </p>
+              </div>
+
+              <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-3 space-y-1">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-slate-900 truncate">
+                    {onboardingState.profile.display_name || onboardingState.profile.suggested_username}
+                  </span>
+                  <span className="shrink-0 font-mono text-[11px] text-teal-700 font-medium">
+                    {onboardingState.profile.provider_label}
+                  </span>
+                </div>
+                {onboardingState.profile.email && (
+                  <div className="text-xs font-mono text-slate-500 truncate">
+                    {onboardingState.profile.email}
+                  </div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOnboardingTab('bind');
+                    setError('');
+                  }}
+                  className={`inline-flex items-center justify-center gap-1.5 py-2 px-2 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                    onboardingTab === 'bind'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Link2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span className="truncate">{t.auth.oauthOnboardingBindTab}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOnboardingTab('create');
+                    setError('');
+                  }}
+                  className={`inline-flex items-center justify-center gap-1.5 py-2 px-2 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                    onboardingTab === 'create'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <UserPlus className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span className="truncate">{t.auth.oauthOnboardingCreateTab}</span>
+                </button>
+              </div>
+
+              {onboardingTab === 'bind' ? (
+                <form onSubmit={handleOnboardingBindSubmit} className="space-y-4">
+                  <p className="text-xs text-slate-600 leading-relaxed">
+                    {t.auth.oauthOnboardingBindHint}
+                  </p>
+                  <div>
+                    <label
+                      htmlFor="oauth-bind-username"
+                      className="block text-xs font-medium text-slate-700 mb-1.5"
+                    >
+                      {t.auth.oauthOnboardingLocalUsername}
+                    </label>
+                    <input
+                      id="oauth-bind-username"
+                      type="text"
+                      required
+                      autoComplete="username"
+                      value={bindUsername}
+                      onChange={(e) => setBindUsername(e.target.value)}
+                      placeholder="admin"
+                      className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:border-teal-600 focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="oauth-bind-password"
+                      className="block text-xs font-medium text-slate-700 mb-1.5"
+                    >
+                      {t.auth.oauthOnboardingLocalPassword}
+                    </label>
+                    <input
+                      id="oauth-bind-password"
+                      type="password"
+                      required
+                      autoComplete="current-password"
+                      value={bindPassword}
+                      onChange={(e) => setBindPassword(e.target.value)}
+                      className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:border-teal-600 focus:outline-none"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={solving}
+                    className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-60 text-white font-semibold text-sm px-4 py-2.5 transition-colors cursor-pointer"
+                  >
+                    <Link2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span>{t.auth.oauthOnboardingBindSubmit}</span>
+                  </button>
+                </form>
+              ) : (
+                <form onSubmit={handleOnboardingCreateSubmit} className="space-y-4">
+                  <p className="text-xs text-slate-600 leading-relaxed">
+                    {t.auth.oauthOnboardingCreateHint}
+                  </p>
+                  <div>
+                    <label
+                      htmlFor="oauth-create-username"
+                      className="block text-xs font-medium text-slate-700 mb-1.5"
+                    >
+                      {t.auth.oauthOnboardingNewUsername}
+                    </label>
+                    <input
+                      id="oauth-create-username"
+                      type="text"
+                      required
+                      autoComplete="username"
+                      value={createUsername}
+                      onChange={(e) => setCreateUsername(e.target.value)}
+                      placeholder={onboardingState.profile.suggested_username || 'alice'}
+                      className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm font-mono text-slate-900 focus:border-teal-600 focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="oauth-create-nickname"
+                      className="block text-xs font-medium text-slate-700 mb-1.5"
+                    >
+                      {t.auth.oauthOnboardingNickname}
+                    </label>
+                    <input
+                      id="oauth-create-nickname"
+                      type="text"
+                      value={createDisplayName}
+                      onChange={(e) => setCreateDisplayName(e.target.value)}
+                      placeholder={t.auth.oauthOnboardingNicknamePlaceholder}
+                      className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:border-teal-600 focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="oauth-create-password"
+                      className="block text-xs font-medium text-slate-700 mb-1.5"
+                    >
+                      {t.auth.oauthOnboardingOptionalPassword}
+                    </label>
+                    <input
+                      id="oauth-create-password"
+                      type="password"
+                      autoComplete="new-password"
+                      value={createPassword}
+                      onChange={(e) => setCreatePassword(e.target.value)}
+                      placeholder={t.auth.oauthOnboardingOptionalPasswordPlaceholder}
+                      className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:border-teal-600 focus:outline-none"
+                    />
+                    <p className="mt-1.5 text-[11px] text-slate-500 leading-relaxed">
+                      {t.auth.oauthOnboardingOptionalPasswordHint}
+                    </p>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={solving}
+                    className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-60 text-white font-semibold text-sm px-4 py-2.5 transition-colors cursor-pointer"
+                  >
+                    <UserPlus className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span>{t.auth.oauthOnboardingCreateSubmit}</span>
+                  </button>
+                </form>
+              )}
+
+              <div className="pt-3 border-t border-slate-100 text-center">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOnboardingState(null);
+                    setError('');
+                    if (wimotekConfigured && typeof window !== 'undefined' && window.self === window.top) {
+                      try {
+                        window.sessionStorage.removeItem(OAUTH_LOOP_GUARD_KEY);
+                      } catch {
+                        // ignore
+                      }
+                      window.location.assign('/login');
+                    }
+                  }}
+                  className="text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+                >
+                  ← {t.auth.oauthOnboardingCancel}
+                </button>
+              </div>
+            </div>
+          ) : showOAuthPrimary && (autoRedirecting || shouldAutoRedirectToOAuth) ? (
             /* Seamless Direct Redirect to wimotek/OAuth Hosted Login (with instant local fallback) */
             <div className="space-y-6 py-2">
               <div className="space-y-2">

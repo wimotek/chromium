@@ -27,6 +27,9 @@ const (
 	rateLimitWindow = 60 * time.Second
 )
 
+// ErrLockedOut indicates an account or IP is temporarily locked/rate-limited after repeated failures.
+var ErrLockedOut = errors.New("account temporarily locked")
+
 // Config holds authentication security settings.
 type Config struct {
 	AdminUser     string
@@ -397,6 +400,106 @@ func (s *Service) LoginWithUser(ctx context.Context, username, password, challen
 		CreatedAt:  now,
 	})
 	return s.IssueSessionTokenWithRole(user, role), userRec, nil
+}
+
+// HashPassword hashes a plaintext password with bcrypt.
+func HashPassword(password string) (string, error) {
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return "", err
+	}
+	return string(hash), nil
+}
+
+// VerifyLocalPassword verifies an existing local account's password (without PoW) with IP rate limiting and 5-failure lockout.
+// Used when binding a first-time OAuth identity to an existing local account to confirm ownership.
+func (s *Service) VerifyLocalPassword(ctx context.Context, username, password, clientIP string) (*store.UserRecord, error) {
+	count, err := s.cache.IncrWindow(ctx, "rl:login:"+clientIP, rateLimitWindow)
+	if err == nil && count > rateLimitMax {
+		return nil, fmt.Errorf("%w: rate limit exceeded; wait 60 seconds", ErrLockedOut)
+	}
+
+	user := strings.TrimSpace(username)
+	if user == "" || password == "" {
+		return nil, errors.New("username and password are required")
+	}
+
+	now := time.Now().Unix()
+	userRec, err := s.store.GetUser(ctx, user)
+	if err != nil {
+		return nil, err
+	}
+	adminRec, err := s.store.GetAdminAuth(ctx, user)
+	if err != nil {
+		return nil, err
+	}
+
+	if userRec != nil && !userRec.Enabled {
+		return nil, errors.New("account is disabled by administrator")
+	}
+	if userRec != nil && userRec.LockedUntil > now {
+		remaining := userRec.LockedUntil - now
+		return nil, fmt.Errorf("%w: try again in %d seconds", ErrLockedOut, remaining)
+	}
+	if adminRec != nil && adminRec.LockedUntil > now {
+		remaining := adminRec.LockedUntil - now
+		return nil, fmt.Errorf("%w: try again in %d seconds", ErrLockedOut, remaining)
+	}
+
+	valid := false
+	role := store.RoleStandard
+	if strings.TrimSpace(s.cfg.EnvPassword) != "" && user == s.cfg.AdminUser {
+		valid = subtle.ConstantTimeCompare([]byte(password), []byte(s.cfg.EnvPassword)) == 1
+		role = store.RoleAdmin
+	} else if userRec != nil && userRec.PasswordHash != "" {
+		valid = bcrypt.CompareHashAndPassword([]byte(userRec.PasswordHash), []byte(password)) == nil
+		role = userRec.Role
+	} else if adminRec != nil && adminRec.PasswordHash != "" {
+		valid = bcrypt.CompareHashAndPassword([]byte(adminRec.PasswordHash), []byte(password)) == nil
+		role = store.RoleAdmin
+	}
+
+	if !valid {
+		var attempts int
+		var lockedUntil int64
+		if userRec != nil {
+			attempts, lockedUntil, _ = s.store.RecordUserAuthFailure(ctx, user, now)
+		} else if adminRec != nil {
+			attempts, lockedUntil, _ = s.store.RecordAuthFailure(ctx, user, now)
+		}
+		_ = s.store.AppendAudit(ctx, store.AuditRecord{
+			Actor:      user,
+			Action:     "auth.oauth_bind_password_failed",
+			ClientIP:   clientIP,
+			DetailJSON: fmt.Sprintf(`{"attempts":%d,"locked_until":%d}`, attempts, lockedUntil),
+			CreatedAt:  now,
+		})
+		if lockedUntil > now {
+			return nil, fmt.Errorf("%w: locked for 15 minutes after 5 failed attempts", ErrLockedOut)
+		}
+		return nil, errors.New("invalid username or password")
+	}
+
+	if userRec != nil {
+		_ = s.store.ResetUserAuthFailures(ctx, user, now)
+	}
+	if adminRec != nil {
+		_ = s.store.ResetAuthFailures(ctx, user, now)
+	}
+	if userRec == nil {
+		newUser := store.UserRecord{
+			Username:  user,
+			Role:      role,
+			CertQuota: store.DefaultQuotaForRole(role),
+			FullName:  user,
+			Enabled:   true,
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+		_ = s.store.UpsertUser(ctx, newUser)
+		userRec = &newUser
+	}
+	return userRec, nil
 }
 
 // IssueSessionToken creates a stateless HMAC-SHA256 signed Bearer token (defaults to admin role for compat).

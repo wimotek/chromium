@@ -222,7 +222,7 @@ export default function App() {
 
   const handleSignOut = () => {
     const inIframe = typeof window !== 'undefined' && window.self !== window.top;
-    if (!inIframe && !previewMode && wimotekOAuthEnabled) {
+    if (!inIframe && wimotekOAuthEnabled) {
       api.setToken(null);
       window.location.assign('/logout');
       return;

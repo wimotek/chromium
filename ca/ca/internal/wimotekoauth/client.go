@@ -215,7 +215,12 @@ func (c *Client) BuildLoginURLWithParams(ctx context.Context, state, verifier st
 	q.Set("state", state)
 	q.Set("code_challenge", ComputeCodeChallengeS256(verifier))
 	q.Set("code_challenge_method", "S256")
-	return ep.AuthorizationEndpoint + "?" + q.Encode(), state, verifier
+	q.Set("prompt", "select_account")
+	sep := "?"
+	if strings.Contains(ep.AuthorizationEndpoint, "?") {
+		sep = "&"
+	}
+	return ep.AuthorizationEndpoint + sep + q.Encode(), state, verifier
 }
 
 // HandleCallback verifies CSRF state (constant-time), exchanges code + PKCE verifier, and fetches userinfo.

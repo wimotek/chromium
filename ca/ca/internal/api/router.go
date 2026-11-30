@@ -1129,7 +1129,7 @@ func (s *Server) shouldDirectRedirectToOAuth(r *http.Request) bool {
 	if strings.EqualFold(q.Get("auth"), "local") ||
 		strings.EqualFold(q.Get("mode"), "local") ||
 		q.Get("oauth_error") != "" ||
-		q.Get("logged_out") == "1" {
+		q.Get("oauth_pending") != "" {
 		return false
 	}
 	if needsSetup, err := s.auth.NeedsInitialSetup(r.Context()); err != nil || needsSetup {

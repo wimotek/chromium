@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -247,7 +248,18 @@ func TestWimotekOAuthMethodALoopGuardAndWebhook(t *testing.T) {
 		t.Fatalf("expected ?auth=local not to redirect, got 302 loc=%q", localRec.Header().Get("Location"))
 	}
 
-	// 5. /login?returnTo=/certs sets HttpOnly 300s cookies and redirects to auth.wimotek.com PKCE S256
+	// 4b. Pending onboarding query (?oauth_pending=...) does NOT redirect to /login
+	pendingRootReq := httptest.NewRequest(http.MethodGet, "https://ca.wimotek.com/?oauth_pending=testtoken1234567890", nil)
+	pendingRootReq.Header.Set("Accept", "text/html,application/xhtml+xml")
+	pendingRootReq.Header.Set("X-Forwarded-Proto", "https")
+	pendingRootReq.Header.Set("X-Forwarded-Host", "ca.wimotek.com")
+	pendingRootRec := httptest.NewRecorder()
+	srv.ServeHTTP(pendingRootRec, pendingRootReq)
+	if pendingRootRec.Code == http.StatusFound {
+		t.Fatalf("expected ?oauth_pending not to redirect, got 302 loc=%q", pendingRootRec.Header().Get("Location"))
+	}
+
+	// 5. /login?returnTo=/certs sets HttpOnly 300s cookies and redirects to auth.wimotek.com PKCE S256 with prompt=select_account
 	loginReq := httptest.NewRequest(http.MethodGet, "https://ca.wimotek.com/login?returnTo=%2Fcerts", nil)
 	loginReq.Header.Set("X-Forwarded-Proto", "https")
 	loginReq.Header.Set("X-Forwarded-Host", "ca.wimotek.com")
@@ -265,6 +277,7 @@ func TestWimotekOAuthMethodALoopGuardAndWebhook(t *testing.T) {
 	}
 	if locURL.Query().Get("client_id") != "wimotek_1944d72443ae" ||
 		locURL.Query().Get("code_challenge_method") != "S256" ||
+		locURL.Query().Get("prompt") != "select_account" ||
 		locURL.Query().Get("redirect_uri") != "https://ca.wimotek.com/auth/callback" {
 		t.Fatalf("missing required PKCE authorize params: %s", locURL.RawQuery)
 	}
@@ -279,21 +292,23 @@ func TestWimotekOAuthMethodALoopGuardAndWebhook(t *testing.T) {
 		}
 	}
 
-	// 6. /logout redirects to IdP end-session targeting /logged-out; /logged-out stays static without redirect
+	// 6. /logout redirects to IdP end-session returning to /login; /logged-out redirects 302 -> /login
 	logoutReq := httptest.NewRequest(http.MethodGet, "https://ca.wimotek.com/logout", nil)
 	logoutReq.Header.Set("X-Forwarded-Proto", "https")
 	logoutReq.Header.Set("X-Forwarded-Host", "ca.wimotek.com")
 	logoutRec := httptest.NewRecorder()
 	srv.ServeHTTP(logoutRec, logoutReq)
-	if logoutRec.Code != http.StatusFound || !strings.Contains(logoutRec.Header().Get("Location"), "https://auth.wimotek.com/oauth/logout") || !strings.Contains(logoutRec.Header().Get("Location"), "logged-out") {
+	if logoutRec.Code != http.StatusFound || !strings.Contains(logoutRec.Header().Get("Location"), "https://auth.wimotek.com/oauth/logout") || !strings.Contains(logoutRec.Header().Get("Location"), "%2Flogin") {
 		t.Fatalf("unexpected /logout redirect: code=%d loc=%q", logoutRec.Code, logoutRec.Header().Get("Location"))
 	}
 
 	loggedOutReq := httptest.NewRequest(http.MethodGet, "https://ca.wimotek.com/logged-out", nil)
+	loggedOutReq.Header.Set("X-Forwarded-Proto", "https")
+	loggedOutReq.Header.Set("X-Forwarded-Host", "ca.wimotek.com")
 	loggedOutRec := httptest.NewRecorder()
 	srv.ServeHTTP(loggedOutRec, loggedOutReq)
-	if loggedOutRec.Code != http.StatusOK || !strings.Contains(loggedOutRec.Body.String(), "/login") {
-		t.Fatalf("unexpected /logged-out response: code=%d", loggedOutRec.Code)
+	if loggedOutRec.Code != http.StatusFound || loggedOutRec.Header().Get("Location") != "/login" {
+		t.Fatalf("expected /logged-out to redirect 302 -> /login, got code=%d loc=%q", loggedOutRec.Code, loggedOutRec.Header().Get("Location"))
 	}
 
 	// 7. /callback error stays on error page (400) with no auto-redirect
@@ -352,5 +367,218 @@ func TestWimotekOAuthMethodALoopGuardAndWebhook(t *testing.T) {
 	srv.ServeHTTP(profRec, profReq)
 	if profRec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected banned user session to be rejected with 401, got %d", profRec.Code)
+	}
+}
+
+func TestWimotekOAuthFirstTimeOnboardingBindAndCreate(t *testing.T) {
+	srv, st := buildProductionTestServer(t)
+	adminToken := setupAdminToken(t, srv)
+
+	// Give local admin an email matching the mock OAuth user to verify NO silent email auto-matching happens!
+	adminRec, err := st.GetUser(context.Background(), "admin")
+	if err != nil || adminRec == nil {
+		t.Fatalf("load admin: %v", err)
+	}
+	adminRec.Email = "admin@wimotek.test"
+	if err := st.UpsertUser(context.Background(), *adminRec); err != nil {
+		t.Fatalf("update admin email: %v", err)
+	}
+
+	currentUser := map[string]any{
+		"sub":                "sub_first_user_001",
+		"email":              "admin@wimotek.test",
+		"email_verified":     true,
+		"name":               "First OAuth User",
+		"preferred_username": "firstuser",
+	}
+
+	mockIdP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			base := "http://" + r.Host
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issuer":                 base,
+				"authorization_endpoint": base + "/oauth/authorize",
+				"token_endpoint":         base + "/oauth/token",
+				"userinfo_endpoint":      base + "/oauth/userinfo",
+				"end_session_endpoint":   base + "/oauth/logout",
+			})
+		case "/oauth/token":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "mock_access_tok",
+				"token_type":   "Bearer",
+			})
+		case "/oauth/userinfo":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(currentUser)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockIdP.Close()
+
+	// Configure wimotek/OAuth gateway pointing at mockIdP
+	gwBody, _ := json.Marshal(map[string]any{
+		"issuer":        mockIdP.URL,
+		"client_id":     "wimotek_test_client",
+		"client_secret": "wimotek_test_secret",
+	})
+	gwReq := httptest.NewRequest(http.MethodPut, "https://ca.wimotek.com/api/admin/oauth/gateway", bytes.NewReader(gwBody))
+	gwReq.Header.Set("Authorization", "Bearer "+adminToken)
+	gwReq.Header.Set("Content-Type", "application/json")
+	gwReq.Header.Set("X-Forwarded-Proto", "https")
+	gwReq.Header.Set("X-Forwarded-Host", "ca.wimotek.com")
+	gwRec := httptest.NewRecorder()
+	srv.ServeHTTP(gwRec, gwReq)
+	if gwRec.Code != http.StatusOK {
+		t.Fatalf("configure gateway: status=%d body=%s", gwRec.Code, gwRec.Body.String())
+	}
+
+	runCallback := func() *httptest.ResponseRecorder {
+		loginReq := httptest.NewRequest(http.MethodGet, "https://ca.wimotek.com/login", nil)
+		loginReq.Header.Set("X-Forwarded-Proto", "https")
+		loginReq.Header.Set("X-Forwarded-Host", "ca.wimotek.com")
+		loginRec := httptest.NewRecorder()
+		srv.ServeHTTP(loginRec, loginReq)
+		if loginRec.Code != http.StatusFound {
+			t.Fatalf("/login expected 302, got %d", loginRec.Code)
+		}
+		loc, err := url.Parse(loginRec.Header().Get("Location"))
+		if err != nil {
+			t.Fatalf("parse login location: %v", err)
+		}
+		if loc.Query().Get("prompt") != "select_account" {
+			t.Fatalf("expected prompt=select_account, got %q", loc.RawQuery)
+		}
+		state := loc.Query().Get("state")
+
+		cbReq := httptest.NewRequest(http.MethodGet, "https://ca.wimotek.com/auth/callback?code=mock_code&state="+url.QueryEscape(state), nil)
+		cbReq.Header.Set("X-Forwarded-Proto", "https")
+		cbReq.Header.Set("X-Forwarded-Host", "ca.wimotek.com")
+		for _, ck := range loginRec.Result().Cookies() {
+			cbReq.AddCookie(ck)
+		}
+		cbRec := httptest.NewRecorder()
+		srv.ServeHTTP(cbRec, cbReq)
+		return cbRec
+	}
+
+	extractPendingToken := func(html string) string {
+		re := regexp.MustCompile(`"pending_token":"([^"]+)"`)
+		m := re.FindStringSubmatch(html)
+		if len(m) != 2 {
+			t.Fatalf("expected pending_token in onboarding HTML, got: %s", html)
+		}
+		return m[1]
+	}
+
+	// 1. Unbound user (even with matching verified email!) MUST trigger OAUTH_ONBOARDING_REQUIRED
+	cbRec1 := runCallback()
+	if cbRec1.Code != http.StatusOK || !strings.Contains(cbRec1.Body.String(), `"type":"OAUTH_ONBOARDING_REQUIRED"`) {
+		t.Fatalf("expected OAUTH_ONBOARDING_REQUIRED, got status=%d body=%s", cbRec1.Code, cbRec1.Body.String())
+	}
+	pendingTok := extractPendingToken(cbRec1.Body.String())
+
+	// 2. GET /api/auth/oauth/pending returns display metadata without leaking provider_id
+	pendReq := httptest.NewRequest(http.MethodGet, "/api/auth/oauth/pending?token="+url.QueryEscape(pendingTok), nil)
+	pendRec := httptest.NewRecorder()
+	srv.ServeHTTP(pendRec, pendReq)
+	if pendRec.Code != http.StatusOK {
+		t.Fatalf("get pending expected 200, got %d body=%s", pendRec.Code, pendRec.Body.String())
+	}
+	if strings.Contains(pendRec.Body.String(), "sub_first_user_001") {
+		t.Fatalf("pending endpoint must not leak provider_id: %s", pendRec.Body.String())
+	}
+
+	// 3. Bind with wrong password must be rejected (401)
+	badBindReq := httptest.NewRequest(http.MethodPost, "/api/auth/oauth/onboarding/bind", bytes.NewBufferString(
+		`{"pending_token":"`+pendingTok+`","username":"admin","password":"WrongPassword999!"}`,
+	))
+	badBindReq.Header.Set("Content-Type", "application/json")
+	badBindRec := httptest.NewRecorder()
+	srv.ServeHTTP(badBindRec, badBindReq)
+	if badBindRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on wrong local password, got %d body=%s", badBindRec.Code, badBindRec.Body.String())
+	}
+
+	// 4. Bind with correct local password succeeds, binds identity, and consumes pending token
+	goodBindReq := httptest.NewRequest(http.MethodPost, "/api/auth/oauth/onboarding/bind", bytes.NewBufferString(
+		`{"pending_token":"`+pendingTok+`","username":"admin","password":"StrongPassword123!"}`,
+	))
+	goodBindReq.Header.Set("Content-Type", "application/json")
+	goodBindRec := httptest.NewRecorder()
+	srv.ServeHTTP(goodBindRec, goodBindReq)
+	if goodBindRec.Code != http.StatusOK || !strings.Contains(goodBindRec.Body.String(), `"username":"admin"`) {
+		t.Fatalf("expected 200 on valid local bind, got %d body=%s", goodBindRec.Code, goodBindRec.Body.String())
+	}
+
+	// Reusing pending token must fail
+	reuseReq := httptest.NewRequest(http.MethodGet, "/api/auth/oauth/pending?token="+url.QueryEscape(pendingTok), nil)
+	reuseRec := httptest.NewRecorder()
+	srv.ServeHTTP(reuseRec, reuseReq)
+	if reuseRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for consumed pending token, got %d", reuseRec.Code)
+	}
+
+	// 5. Subsequent OAuth callback for now-bound identity signs in directly without onboarding
+	cbRecBound := runCallback()
+	if cbRecBound.Code != http.StatusOK || !strings.Contains(cbRecBound.Body.String(), `"type":"OAUTH_AUTH_SUCCESS"`) {
+		t.Fatalf("expected OAUTH_AUTH_SUCCESS for bound user, got status=%d body=%s", cbRecBound.Code, cbRecBound.Body.String())
+	}
+
+	// 6. Second unbound OAuth user creates new local account with custom nickname and empty optional password
+	currentUser = map[string]any{
+		"sub":                "sub_second_user_002",
+		"email":              "newbie@wimotek.test",
+		"email_verified":     true,
+		"name":               "Original Name",
+		"preferred_username": "newbie",
+	}
+	cbRec2 := runCallback()
+	pendingTok2 := extractPendingToken(cbRec2.Body.String())
+
+	createReq := httptest.NewRequest(http.MethodPost, "/api/auth/oauth/onboarding/create", bytes.NewBufferString(
+		`{"pending_token":"`+pendingTok2+`","username":"custom_newbie","display_name":"My Custom Nickname","password":""}`,
+	))
+	createReq.Header.Set("Content-Type", "application/json")
+	createRec := httptest.NewRecorder()
+	srv.ServeHTTP(createRec, createReq)
+	if createRec.Code != http.StatusOK || !strings.Contains(createRec.Body.String(), `"username":"custom_newbie"`) || !strings.Contains(createRec.Body.String(), `"full_name":"My Custom Nickname"`) {
+		t.Fatalf("expected 200 on onboarding create, got %d body=%s", createRec.Code, createRec.Body.String())
+	}
+
+	// Verify created user has role=standard and empty password hash (OAuth-only)
+	createdUser, err := st.GetUser(context.Background(), "custom_newbie")
+	if err != nil || createdUser == nil {
+		t.Fatalf("expected created user in store, got err=%v", err)
+	}
+	if createdUser.Role != store.RoleStandard || createdUser.PasswordHash != "" || createdUser.FullName != "My Custom Nickname" {
+		t.Fatalf("unexpected created user record: %+v", createdUser)
+	}
+
+	// 7. Third unbound OAuth user creates local account WITH optional local password
+	currentUser = map[string]any{
+		"sub":                "sub_third_user_003",
+		"email":              "hybrid@wimotek.test",
+		"email_verified":     true,
+		"name":               "Hybrid User",
+		"preferred_username": "hybrid",
+	}
+	cbRec3 := runCallback()
+	pendingTok3 := extractPendingToken(cbRec3.Body.String())
+
+	createReq3 := httptest.NewRequest(http.MethodPost, "/api/auth/oauth/onboarding/create", bytes.NewBufferString(
+		`{"pending_token":"`+pendingTok3+`","username":"hybrid_user","display_name":"Hybrid Nick","password":"LocalPassword123!"}`,
+	))
+	createReq3.Header.Set("Content-Type", "application/json")
+	createRec3 := httptest.NewRecorder()
+	srv.ServeHTTP(createRec3, createReq3)
+	if createRec3.Code != http.StatusOK {
+		t.Fatalf("expected 200 on onboarding create with password, got %d body=%s", createRec3.Code, createRec3.Body.String())
+	}
+	hybridUser, err := st.GetUser(context.Background(), "hybrid_user")
+	if err != nil || hybridUser == nil || hybridUser.PasswordHash == "" {
+		t.Fatalf("expected bcrypt password hash on hybrid user, got %+v err=%v", hybridUser, err)
 	}
 }
