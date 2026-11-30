@@ -7,7 +7,7 @@
 - **Dual Database Engine**: SQLite3 (WAL mode + `busy_timeout` + serialized write lock for deadlock prevention) and MySQL connection pool, with scheduled online backups and retention pruning.
 - **Hybrid Cache**: Redis acceleration with automatic fallback to built-in SQL Cache.
 - **First-Run Setup Wizard**: Auto-activates when `/data` is uninitialized; configures DB with 1-click connection test, optional Redis skip, Issuer URL, custom `/admin` portal path, Super Admin account, and permanent initialization lock (`.setup.lock`).
-- **wimotek/Oauth SSO & Protected Local Fallback**: Native integration with `wimotek/Oauth` (`http://ca.wimotek.com`, client `wimotek_c41ac24274c6`). When disabled, falls back to local login hardened with IP rate limiting, free Cloudflare Turnstile anti-bot checks, and configurable Trusted Device duration.
+- **wimotek/Oauth SSO & Protected Local Fallback**: Native integration with `wimotek/Oauth` (`https://auth.wimotek.com`, client `wimotek_c41ac24274c6`). When disabled, falls back to local login hardened with IP rate limiting, free Cloudflare Turnstile anti-bot checks, and configurable Trusted Device duration.
 - **Protected Admin Portal**: Customizable admin login path (default `/admin`) protected at the database & API level so it can never be deleted.
 - **Custom Domains & Root `/` Forwarding**: Toggle `/` redirect per domain (redirects to target when enabled; renders homepage when disabled).
 - **Analytics, SEO, Audit & Cron**: GeoIP regional telemetry, password-protected & expiring links, 301/302/307 SEO metadata & IndexNow/Sitemap submission, rolling audit logs, and built-in cron scheduler.

@@ -1,7 +1,9 @@
 package scheduler
 
 import (
+	"context"
 	"database/sql"
+	"fmt"
 	"log"
 	"strings"
 	"sync"
@@ -12,6 +14,7 @@ import (
 	"github.com/wimotek/url/internal/audit"
 	"github.com/wimotek/url/internal/config"
 	"github.com/wimotek/url/internal/db"
+	"github.com/wimotek/url/internal/healthcheck"
 )
 
 type Scheduler struct {
@@ -111,6 +114,25 @@ func (s *Scheduler) registerAndStartLocked(cfg config.Config) {
 				})
 			}); err != nil {
 				log.Printf("invalid expired_cleanup cron expression %q: %v", expr, err)
+			}
+
+		case "url_health_check":
+			timeoutSec := healthcheck.NormalizeTimeoutSec(cfg.HealthCheck.TimeoutSeconds)
+			if _, err := s.cron.AddFunc(expr, func() {
+				if s.store.DB() == nil {
+					return
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+				defer cancel()
+				summary, err := healthcheck.CheckLinksBatch(ctx, s.store, nil, "", timeoutSec)
+				if err != nil {
+					log.Printf("scheduled url_health_check failed: %v", err)
+					s.audit.Record("system/cron", "url_health_check", "short_links", "127.0.0.1", "LOCAL", "failed", err.Error())
+					return
+				}
+				s.audit.Record("system/cron", "url_health_check", "short_links", "127.0.0.1", "LOCAL", "success", fmt.Sprintf("Checked %d links (%d healthy, %d invalid)", summary.Checked, summary.Healthy, summary.Invalid))
+			}); err != nil {
+				log.Printf("invalid url_health_check cron expression %q: %v", expr, err)
 			}
 		}
 	}

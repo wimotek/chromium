@@ -43,12 +43,15 @@ function formatExpiry(iso: string | null): { text: string; expired: boolean } {
 export function ApiMcpPanel({
   apiKeys,
   issuerUrl,
+  isAdmin,
   onRefresh,
 }: {
   apiKeys: ProductionApiKey[];
   issuerUrl: string;
+  isAdmin: boolean;
   onRefresh: () => Promise<void>;
 }) {
+  const availableScopes = isAdmin ? ALL_SCOPES : ALL_SCOPES.filter((s) => s.id !== 'domains:read');
   const [keyName, setKeyName] = useState('');
   const [selectedScopes, setSelectedScopes] = useState<string[]>([
     'links:read',
@@ -331,7 +334,7 @@ export function ApiMcpPanel({
           <div className="space-y-1.5">
             <div className="text-slate-600 dark:text-slate-400 font-medium">权限范围 (Scopes，至少勾选 1 项)：</div>
             <div className="flex flex-wrap gap-3">
-              {ALL_SCOPES.map((s) => (
+              {availableScopes.map((s) => (
                 <label key={s.id} className="inline-flex items-center gap-1.5 cursor-pointer text-slate-700 dark:text-slate-300">
                   <input
                     type="checkbox"
@@ -546,7 +549,7 @@ export function ApiMcpPanel({
             <div className="space-y-1.5">
               <div className="text-slate-600 dark:text-slate-400 font-medium">权限 Scopes（至少 1 项）</div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                {ALL_SCOPES.map((s) => (
+                {availableScopes.map((s) => (
                   <label key={s.id} className="inline-flex items-center gap-1.5 cursor-pointer">
                     <input
                       type="checkbox"

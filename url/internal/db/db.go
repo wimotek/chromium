@@ -247,6 +247,8 @@ func (s *Store) Migrate() error {
 				status VARCHAR(32) NOT NULL DEFAULT 'active',
 				auth_provider VARCHAR(32) NOT NULL DEFAULT 'local',
 				oauth_sub VARCHAR(128) NOT NULL DEFAULT '',
+				email_verified BOOLEAN NOT NULL DEFAULT TRUE,
+				api_mcp_access VARCHAR(16) NOT NULL DEFAULT 'inherit',
 				last_login_at TIMESTAMP NULL,
 				created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 			);`,
@@ -285,6 +287,10 @@ func (s *Store) Migrate() error {
 				enabled BOOLEAN NOT NULL DEFAULT TRUE,
 				is_system_protected BOOLEAN NOT NULL DEFAULT FALSE,
 				owner_id VARCHAR(64) NOT NULL,
+				health_status VARCHAR(16) NOT NULL DEFAULT 'unknown',
+				health_http_code INTEGER NOT NULL DEFAULT 0,
+				health_error VARCHAR(255) NOT NULL DEFAULT '',
+				health_checked_at TIMESTAMP NULL,
 				created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 				updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 				UNIQUE(domain, slug)
@@ -349,7 +355,13 @@ func (s *Store) Migrate() error {
 		// Idempotent additive migrations for existing databases
 		alters := []string{
 			`ALTER TABLE users ADD COLUMN oauth_sub VARCHAR(128) NOT NULL DEFAULT ''`,
+			`ALTER TABLE users ADD COLUMN email_verified BOOLEAN NOT NULL DEFAULT TRUE`,
+			`ALTER TABLE users ADD COLUMN api_mcp_access VARCHAR(16) NOT NULL DEFAULT 'inherit'`,
 			`ALTER TABLE short_links ADD COLUMN cache_ttl_seconds INTEGER NOT NULL DEFAULT 0`,
+			`ALTER TABLE short_links ADD COLUMN health_status VARCHAR(16) NOT NULL DEFAULT 'unknown'`,
+			`ALTER TABLE short_links ADD COLUMN health_http_code INTEGER NOT NULL DEFAULT 0`,
+			`ALTER TABLE short_links ADD COLUMN health_error VARCHAR(255) NOT NULL DEFAULT ''`,
+			`ALTER TABLE short_links ADD COLUMN health_checked_at TIMESTAMP NULL`,
 			`ALTER TABLE click_events ADD COLUMN referrer_host VARCHAR(255) NOT NULL DEFAULT 'direct'`,
 			`ALTER TABLE click_events ADD COLUMN referrer_url TEXT NOT NULL DEFAULT ''`,
 			`ALTER TABLE api_keys ADD COLUMN expires_at TIMESTAMP NULL`,

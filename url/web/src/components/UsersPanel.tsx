@@ -1,5 +1,13 @@
 import { useState, type FormEvent } from 'react';
-import { Ban, CheckCircle2, KeyRound, Loader2, Trash2, UserPlus, Users, X } from 'lucide-react';
+import { Ban, CheckCircle2, KeyRound, Loader2, MailCheck, Pencil, Trash2, UserPlus, Users, X } from 'lucide-react';
+
+export interface ProductionTierPolicy {
+  tier: 'free' | 'pro' | 'enterprise' | 'unlimited';
+  label: string;
+  maxLinks: number | null;
+  allowApiMcp: boolean;
+  description?: string;
+}
 
 export interface ProductionUser {
   id: string;
@@ -9,6 +17,10 @@ export interface ProductionUser {
   tier: 'free' | 'pro' | 'enterprise' | 'unlimited';
   status: 'active' | 'disabled';
   authProvider: string;
+  emailVerified?: boolean;
+  oauthBound?: boolean;
+  apiMcpAccess?: 'inherit' | 'enabled' | 'disabled';
+  canUseApiMcp?: boolean;
   linkCount: number;
   lastLoginAt: string | null;
   createdAt: string;
@@ -16,11 +28,13 @@ export interface ProductionUser {
 
 export function UsersPanel({
   users,
+  tierPolicies,
   allowRegistration,
   currentUserId,
   onRefresh,
 }: {
   users: ProductionUser[];
+  tierPolicies: ProductionTierPolicy[];
   allowRegistration: boolean;
   currentUserId: string;
   onRefresh: () => Promise<void>;
@@ -34,6 +48,7 @@ export function UsersPanel({
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
+  const [busyTier, setBusyTier] = useState<string | null>(null);
   const [optimisticDeletedIds, setOptimisticDeletedIds] = useState<string[]>([]);
 
   // Password reset modal
@@ -42,6 +57,12 @@ export function UsersPanel({
   const [confirmPassword, setConfirmPassword] = useState('');
   const [pwdError, setPwdError] = useState('');
   const [pwdSaving, setPwdSaving] = useState(false);
+
+  // Nickname edit modal
+  const [editNameUser, setEditNameUser] = useState<ProductionUser | null>(null);
+  const [editNameValue, setEditNameValue] = useState('');
+  const [editNameError, setEditNameError] = useState('');
+  const [editNameSaving, setEditNameSaving] = useState(false);
 
   // Delete confirmation modal
   const [deleteTarget, setDeleteTarget] = useState<ProductionUser | null>(null);
@@ -69,7 +90,7 @@ export function UsersPanel({
       setEmail('');
       setName('');
       setPassword('');
-      setMsg(`已创建用户 ${body.email}`);
+      setMsg(`已创建用户 ${body.name || body.email}`);
       await onRefresh();
     } finally {
       setCreating(false);
@@ -97,6 +118,36 @@ export function UsersPanel({
       await onRefresh();
     } finally {
       setBusyUserId((cur) => (cur === id ? null : cur));
+    }
+  }
+
+  async function handleSubmitNickname(e: FormEvent) {
+    e.preventDefault();
+    if (!editNameUser) return;
+    const trimmed = editNameValue.trim();
+    if (!trimmed || trimmed.length > 40) {
+      setEditNameError('用户昵称长度需在 1 到 40 个字符之间。');
+      return;
+    }
+    setEditNameSaving(true);
+    setEditNameError('');
+    try {
+      const res = await fetch(`/api/users/${editNameUser.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ name: trimmed }),
+      });
+      const b = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setEditNameError(b.error || '修改昵称失败');
+        return;
+      }
+      setMsg(`已更新用户 ${editNameUser.email} 的昵称为「${trimmed}」。`);
+      setEditNameUser(null);
+      await onRefresh();
+    } finally {
+      setEditNameSaving(false);
     }
   }
 
@@ -167,8 +218,35 @@ export function UsersPanel({
       body: JSON.stringify({ allowRegistration: checked }),
     });
     if (res.ok) {
-      setMsg(checked ? '已开启新用户自助注册。' : '已关闭新用户自助注册。');
+      setMsg(
+        checked
+          ? '已开启新用户注册（允许本地邮箱验证注册及 OAuth 首次新建账号）。'
+          : '已关闭所有新用户注册（本地注册与 OAuth 新建账号均已禁止，已有账号可正常登录或绑定）。',
+      );
       await onRefresh();
+    }
+  }
+
+  async function handleUpdateTier(tierKey: string, patch: { maxLinks?: number | null; allowApiMcp?: boolean }, successMsg: string) {
+    setBusyTier(tierKey);
+    setMsg('');
+    setErr('');
+    try {
+      const res = await fetch('/api/tiers', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ tier: tierKey, ...patch }),
+      });
+      if (!res.ok) {
+        const b = await res.json().catch(() => ({}));
+        setErr(b.error || '更新等级策略失败');
+        return;
+      }
+      setMsg(successMsg);
+      await onRefresh();
+    } finally {
+      setBusyTier(null);
     }
   }
 
@@ -178,15 +256,19 @@ export function UsersPanel({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h2 className="text-sm font-semibold flex items-center gap-2">
             <Users className="w-4 h-4 text-blue-600" />
-            用户管理、角色权限与配额级别
+            用户管理、昵称、角色权限与配额级别
           </h2>
-          <label className="inline-flex items-center gap-2 text-slate-600 dark:text-slate-300">
+          <label
+            className="inline-flex items-center gap-2 cursor-pointer text-slate-700 dark:text-slate-200 font-medium"
+            title="总开关：关闭后禁止所有新用户注册（包含本地注册与 OAuth 首次新建账号）"
+          >
             <input
               type="checkbox"
               checked={allowRegistration}
               onChange={(e) => handleToggleReg(e.target.checked)}
             />
-            <span>允许新用户自助注册</span>
+            <span>允许新用户注册</span>
+            <span className="text-[11px] font-normal text-slate-400">（关闭将禁止所有注册）</span>
           </label>
         </div>
 
@@ -202,7 +284,7 @@ export function UsersPanel({
           <input
             value={name}
             onChange={(e) => setName(e.target.value)}
-            placeholder="姓名（可选）"
+            placeholder="用户昵称（必填/推荐）"
             className="md:col-span-2 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
           />
           <input
@@ -245,14 +327,58 @@ export function UsersPanel({
         {err && <p className="text-red-600 dark:text-red-400 font-medium">{err}</p>}
       </form>
 
+      {tierPolicies.length > 0 && (
+        <section className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold">用户等级配额与 API / MCP 权限策略</h3>
+              <p className="text-slate-500 mt-0.5">免费版默认禁用 API / MCP 功能；可按等级统一控制，或在下方用户列表中对单个用户单独开启或禁用。</p>
+            </div>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            {tierPolicies.map((tp) => {
+              const isBusy = busyTier === tp.tier;
+              return (
+                <div key={tp.tier} className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-slate-900 dark:text-slate-100">{tp.label}</span>
+                    <span className="font-mono text-[11px] text-slate-500 uppercase">{tp.tier}</span>
+                  </div>
+                  <div className="flex items-center justify-between text-slate-600 dark:text-slate-300">
+                    <span>短链上限</span>
+                    <span className="font-mono font-semibold">{tp.maxLinks === null ? '无限制' : `${tp.maxLinks} 条`}</span>
+                  </div>
+                  <label className="flex items-center justify-between pt-2 border-t border-slate-200 dark:border-slate-800 cursor-pointer">
+                    <span className="text-slate-700 dark:text-slate-200">允许 API / MCP</span>
+                    <input
+                      type="checkbox"
+                      disabled={isBusy}
+                      checked={Boolean(tp.allowApiMcp)}
+                      onChange={(e) =>
+                        handleUpdateTier(
+                          tp.tier,
+                          { allowApiMcp: e.target.checked },
+                          `已${e.target.checked ? '开启' : '禁用'} ${tp.label} 的 API / MCP 接口权限`,
+                        )
+                      }
+                    />
+                  </label>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       <section className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] overflow-x-auto">
         <table className="w-full text-left border-collapse">
           <thead>
             <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/50 text-slate-500">
-              <th className="py-3 px-4">用户 / 邮箱</th>
-              <th className="py-3 px-3">认证来源</th>
+              <th className="py-3 px-4">昵称 / 邮箱</th>
+              <th className="py-3 px-3">认证来源 / 邮箱验证</th>
               <th className="py-3 px-3">角色</th>
               <th className="py-3 px-3">配额级别</th>
+              <th className="py-3 px-3">API / MCP</th>
               <th className="py-3 px-3 text-right">已建短链</th>
               <th className="py-3 px-3">状态</th>
               <th className="py-3 px-4 text-right">操作</th>
@@ -265,10 +391,41 @@ export function UsersPanel({
               return (
                 <tr key={u.id}>
                   <td className="py-3 px-4">
-                    <div className="font-semibold">{u.name}</div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-semibold text-slate-900 dark:text-slate-100">{u.name}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditNameUser(u);
+                          setEditNameValue(u.name);
+                          setEditNameError('');
+                        }}
+                        title="修改昵称"
+                        className="p-0.5 rounded text-slate-400 hover:text-blue-600"
+                      >
+                        <Pencil className="w-3 h-3" />
+                      </button>
+                    </div>
                     <div className="font-mono text-slate-500">{u.email}</div>
                   </td>
-                  <td className="py-3 px-3 font-mono text-slate-500">{u.authProvider}</td>
+                  <td className="py-3 px-3">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono text-slate-600 dark:text-slate-300">{u.authProvider}</span>
+                      {u.oauthBound && (
+                        <span className="px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 text-[10px] font-medium">
+                          OAuth已绑定
+                        </span>
+                      )}
+                      {u.emailVerified !== false ? (
+                        <span className="inline-flex items-center gap-0.5 text-emerald-600 dark:text-emerald-400 text-[11px]">
+                          <MailCheck className="w-3 h-3" />
+                          已验证
+                        </span>
+                      ) : (
+                        <span className="text-amber-600 text-[11px]">未验证</span>
+                      )}
+                    </div>
+                  </td>
                   <td className="py-3 px-3">
                     {u.role === 'super_admin' ? (
                       <span className="font-mono font-semibold text-blue-600">super_admin</span>
@@ -296,6 +453,33 @@ export function UsersPanel({
                       <option value="enterprise">enterprise</option>
                       <option value="unlimited">unlimited</option>
                     </select>
+                  </td>
+                  <td className="py-3 px-3">
+                    {u.role === 'super_admin' || u.role === 'admin' ? (
+                      <span className="text-emerald-600 dark:text-emerald-400 font-medium">管理员可用</span>
+                    ) : (
+                      <div className="flex items-center gap-1.5">
+                        <select
+                          disabled={isRowBusy}
+                          value={u.apiMcpAccess || 'inherit'}
+                          onChange={(e) =>
+                            handleUpdateUser(
+                              u.id,
+                              { apiMcpAccess: e.target.value },
+                              `已更新 ${u.email} 的 API / MCP 权限策略`,
+                            )
+                          }
+                          className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-transparent text-[11px]"
+                        >
+                          <option value="inherit">跟随等级 ({u.canUseApiMcp ? '可用' : '禁用'})</option>
+                          <option value="enabled">强制启用</option>
+                          <option value="disabled">禁止使用</option>
+                        </select>
+                        <span className={`text-[11px] font-medium ${u.canUseApiMcp ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'}`}>
+                          {u.canUseApiMcp ? '开' : '禁'}
+                        </span>
+                      </div>
+                    )}
                   </td>
                   <td className="py-3 px-3 text-right font-mono">{u.linkCount}</td>
                   <td className="py-3 px-3">
@@ -415,6 +599,47 @@ export function UsersPanel({
               <button type="submit" disabled={pwdSaving} className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-medium disabled:opacity-60">
                 {pwdSaving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                 确认修改
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Edit Nickname Modal */}
+      {editNameUser && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSubmitNickname}
+            className="w-full max-w-md bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] p-5 space-y-4 shadow-xl"
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+              <div>
+                <h3 className="text-sm font-semibold">修改用户昵称</h3>
+                <p className="font-mono text-slate-500 mt-0.5">{editNameUser.email}</p>
+              </div>
+              <button type="button" onClick={() => setEditNameUser(null)} aria-label="关闭弹窗" className="text-slate-400 hover:text-slate-700">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <label className="block space-y-1">
+              <span className="text-slate-600 dark:text-slate-400">新昵称（1-40 字符，将显示于后台右上角）</span>
+              <input
+                type="text"
+                required
+                maxLength={40}
+                value={editNameValue}
+                onChange={(e) => setEditNameValue(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+              />
+            </label>
+            {editNameError && <p className="text-red-600 font-medium">{editNameError}</p>}
+            <div className="flex justify-end gap-2 pt-1">
+              <button type="button" onClick={() => setEditNameUser(null)} className="px-3.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700">
+                取消
+              </button>
+              <button type="submit" disabled={editNameSaving} className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-medium disabled:opacity-60">
+                {editNameSaving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                保存昵称
               </button>
             </div>
           </form>

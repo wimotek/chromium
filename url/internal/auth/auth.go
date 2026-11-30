@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -12,7 +13,9 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
+	"net/smtp"
 	"net/url"
 	"strconv"
 	"strings"
@@ -42,6 +45,22 @@ type OAuthUserInfo struct {
 	PreferredName string `json:"preferred_username"`
 }
 
+type PendingOAuthEntry struct {
+	Sub           string    `json:"sub"`
+	Email         string    `json:"email"`
+	EmailVerified bool      `json:"emailVerified"`
+	Name          string    `json:"name"`
+	ReturnTo      string    `json:"returnTo"`
+	ExpiresAt     time.Time `json:"expiresAt"`
+}
+
+type emailCodeEntry struct {
+	Code      string
+	SentAt    time.Time
+	ExpiresAt time.Time
+	Attempts  int
+}
+
 type Service struct {
 	cfg            *config.Manager
 	store          *db.Store
@@ -50,6 +69,10 @@ type Service struct {
 	redirAttempts  map[string][]time.Time
 	oauthMu        sync.Mutex
 	oauthStates    map[string]OAuthStateEntry
+	pendingMu      sync.Mutex
+	pendingOAuth   map[string]PendingOAuthEntry
+	emailCodeMu    sync.Mutex
+	emailCodes     map[string]emailCodeEntry
 	challengeMu    sync.Mutex
 	usedChallenges map[string]time.Time
 	revokeMu       sync.RWMutex
@@ -73,6 +96,8 @@ func NewService(cfg *config.Manager, store *db.Store) *Service {
 		loginAttempts:  make(map[string][]time.Time),
 		redirAttempts:  make(map[string][]time.Time),
 		oauthStates:    make(map[string]OAuthStateEntry),
+		pendingOAuth:   make(map[string]PendingOAuthEntry),
+		emailCodes:     make(map[string]emailCodeEntry),
 		usedChallenges: make(map[string]time.Time),
 		revokedUsers:   make(map[string]time.Time),
 	}
@@ -409,11 +434,288 @@ func (s *Service) StartOAuthFlow(returnTo, redirectURI string) (authorizeURL, st
 	q.Set("client_id", cfg.EffectiveOAuthClientID())
 	q.Set("redirect_uri", redirectURI)
 	q.Set("scope", "openid profile email")
+	q.Set("prompt", "select_account")
 	q.Set("state", state)
 	q.Set("code_challenge", challenge)
 	q.Set("code_challenge_method", "S256")
 	authorizeURL = cfg.EffectiveOAuthIssuer() + "/oauth/authorize?" + q.Encode()
 	return authorizeURL, state, verifier
+}
+
+// CreatePendingOAuth stores a short-lived (10-minute) verified OAuth identity waiting for the user
+// to either bind an existing local account or create a new local account.
+func (s *Service) CreatePendingOAuth(entry PendingOAuthEntry) string {
+	token := randomBase64URL(32)
+	now := time.Now()
+	entry.ExpiresAt = now.Add(10 * time.Minute)
+
+	s.pendingMu.Lock()
+	for k, v := range s.pendingOAuth {
+		if now.After(v.ExpiresAt) {
+			delete(s.pendingOAuth, k)
+		}
+	}
+	s.pendingOAuth[token] = entry
+	s.pendingMu.Unlock()
+	return token
+}
+
+func (s *Service) PeekPendingOAuth(token string) (PendingOAuthEntry, bool) {
+	if strings.TrimSpace(token) == "" {
+		return PendingOAuthEntry{}, false
+	}
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	entry, ok := s.pendingOAuth[token]
+	if !ok || time.Now().After(entry.ExpiresAt) {
+		delete(s.pendingOAuth, token)
+		return PendingOAuthEntry{}, false
+	}
+	return entry, true
+}
+
+func (s *Service) DeletePendingOAuth(token string) {
+	if strings.TrimSpace(token) == "" {
+		return
+	}
+	s.pendingMu.Lock()
+	delete(s.pendingOAuth, token)
+	s.pendingMu.Unlock()
+}
+
+// IssueEmailVerificationCode generates a 6-digit numeric verification code for registration (60s cooldown, 10m TTL).
+func (s *Service) IssueEmailVerificationCode(email string) (string, int, error) {
+	return s.IssueScopedEmailVerificationCode("register", email)
+}
+
+// VerifyEmailVerificationCode verifies and consumes a registration 6-digit verification code (max 5 attempts).
+func (s *Service) VerifyEmailVerificationCode(email, provided string) error {
+	return s.VerifyScopedEmailVerificationCode("register", email, provided)
+}
+
+// IssueScopedEmailVerificationCode generates a 6-digit code bound to a specific purpose/scope and target email.
+func (s *Service) IssueScopedEmailVerificationCode(scope, email string) (string, int, error) {
+	norm := strings.ToLower(strings.TrimSpace(email))
+	if norm == "" || !strings.Contains(norm, "@") {
+		return "", 0, errors.New("请输入有效的邮箱地址")
+	}
+	key := strings.TrimSpace(scope) + "|" + norm
+	now := time.Now()
+	s.emailCodeMu.Lock()
+	defer s.emailCodeMu.Unlock()
+	for k, v := range s.emailCodes {
+		if now.After(v.ExpiresAt) {
+			delete(s.emailCodes, k)
+		}
+	}
+	if prev, ok := s.emailCodes[key]; ok {
+		wait := int(60 - now.Sub(prev.SentAt).Seconds())
+		if wait > 0 {
+			return "", wait, fmt.Errorf("发送过于频繁，请 %d 秒后再试", wait)
+		}
+	}
+	num := cryptoRandInt(0, 999999)
+	code := fmt.Sprintf("%06d", num)
+	s.emailCodes[key] = emailCodeEntry{
+		Code:      code,
+		SentAt:    now,
+		ExpiresAt: now.Add(10 * time.Minute),
+		Attempts:  0,
+	}
+	return code, 60, nil
+}
+
+// VerifyScopedEmailVerificationCode verifies and consumes a scoped 6-digit verification code (max 5 attempts).
+func (s *Service) VerifyScopedEmailVerificationCode(scope, email, provided string) error {
+	norm := strings.ToLower(strings.TrimSpace(email))
+	clean := strings.TrimSpace(provided)
+	if len(clean) != 6 {
+		return errors.New("请输入 6 位邮箱验证码")
+	}
+	key := strings.TrimSpace(scope) + "|" + norm
+	s.emailCodeMu.Lock()
+	defer s.emailCodeMu.Unlock()
+	entry, ok := s.emailCodes[key]
+	if !ok || time.Now().After(entry.ExpiresAt) {
+		delete(s.emailCodes, key)
+		return errors.New("邮箱验证码不存在或已过期，请重新发送")
+	}
+	entry.Attempts++
+	if !hmac.Equal([]byte(entry.Code), []byte(clean)) {
+		if entry.Attempts >= 5 {
+			delete(s.emailCodes, key)
+			return errors.New("邮箱验证码错误次数过多，请重新获取")
+		}
+		s.emailCodes[key] = entry
+		return errors.New("邮箱验证码不正确")
+	}
+	delete(s.emailCodes, key)
+	return nil
+}
+
+// SendVerificationEmail sends the 6-digit verification code via configured SMTP server.
+func (s *Service) SendVerificationEmail(toEmail, code string) error {
+	cfg := s.cfg.Get()
+	return s.SendEmailWithConfig(
+		cfg.EffectiveSMTPHost(),
+		cfg.SMTP.Port,
+		cfg.EffectiveSMTPEncryption(),
+		cfg.EffectiveSMTPUsername(),
+		cfg.EffectiveSMTPPassword(),
+		cfg.EffectiveSMTPFrom(),
+		cfg.EffectiveSMTPFromName(),
+		toEmail,
+		"[wimotek/url] 邮箱验证码："+code,
+		fmt.Sprintf("您好，您的 wimotek/url 一次性邮箱验证码为：%s\r\n验证码 10 分钟内有效，如非本人操作请忽略此邮件。", code),
+	)
+}
+
+// SendTestEmail dispatches a real SMTP connectivity test email using either draft overrides or saved config.
+func (s *Service) SendTestEmail(host string, port int, encryption, username, password, from, fromName, toEmail string) error {
+	cfg := s.cfg.Get()
+	if strings.TrimSpace(host) == "" {
+		host = cfg.EffectiveSMTPHost()
+	}
+	if port <= 0 {
+		port = cfg.SMTP.Port
+	}
+	if strings.TrimSpace(encryption) == "" {
+		encryption = cfg.EffectiveSMTPEncryption()
+	}
+	if strings.TrimSpace(username) == "" {
+		username = cfg.EffectiveSMTPUsername()
+	}
+	if strings.TrimSpace(password) == "" {
+		password = cfg.EffectiveSMTPPassword()
+	}
+	if strings.TrimSpace(from) == "" {
+		from = cfg.EffectiveSMTPFrom()
+	}
+	if strings.TrimSpace(fromName) == "" {
+		fromName = cfg.EffectiveSMTPFromName()
+	}
+	return s.SendEmailWithConfig(
+		host,
+		port,
+		encryption,
+		username,
+		password,
+		from,
+		fromName,
+		toEmail,
+		"[wimotek/url] SMTP 发信配置测试成功",
+		"您好，这是一封来自 wimotek/url 管理后台的 SMTP 发信测试邮件。\r\n收到此邮件说明您的邮箱服务器、端口、加密方式与发信凭证均已配置正常。",
+	)
+}
+
+func (s *Service) SendEmailWithConfig(host string, port int, encryption, username, password, from, fromName, toEmail, subject, body string) error {
+	host = strings.TrimSpace(host)
+	from = strings.TrimSpace(from)
+	if host == "" || from == "" {
+		return errors.New("SMTP 服务器地址和发件人邮箱不能为空")
+	}
+	if port <= 0 {
+		if strings.EqualFold(encryption, "ssl") {
+			port = 465
+		} else {
+			port = 587
+		}
+	}
+	cleanHeader := func(v string) string {
+		return strings.NewReplacer("\r", "", "\n", "").Replace(strings.TrimSpace(v))
+	}
+	safeTo := cleanHeader(toEmail)
+	safeFrom := cleanHeader(from)
+	safeFromName := cleanHeader(fromName)
+	safeSubject := cleanHeader(subject)
+	fromHeader := safeFrom
+	if safeFromName != "" {
+		fromHeader = fmt.Sprintf("%s <%s>", safeFromName, safeFrom)
+	}
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+
+	msg := strings.Join([]string{
+		"From: " + fromHeader,
+		"To: " + safeTo,
+		"Subject: " + safeSubject,
+		"MIME-Version: 1.0",
+		"Content-Type: text/plain; charset=UTF-8",
+		"",
+		body,
+	}, "\r\n")
+
+	var smtpAuth smtp.Auth
+	if strings.TrimSpace(username) != "" || strings.TrimSpace(password) != "" {
+		smtpAuth = smtp.PlainAuth("", strings.TrimSpace(username), strings.TrimSpace(password), host)
+	}
+
+	enc := strings.ToLower(strings.TrimSpace(encryption))
+	if enc == "" {
+		if port == 465 {
+			enc = "ssl"
+		} else {
+			enc = "starttls"
+		}
+	}
+
+	tlsCfg := &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
+	var client *smtp.Client
+	if enc == "ssl" || enc == "smtps" {
+		conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 8 * time.Second}, "tcp", addr, tlsCfg)
+		if err != nil {
+			return err
+		}
+		c, err := smtp.NewClient(conn, host)
+		if err != nil {
+			_ = conn.Close()
+			return err
+		}
+		client = c
+	} else {
+		conn, err := net.DialTimeout("tcp", addr, 8*time.Second)
+		if err != nil {
+			return err
+		}
+		c, err := smtp.NewClient(conn, host)
+		if err != nil {
+			_ = conn.Close()
+			return err
+		}
+		client = c
+		if enc == "starttls" {
+			if ok, _ := client.Extension("STARTTLS"); ok {
+				if err := client.StartTLS(tlsCfg); err != nil {
+					_ = client.Close()
+					return err
+				}
+			}
+		}
+	}
+	defer client.Close()
+
+	if smtpAuth != nil {
+		if err := client.Auth(smtpAuth); err != nil {
+			return err
+		}
+	}
+	if err := client.Mail(safeFrom); err != nil {
+		return err
+	}
+	if err := client.Rcpt(safeTo); err != nil {
+		return err
+	}
+	wc, err := client.Data()
+	if err != nil {
+		return err
+	}
+	if _, err := wc.Write([]byte(msg)); err != nil {
+		_ = wc.Close()
+		return err
+	}
+	if err := wc.Close(); err != nil {
+		return err
+	}
+	return client.Quit()
 }
 
 // ConsumeOAuthState validates and immediately destroys the single-use PKCE state.

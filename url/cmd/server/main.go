@@ -64,7 +64,7 @@ func main() {
 	geoLocator := geoip.NewLocator(filepath.Join(dataDir, "GeoLite2-City.mmdb"))
 	auditLogger := audit.NewLogger(store, filepath.Join(dataDir, "audit"), cfg.AuditRetentionDays, cfg.AuditMaxRows)
 	authService := auth.NewService(cfgManager, store)
-	mcpServer := mcp.NewServer(store, cacheLayer, auditLogger)
+	mcpServer := mcp.NewServer(store, cacheLayer, auditLogger, cfgManager)
 	sched := scheduler.New(store, auditLogger, dataDir)
 	if cfg.Initialized {
 		sched.StartWithConfig(cfg)

@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -25,13 +26,15 @@ import (
 	"github.com/wimotek/url/internal/config"
 	"github.com/wimotek/url/internal/db"
 	"github.com/wimotek/url/internal/geoip"
+	"github.com/wimotek/url/internal/healthcheck"
 	"github.com/wimotek/url/internal/mcp"
 	"github.com/wimotek/url/internal/scheduler"
 )
 
 const (
-	sessionCookieName = "wimotek_session"
-	oauthTxCookieName = "wimotek_oauth_tx"
+	sessionCookieName      = "wimotek_session"
+	oauthTxCookieName      = "wimotek_oauth_tx"
+	oauthPendingCookieName = "wimotek_oauth_pending"
 )
 
 type Deps struct {
@@ -51,13 +54,20 @@ type Deps struct {
 }
 
 type authUser struct {
-	ID           string `json:"id"`
-	Email        string `json:"email"`
-	Name         string `json:"name"`
-	Role         string `json:"role"`
-	Tier         string `json:"tier"`
-	Status       string `json:"status"`
-	AuthProvider string `json:"auth_provider"`
+	ID               string          `json:"id"`
+	Email            string          `json:"email"`
+	Name             string          `json:"name"`
+	Role             string          `json:"role"`
+	Tier             string          `json:"tier"`
+	Status           string          `json:"status"`
+	AuthProvider     string          `json:"auth_provider"`
+	EmailVerified    bool            `json:"emailVerified"`
+	OAuthBound       bool            `json:"oauthBound"`
+	HasLocalPassword bool            `json:"hasLocalPassword"`
+	ApiMcpAccess     string          `json:"apiMcpAccess"`
+	CanUseApiMcp     bool            `json:"canUseApiMcp"`
+	ViaApiKey        bool            `json:"-"`
+	ApiKeyScopes     map[string]bool `json:"-"`
 }
 
 func NewRouter(d Deps) http.Handler {
@@ -65,6 +75,7 @@ func NewRouter(d Deps) http.Handler {
 	fileServer := http.FileServer(http.FS(d.StaticFS))
 
 	serveSPA := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
 		r2 := r.Clone(r.Context())
 		r2.URL.Path = "/"
 		fileServer.ServeHTTP(w, r2)
@@ -76,27 +87,115 @@ func NewRouter(d Deps) http.Handler {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
 			return nil, false
 		}
-		claims, err := d.Auth.VerifyToken(token)
-		if err != nil {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
-			return nil, false
-		}
 		conn := d.Store.DB()
 		if conn == nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "database not initialized"})
 			return nil, false
 		}
+		cfg := d.Config.Get()
+
+		// Support scoped, owner-isolated Bearer API Keys (wmk_live_...)
+		if strings.HasPrefix(token, "wmk_live_") {
+			sum := sha256.Sum256([]byte(token))
+			keyHash := hex.EncodeToString(sum[:])
+			var keyID, scopesCSV string
+			var revoked bool
+			var expiresAt sql.NullTime
+			var u authUser
+			var oauthSub, pwHash string
+			err := conn.QueryRowContext(
+				r.Context(),
+				`SELECT k.id, k.scopes, k.revoked, k.expires_at,
+				        u.id, u.email, u.name, u.role, u.tier, u.status, u.auth_provider, u.email_verified,
+				        COALESCE(u.oauth_sub,''), COALESCE(u.password_hash,''), COALESCE(u.api_mcp_access,'inherit')
+				 FROM api_keys k
+				 INNER JOIN users u ON u.id = k.user_id
+				 WHERE k.key_hash = ? LIMIT 1`,
+				keyHash,
+			).Scan(
+				&keyID, &scopesCSV, &revoked, &expiresAt,
+				&u.ID, &u.Email, &u.Name, &u.Role, &u.Tier, &u.Status, &u.AuthProvider, &u.EmailVerified,
+				&oauthSub, &pwHash, &u.ApiMcpAccess,
+			)
+			if err != nil || revoked {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid or revoked API key"})
+				return nil, false
+			}
+			if expiresAt.Valid && time.Now().UTC().After(expiresAt.Time.UTC()) {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "API key has expired"})
+				return nil, false
+			}
+			if u.Status != "active" {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "account is disabled"})
+				return nil, false
+			}
+			u.CanUseApiMcp = cfg.CanUserUseApiMcp(u.Role, u.Tier, u.ApiMcpAccess)
+			if !u.CanUseApiMcp {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "当前账号或所属等级未开启 API / MCP 功能，请联系管理员开通"})
+				return nil, false
+			}
+			u.OAuthBound = strings.TrimSpace(oauthSub) != ""
+			u.HasLocalPassword = strings.TrimSpace(pwHash) != ""
+			u.ViaApiKey = true
+			u.ApiKeyScopes = make(map[string]bool)
+			for _, sc := range strings.Split(scopesCSV, ",") {
+				if clean := strings.TrimSpace(sc); clean != "" {
+					u.ApiKeyScopes[clean] = true
+				}
+			}
+			go func(kid string) {
+				_ = d.Store.WithWriteLock(func(c *sql.DB) error {
+					_, e := c.Exec(`UPDATE api_keys SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?`, kid)
+					return e
+				})
+			}(keyID)
+			return &u, true
+		}
+
+		claims, err := d.Auth.VerifyToken(token)
+		if err != nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
+			return nil, false
+		}
 		var u authUser
+		var oauthSub, pwHash string
 		err = conn.QueryRowContext(
 			r.Context(),
-			`SELECT id, email, name, role, tier, status, auth_provider FROM users WHERE id = ? LIMIT 1`,
+			`SELECT id, email, name, role, tier, status, auth_provider, email_verified, COALESCE(oauth_sub,''), COALESCE(password_hash,''), COALESCE(api_mcp_access,'inherit') FROM users WHERE id = ? LIMIT 1`,
 			claims.UserID,
-		).Scan(&u.ID, &u.Email, &u.Name, &u.Role, &u.Tier, &u.Status, &u.AuthProvider)
+		).Scan(&u.ID, &u.Email, &u.Name, &u.Role, &u.Tier, &u.Status, &u.AuthProvider, &u.EmailVerified, &oauthSub, &pwHash, &u.ApiMcpAccess)
 		if err != nil || u.Status != "active" {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "account inactive or not found"})
 			return nil, false
 		}
+		u.OAuthBound = strings.TrimSpace(oauthSub) != ""
+		u.HasLocalPassword = strings.TrimSpace(pwHash) != ""
+		u.CanUseApiMcp = cfg.CanUserUseApiMcp(u.Role, u.Tier, u.ApiMcpAccess)
 		return &u, true
+	}
+
+	requireSessionUser := func(w http.ResponseWriter, r *http.Request) (*authUser, bool) {
+		u, ok := requireUser(w, r)
+		if !ok {
+			return nil, false
+		}
+		if u.ViaApiKey {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "API Key 仅限调用短链/统计/MCP 接口，不能操作账号或管理后台设置"})
+			return nil, false
+		}
+		return u, true
+	}
+
+	hasScope := func(u *authUser, scopes ...string) bool {
+		if !u.ViaApiKey {
+			return true
+		}
+		for _, sc := range scopes {
+			if u.ApiKeyScopes[sc] {
+				return true
+			}
+		}
+		return false
 	}
 
 	isAdminRole := func(role string) bool {
@@ -118,15 +217,18 @@ func NewRouter(d Deps) http.Handler {
 	mux.HandleFunc("/api/setup/status", func(w http.ResponseWriter, _ *http.Request) {
 		cfg := d.Config.Get()
 		writeJSON(w, http.StatusOK, map[string]any{
-			"initialized":         cfg.Initialized,
-			"locked":              d.Config.IsLocked(),
-			"oauth_active":        cfg.IsOAuthActive(),
-			"oauth_auto_redirect": cfg.OAuth.AutoRedirect,
-			"oauth_issuer_url":    cfg.EffectiveOAuthIssuer(),
-			"oauth_client_id":     cfg.EffectiveOAuthClientID(),
-			"admin_path":          cfg.AdminPath,
-			"antibot_mode":        cfg.AntiBot.Mode,
-			"turnstile_site_key":  cfg.EffectiveTurnstileSiteKey(),
+			"initialized":                cfg.Initialized,
+			"locked":                     d.Config.IsLocked(),
+			"oauth_active":               cfg.IsOAuthActive(),
+			"oauth_auto_redirect":        cfg.OAuth.AutoRedirect,
+			"oauth_issuer_url":           cfg.EffectiveOAuthIssuer(),
+			"oauth_client_id":            cfg.EffectiveOAuthClientID(),
+			"admin_path":                 cfg.AdminPath,
+			"antibot_mode":               cfg.AntiBot.Mode,
+			"turnstile_site_key":         cfg.EffectiveTurnstileSiteKey(),
+			"allow_registration":         cfg.AllowRegistration,
+			"require_email_verification": cfg.RequireEmailVerification,
+			"smtp_configured":            cfg.IsSMTPConfigured(),
 		})
 	})
 
@@ -310,59 +412,40 @@ func NewRouter(d Deps) http.Handler {
 
 		var user authUser
 		err = conn.QueryRow(
-			`SELECT id, email, name, role, tier, status, auth_provider FROM users WHERE oauth_sub = ? LIMIT 1`,
+			`SELECT id, email, name, role, tier, status, auth_provider, email_verified FROM users WHERE oauth_sub = ? LIMIT 1`,
 			info.Sub,
-		).Scan(&user.ID, &user.Email, &user.Name, &user.Role, &user.Tier, &user.Status, &user.AuthProvider)
+		).Scan(&user.ID, &user.Email, &user.Name, &user.Role, &user.Tier, &user.Status, &user.AuthProvider, &user.EmailVerified)
 
-		if err == sql.ErrNoRows && info.EmailVerified && strings.TrimSpace(info.Email) != "" {
-			normEmail := strings.ToLower(strings.TrimSpace(info.Email))
-			err = conn.QueryRow(
-				`SELECT id, email, name, role, tier, status, auth_provider FROM users WHERE email = ? LIMIT 1`,
-				normEmail,
-			).Scan(&user.ID, &user.Email, &user.Name, &user.Role, &user.Tier, &user.Status, &user.AuthProvider)
-			if err == nil {
-				_ = d.Store.WithWriteLock(func(c *sql.DB) error {
-					_, e := c.Exec(`UPDATE users SET oauth_sub = ?, auth_provider = 'wimotek_oauth', last_login_at = CURRENT_TIMESTAMP WHERE id = ?`, info.Sub, user.ID)
-					return e
-				})
-				user.AuthProvider = "wimotek_oauth"
-			}
-		}
-
+		// First-time / unbound OAuth user: never silently auto-create or auto-merge by email.
+		// Redirect to explicit onboarding screen so user chooses "绑定已有本地账号" or "新建本地账号".
 		if err == sql.ErrNoRows {
-			newID := "usr_oauth_" + auth.RandomToken(6)
-			email := strings.ToLower(strings.TrimSpace(info.Email))
-			if email == "" {
-				email = info.Sub + "@oauth.wimotek.local"
-			}
+			cfg := d.Config.Get()
 			displayName := strings.TrimSpace(info.Name)
 			if displayName == "" {
 				displayName = strings.TrimSpace(info.PreferredName)
 			}
-			if displayName == "" {
-				displayName = email
+			email := strings.ToLower(strings.TrimSpace(info.Email))
+			if displayName == "" && email != "" {
+				displayName = strings.Split(email, "@")[0]
 			}
-			randomHash, _ := auth.HashPassword(auth.RandomToken(16))
-			createErr := d.Store.WithWriteLock(func(c *sql.DB) error {
-				_, e := c.Exec(
-					`INSERT INTO users (id, email, name, password_hash, role, tier, status, auth_provider, oauth_sub, last_login_at) VALUES (?, ?, ?, ?, 'member', 'free', 'active', 'wimotek_oauth', ?, CURRENT_TIMESTAMP)`,
-					newID, email, displayName, randomHash, info.Sub,
-				)
-				return e
+			pendingToken := d.Auth.CreatePendingOAuth(auth.PendingOAuthEntry{
+				Sub:           info.Sub,
+				Email:         email,
+				EmailVerified: info.EmailVerified,
+				Name:          displayName,
+				ReturnTo:      auth.ValidateReturnTo(entry.ReturnTo, cfg.AdminPath),
 			})
-			if createErr != nil {
-				renderOAuthErrorPage(w, http.StatusInternalServerError, "自动创建本地账号失败")
-				return
-			}
-			user = authUser{
-				ID:           newID,
-				Email:        email,
-				Name:         displayName,
-				Role:         "member",
-				Tier:         "free",
-				Status:       "active",
-				AuthProvider: "wimotek_oauth",
-			}
+			http.SetCookie(w, &http.Cookie{
+				Name:     oauthPendingCookieName,
+				Value:    pendingToken,
+				Path:     "/",
+				MaxAge:   600,
+				HttpOnly: true,
+				Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
+				SameSite: http.SameSiteLaxMode,
+			})
+			http.Redirect(w, r, "/?oauth_bind=1", http.StatusFound)
+			return
 		} else if err != nil {
 			renderOAuthErrorPage(w, http.StatusInternalServerError, "读取本地用户记录失败")
 			return
@@ -372,6 +455,11 @@ func NewRouter(d Deps) http.Handler {
 			renderOAuthErrorPage(w, http.StatusForbidden, "该账号已被封禁或停用")
 			return
 		}
+
+		_ = d.Store.WithWriteLock(func(c *sql.DB) error {
+			_, e := c.Exec(`UPDATE users SET last_login_at = CURRENT_TIMESTAMP WHERE id = ?`, user.ID)
+			return e
+		})
 
 		cfg := d.Config.Get()
 		ttl := time.Duration(maxInt(cfg.TrustedDeviceDays, 7)) * 24 * time.Hour
@@ -396,17 +484,273 @@ func NewRouter(d Deps) http.Handler {
 	mux.HandleFunc("/auth/callback", handleOAuthCallback)
 	mux.HandleFunc("/callback", handleOAuthCallback)
 
-	mux.HandleFunc("/logout", func(w http.ResponseWriter, r *http.Request) {
-		clearSessionCookie(w, r)
-		if strings.Contains(r.Header.Get("Accept"), "application/json") || r.Method == http.MethodPost {
-			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "redirect": "/logged-out"})
+	clearPendingOAuthCookie := func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{
+			Name:     oauthPendingCookieName,
+			Value:    "",
+			Path:     "/",
+			MaxAge:   -1,
+			HttpOnly: true,
+			Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
+			SameSite: http.SameSiteLaxMode,
+		})
+	}
+
+	mux.HandleFunc("/api/auth/oauth/pending", func(w http.ResponseWriter, r *http.Request) {
+		c, err := r.Cookie(oauthPendingCookieName)
+		if err != nil || strings.TrimSpace(c.Value) == "" {
+			writeJSON(w, http.StatusOK, map[string]any{"pending": nil})
 			return
 		}
-		http.Redirect(w, r, "/logged-out", http.StatusFound)
+		entry, ok := d.Auth.PeekPendingOAuth(c.Value)
+		if !ok {
+			clearPendingOAuthCookie(w, r)
+			writeJSON(w, http.StatusOK, map[string]any{"pending": nil})
+			return
+		}
+		existingLocal := false
+		if conn := d.Store.DB(); conn != nil && entry.Email != "" {
+			var cnt int
+			_ = conn.QueryRow(`SELECT COUNT(*) FROM users WHERE email = ?`, entry.Email).Scan(&cnt)
+			existingLocal = cnt > 0
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"pending": map[string]any{
+				"email":                entry.Email,
+				"name":                 entry.Name,
+				"emailVerified":        entry.EmailVerified,
+				"existingLocalAccount": existingLocal,
+				"allowRegistration":    d.Config.Get().AllowRegistration,
+			},
+		})
 	})
 
-	mux.HandleFunc("/logged-out", func(w http.ResponseWriter, r *http.Request) {
-		serveSPA(w, r)
+	mux.HandleFunc("/api/auth/oauth/cancel", func(w http.ResponseWriter, r *http.Request) {
+		if c, err := r.Cookie(oauthPendingCookieName); err == nil {
+			d.Auth.DeletePendingOAuth(c.Value)
+		}
+		clearPendingOAuthCookie(w, r)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("/api/auth/oauth/bind", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		c, err := r.Cookie(oauthPendingCookieName)
+		if err != nil || strings.TrimSpace(c.Value) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "OAuth 绑定会话已过期，请重新点击 wimotek/Oauth 登录"})
+			return
+		}
+		pending, ok := d.Auth.PeekPendingOAuth(c.Value)
+		if !ok {
+			clearPendingOAuthCookie(w, r)
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "OAuth 绑定会话已过期，请重新登录"})
+			return
+		}
+		var req struct {
+			Email           string `json:"email"`
+			Password        string `json:"password"`
+			TrustDeviceDays int    `json:"trustDeviceDays"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+			return
+		}
+		email := strings.ToLower(strings.TrimSpace(req.Email))
+		var u authUser
+		var passHash, existingSub string
+		err = d.Store.DB().QueryRowContext(
+			r.Context(),
+			`SELECT id, email, name, password_hash, role, tier, status, auth_provider, oauth_sub, email_verified, COALESCE(api_mcp_access,'inherit') FROM users WHERE email = ? LIMIT 1`,
+			email,
+		).Scan(&u.ID, &u.Email, &u.Name, &passHash, &u.Role, &u.Tier, &u.Status, &u.AuthProvider, &existingSub, &u.EmailVerified, &u.ApiMcpAccess)
+		if err != nil || !auth.VerifyPassword(passHash, req.Password) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "本地账号邮箱或密码错误，无法完成绑定"})
+			return
+		}
+		if u.Status != "active" {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "该本地账号已被停用"})
+			return
+		}
+		if existingSub != "" && existingSub != pending.Sub {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "该本地账号已绑定其他 wimotek/Oauth 身份"})
+			return
+		}
+		if err := d.Store.WithWriteLock(func(conn *sql.DB) error {
+			_, e := conn.Exec(
+				`UPDATE users SET oauth_sub = ?, auth_provider = 'wimotek_oauth', last_login_at = CURRENT_TIMESTAMP WHERE id = ?`,
+				pending.Sub, u.ID,
+			)
+			return e
+		}); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "绑定账号失败"})
+			return
+		}
+		u.AuthProvider = "wimotek_oauth"
+		u.OAuthBound = true
+		u.HasLocalPassword = true
+		u.CanUseApiMcp = d.Config.Get().CanUserUseApiMcp(u.Role, u.Tier, u.ApiMcpAccess)
+		d.Auth.DeletePendingOAuth(c.Value)
+		clearPendingOAuthCookie(w, r)
+
+		days := req.TrustDeviceDays
+		var ttl time.Duration
+		cookieMaxAge := 0
+		if days <= 0 {
+			ttl = 12 * time.Hour
+			cookieMaxAge = 0
+		} else {
+			if days > 30 {
+				days = 30
+			}
+			ttl = time.Duration(days) * 24 * time.Hour
+			cookieMaxAge = int(ttl.Seconds())
+		}
+		token, err := d.Auth.SignToken(auth.SessionClaims{
+			UserID:   u.ID,
+			Email:    u.Email,
+			Role:     u.Role,
+			IssuedAt: time.Now().Unix(),
+			Expires:  time.Now().Add(ttl).Unix(),
+			Provider: "wimotek_oauth",
+		})
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "会话签发失败"})
+			return
+		}
+		setSessionCookie(w, r, token, cookieMaxAge)
+		d.Audit.Record(u.Email, "oauth.bind_local", "/api/auth/oauth/bind", clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Bound wimotek/Oauth identity to existing local account")
+		writeJSON(w, http.StatusOK, map[string]any{"token": token, "user": u})
+	})
+
+	mux.HandleFunc("/api/auth/oauth/register", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		cfg := d.Config.Get()
+		if !cfg.AllowRegistration {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "管理员已关闭所有新用户注册，仅允许绑定已有本地账号"})
+			return
+		}
+		c, err := r.Cookie(oauthPendingCookieName)
+		if err != nil || strings.TrimSpace(c.Value) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "OAuth 注册会话已过期，请重新点击 wimotek/Oauth 登录"})
+			return
+		}
+		pending, ok := d.Auth.PeekPendingOAuth(c.Value)
+		if !ok {
+			clearPendingOAuthCookie(w, r)
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "OAuth 注册会话已过期，请重新登录"})
+			return
+		}
+		var req struct {
+			Name            string `json:"name"`
+			Password        string `json:"password"`
+			TrustDeviceDays int    `json:"trustDeviceDays"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+			return
+		}
+		email := strings.ToLower(strings.TrimSpace(pending.Email))
+		if email == "" {
+			email = pending.Sub + "@oauth.wimotek.local"
+		}
+		nickname := strings.TrimSpace(req.Name)
+		if nickname == "" {
+			nickname = strings.TrimSpace(pending.Name)
+		}
+		if nickname == "" {
+			nickname = strings.Split(email, "@")[0]
+		}
+		if len([]rune(nickname)) > 48 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "用户昵称长度不能超过 48 个字符"})
+			return
+		}
+		rawPass := strings.TrimSpace(req.Password)
+		if rawPass != "" && len(rawPass) < 8 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "若设置本地密码，长度至少需要 8 位"})
+			return
+		}
+		passHash := ""
+		if rawPass != "" {
+			var err error
+			passHash, err = auth.HashPassword(rawPass)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "password hashing failed"})
+				return
+			}
+		}
+		newID := "usr_oauth_" + auth.RandomToken(6)
+		createErr := d.Store.WithWriteLock(func(conn *sql.DB) error {
+			_, e := conn.Exec(
+				`INSERT INTO users (id, email, name, password_hash, role, tier, status, auth_provider, oauth_sub, email_verified, api_mcp_access, last_login_at) VALUES (?, ?, ?, ?, 'member', 'free', 'active', 'wimotek_oauth', ?, ?, 'inherit', CURRENT_TIMESTAMP)`,
+				newID, email, nickname, passHash, pending.Sub, pending.EmailVerified,
+			)
+			return e
+		})
+		if createErr != nil {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "该邮箱已存在本地账号，请切换至「绑定已有本地账号」"})
+			return
+		}
+		u := authUser{
+			ID:               newID,
+			Email:            email,
+			Name:             nickname,
+			Role:             "member",
+			Tier:             "free",
+			Status:           "active",
+			AuthProvider:     "wimotek_oauth",
+			EmailVerified:    pending.EmailVerified,
+			OAuthBound:       true,
+			HasLocalPassword: passHash != "",
+			ApiMcpAccess:     "inherit",
+			CanUseApiMcp:     cfg.CanUserUseApiMcp("member", "free", "inherit"),
+		}
+		d.Auth.DeletePendingOAuth(c.Value)
+		clearPendingOAuthCookie(w, r)
+
+		days := req.TrustDeviceDays
+		var ttl time.Duration
+		cookieMaxAge := 0
+		if days <= 0 {
+			ttl = 12 * time.Hour
+			cookieMaxAge = 0
+		} else {
+			if days > 30 {
+				days = 30
+			}
+			ttl = time.Duration(days) * 24 * time.Hour
+			cookieMaxAge = int(ttl.Seconds())
+		}
+		token, err := d.Auth.SignToken(auth.SessionClaims{
+			UserID:   u.ID,
+			Email:    u.Email,
+			Role:     u.Role,
+			IssuedAt: time.Now().Unix(),
+			Expires:  time.Now().Add(ttl).Unix(),
+			Provider: "wimotek_oauth",
+		})
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "会话签发失败"})
+			return
+		}
+		setSessionCookie(w, r, token, cookieMaxAge)
+		d.Audit.Record(u.Email, "oauth.register_local", "/api/auth/oauth/register", clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Created new local account linked to wimotek/Oauth")
+		writeJSON(w, http.StatusCreated, map[string]any{"token": token, "user": u})
+	})
+
+	mux.HandleFunc("/logout", func(w http.ResponseWriter, r *http.Request) {
+		clearSessionCookie(w, r)
+		clearPendingOAuthCookie(w, r)
+		if strings.Contains(r.Header.Get("Accept"), "application/json") || r.Method == http.MethodPost {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "redirect": "/"})
+			return
+		}
+		http.Redirect(w, r, "/", http.StatusFound)
 	})
 
 	// OAuth Webhook for instant ban & session revocation
@@ -568,12 +912,12 @@ func NewRouter(d Deps) http.Handler {
 
 		email := strings.ToLower(strings.TrimSpace(req.Email))
 		var u authUser
-		var passHash string
+		var passHash, oauthSub string
 		err := d.Store.DB().QueryRowContext(
 			r.Context(),
-			`SELECT id, email, name, password_hash, role, tier, status, auth_provider FROM users WHERE email = ? LIMIT 1`,
+			`SELECT id, email, name, password_hash, role, tier, status, auth_provider, email_verified, COALESCE(oauth_sub,''), COALESCE(api_mcp_access,'inherit') FROM users WHERE email = ? LIMIT 1`,
 			email,
-		).Scan(&u.ID, &u.Email, &u.Name, &passHash, &u.Role, &u.Tier, &u.Status, &u.AuthProvider)
+		).Scan(&u.ID, &u.Email, &u.Name, &passHash, &u.Role, &u.Tier, &u.Status, &u.AuthProvider, &u.EmailVerified, &oauthSub, &u.ApiMcpAccess)
 		if err != nil || !auth.VerifyPassword(passHash, req.Password) {
 			d.Audit.Record(email, "local_login", "/api/auth/login", ip, d.GeoIP.Lookup(r).CountryCode, "failed", "Invalid credentials")
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "邮箱或密码错误"})
@@ -583,6 +927,9 @@ func NewRouter(d Deps) http.Handler {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "该账号已被停用"})
 			return
 		}
+		u.OAuthBound = strings.TrimSpace(oauthSub) != ""
+		u.HasLocalPassword = strings.TrimSpace(passHash) != ""
+		u.CanUseApiMcp = cfg.CanUserUseApiMcp(u.Role, u.Tier, u.ApiMcpAccess)
 
 		d.Auth.ResetLoginAttempts(ip)
 		go func(uid string) {
@@ -593,10 +940,19 @@ func NewRouter(d Deps) http.Handler {
 		}(u.ID)
 
 		days := req.TrustDeviceDays
+		var ttl time.Duration
+		cookieMaxAge := 0
 		if days <= 0 {
-			days = maxInt(cfg.TrustedDeviceDays, 7)
+			// Session-only cookie (expires when browser closes)
+			ttl = 12 * time.Hour
+			cookieMaxAge = 0
+		} else {
+			if days > 30 {
+				days = 30
+			}
+			ttl = time.Duration(days) * 24 * time.Hour
+			cookieMaxAge = int(ttl.Seconds())
 		}
-		ttl := time.Duration(days) * 24 * time.Hour
 		token, err := d.Auth.SignToken(auth.SessionClaims{
 			UserID:   u.ID,
 			Email:    u.Email,
@@ -610,17 +966,480 @@ func NewRouter(d Deps) http.Handler {
 			return
 		}
 
-		setSessionCookie(w, r, token, int(ttl.Seconds()))
-		d.Audit.Record(u.Email, "local_login", "/api/auth/login", ip, d.GeoIP.Lookup(r).CountryCode, "success", "Signed in via local credentials + anti-bot")
+		if days > 0 {
+			go func(uid, rawTok, ua string, exp time.Time) {
+				sum := sha256.Sum256([]byte(rawTok))
+				_ = d.Store.WithWriteLock(func(c *sql.DB) error {
+					_, e := c.Exec(
+						`INSERT INTO trusted_devices (id, user_id, token_hash, user_agent, expires_at) VALUES (?, ?, ?, ?, ?)`,
+						"td_"+auth.RandomToken(6), uid, hex.EncodeToString(sum[:]), ua, exp,
+					)
+					return e
+				})
+			}(u.ID, token, r.UserAgent(), time.Now().Add(ttl))
+		}
+
+		setSessionCookie(w, r, token, cookieMaxAge)
+		d.Audit.Record(u.Email, "local_login", "/api/auth/login", ip, d.GeoIP.Lookup(r).CountryCode, "success", fmt.Sprintf("Signed in via local credentials (trustDeviceDays=%d)", days))
 		writeJSON(w, http.StatusOK, map[string]any{
 			"token": token,
 			"user":  u,
 		})
 	})
 
+	// Send 6-digit email verification code for local registration
+	mux.HandleFunc("/api/auth/send-verification-code", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		cfg := d.Config.Get()
+		if !cfg.AllowRegistration {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "当前未开启新用户自助注册"})
+			return
+		}
+		ip := clientIP(r)
+		win := time.Duration(maxInt(cfg.AntiBot.LoginWindowMinutes, 15)) * time.Minute
+		allowed, _, retrySec := d.Auth.AllowLoginAttempt("emailcode:"+ip, maxInt(cfg.AntiBot.LoginMaxAttempts*2, 10), win)
+		if !allowed {
+			w.Header().Set("Retry-After", strconv.Itoa(retrySec))
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": fmt.Sprintf("请求过于频繁，请 %d 秒后再试", retrySec)})
+			return
+		}
+		var req struct {
+			Email string `json:"email"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+			return
+		}
+		email := strings.ToLower(strings.TrimSpace(req.Email))
+		if !strings.Contains(email, "@") || len(email) > 254 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请输入有效的邮箱地址"})
+			return
+		}
+		if !cfg.IsSMTPConfigured() {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "管理员尚未在「系统设置」中配置 SMTP 发信服务器，暂时无法发送邮箱验证码"})
+			return
+		}
+		code, cooldown, err := d.Auth.IssueEmailVerificationCode(email)
+		if err != nil {
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": err.Error(), "cooldown": cooldown})
+			return
+		}
+		if err := d.Auth.SendVerificationEmail(email, code); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "发送验证邮件失败，请检查 SMTP 配置: " + err.Error()})
+			return
+		}
+		d.Audit.Record(email, "auth.send_email_code", "/api/auth/send-verification-code", ip, d.GeoIP.Lookup(r).CountryCode, "success", "Sent 6-digit registration verification code")
+		writeJSON(w, http.StatusOK, map[string]any{"sent": true, "cooldown": cooldown, "message": "验证码已发送至您的邮箱，10 分钟内有效。"})
+	})
+
+	// Local self-registration with nickname, optional email verification, anti-bot, and trust device
+	mux.HandleFunc("/api/auth/register", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		cfg := d.Config.Get()
+		if !cfg.Initialized || d.Store.DB() == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "system not initialized"})
+			return
+		}
+		if !cfg.AllowRegistration {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "管理员已关闭新用户自助注册"})
+			return
+		}
+		ip := clientIP(r)
+		win := time.Duration(maxInt(cfg.AntiBot.LoginWindowMinutes, 15)) * time.Minute
+		allowed, _, retrySec := d.Auth.AllowLoginAttempt(ip, cfg.AntiBot.LoginMaxAttempts, win)
+		if !allowed {
+			w.Header().Set("Retry-After", strconv.Itoa(retrySec))
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": fmt.Sprintf("操作过于频繁，请 %d 秒后再试", retrySec)})
+			return
+		}
+
+		var req struct {
+			Name             string             `json:"name"`
+			Email            string             `json:"email"`
+			Password         string             `json:"password"`
+			VerificationCode string             `json:"verificationCode"`
+			ChallengeToken   string             `json:"challengeToken"`
+			CaptchaCode      string             `json:"captchaCode"`
+			PowNonce         string             `json:"powNonce"`
+			SliderPosition   float64            `json:"sliderPosition"`
+			SliderDurationMs float64            `json:"sliderDurationMs"`
+			SliderTrail      []auth.SliderPoint `json:"sliderTrail"`
+			Website          string             `json:"website"`
+			TurnstileToken   string             `json:"turnstileToken"`
+			TrustDeviceDays  int                `json:"trustDeviceDays"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid registration payload"})
+			return
+		}
+
+		switch cfg.AntiBot.Mode {
+		case "builtin":
+			err := d.Auth.VerifyHighStrengthChallenge(auth.CaptchaVerifyRequest{
+				ChallengeToken:   req.ChallengeToken,
+				CaptchaCode:      req.CaptchaCode,
+				PowNonce:         req.PowNonce,
+				SliderPosition:   req.SliderPosition,
+				SliderDurationMs: req.SliderDurationMs,
+				SliderTrail:      req.SliderTrail,
+				Honeypot:         req.Website,
+				ClientIP:         ip,
+			})
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+		case "turnstile":
+			if strings.TrimSpace(req.Website) != "" {
+				d.Auth.RecordBlocked()
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bot traffic rejected"})
+				return
+			}
+			if err := d.Auth.VerifyTurnstile(r.Context(), req.TurnstileToken, ip); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+		}
+
+		email := strings.ToLower(strings.TrimSpace(req.Email))
+		nickname := strings.TrimSpace(req.Name)
+		if !strings.Contains(email, "@") || len(email) > 254 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请输入有效的邮箱地址"})
+			return
+		}
+		if len([]rune(nickname)) < 1 || len([]rune(nickname)) > 48 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请输入 1～48 位用户昵称"})
+			return
+		}
+		if len(req.Password) < 8 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "登录密码长度不能少于 8 位"})
+			return
+		}
+		// Email verification is ALWAYS required on local registration
+		if err := d.Auth.VerifyEmailVerificationCode(email, req.VerificationCode); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		emailVerified := true
+
+		hash, err := auth.HashPassword(req.Password)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "password hashing failed"})
+			return
+		}
+		newID := "usr_" + auth.RandomToken(6)
+		err = d.Store.WithWriteLock(func(c *sql.DB) error {
+			_, e := c.Exec(
+				`INSERT INTO users (id, email, name, password_hash, role, tier, status, auth_provider, email_verified, api_mcp_access, last_login_at) VALUES (?, ?, ?, ?, 'member', 'free', 'active', 'local', ?, 'inherit', CURRENT_TIMESTAMP)`,
+				newID, email, nickname, hash, emailVerified,
+			)
+			return e
+		})
+		if err != nil {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "该邮箱已被注册，请直接登录"})
+			return
+		}
+
+		d.Auth.ResetLoginAttempts(ip)
+		u := authUser{
+			ID:               newID,
+			Email:            email,
+			Name:             nickname,
+			Role:             "member",
+			Tier:             "free",
+			Status:           "active",
+			AuthProvider:     "local",
+			EmailVerified:    emailVerified,
+			HasLocalPassword: true,
+			ApiMcpAccess:     "inherit",
+			CanUseApiMcp:     cfg.CanUserUseApiMcp("member", "free", "inherit"),
+		}
+		days := req.TrustDeviceDays
+		var ttl time.Duration
+		cookieMaxAge := 0
+		if days <= 0 {
+			ttl = 12 * time.Hour
+			cookieMaxAge = 0
+		} else {
+			if days > 30 {
+				days = 30
+			}
+			ttl = time.Duration(days) * 24 * time.Hour
+			cookieMaxAge = int(ttl.Seconds())
+		}
+		token, err := d.Auth.SignToken(auth.SessionClaims{
+			UserID:   u.ID,
+			Email:    u.Email,
+			Role:     u.Role,
+			IssuedAt: time.Now().Unix(),
+			Expires:  time.Now().Add(ttl).Unix(),
+			Provider: "local",
+		})
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "token signing failed"})
+			return
+		}
+		setSessionCookie(w, r, token, cookieMaxAge)
+		d.Audit.Record(u.Email, "local_register", "/api/auth/register", ip, d.GeoIP.Lookup(r).CountryCode, "success", fmt.Sprintf("Self-registered user (%s)", nickname))
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"token": token,
+			"user":  u,
+		})
+	})
+
+	// Update own profile nickname
+	mux.HandleFunc("/api/auth/profile", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPatch {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		u, ok := requireSessionUser(w, r)
+		if !ok {
+			return
+		}
+		var req struct {
+			Name string `json:"name"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+			return
+		}
+		nickname := strings.TrimSpace(req.Name)
+		if len([]rune(nickname)) < 1 || len([]rune(nickname)) > 48 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "昵称长度需在 1～48 个字符之间"})
+			return
+		}
+		if err := d.Store.WithWriteLock(func(c *sql.DB) error {
+			_, e := c.Exec(`UPDATE users SET name = ? WHERE id = ?`, nickname, u.ID)
+			return e
+		}); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "更新昵称失败"})
+			return
+		}
+		u.Name = nickname
+		writeJSON(w, http.StatusOK, map[string]any{"user": u})
+	})
+
+	// Send 6-digit verification code to new email address (scoped to current user)
+	mux.HandleFunc("/api/auth/send-email-change-code", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		u, ok := requireSessionUser(w, r)
+		if !ok {
+			return
+		}
+		var req struct {
+			NewEmail string `json:"newEmail"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+			return
+		}
+		newEmail := strings.ToLower(strings.TrimSpace(req.NewEmail))
+		if newEmail == "" || !strings.Contains(newEmail, "@") || len(newEmail) > 120 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请输入有效的新邮箱地址"})
+			return
+		}
+		if strings.EqualFold(newEmail, u.Email) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "新邮箱不能与当前邮箱相同"})
+			return
+		}
+		var conflictID string
+		if err := d.Store.DB().QueryRowContext(r.Context(), `SELECT id FROM users WHERE LOWER(email) = LOWER(?) AND id != ? LIMIT 1`, newEmail, u.ID).Scan(&conflictID); err == nil {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "该邮箱已被其他账号使用"})
+			return
+		}
+		cfg := d.Config.Get()
+		if !cfg.IsSMTPConfigured() {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "SMTP 发信服务尚未配置，请联系管理员完成 SMTP 设置"})
+			return
+		}
+		code, cooldown, err := d.Auth.IssueScopedEmailVerificationCode("change_email:"+u.ID, newEmail)
+		if err != nil {
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": err.Error(), "cooldownSeconds": cooldown})
+			return
+		}
+		if err := d.Auth.SendVerificationEmail(newEmail, code); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "验证码邮件发送失败：" + err.Error()})
+			return
+		}
+		d.Audit.Record(u.Email, "auth.email_change_code", newEmail, clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Sent email change verification code")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"sent":            true,
+			"cooldownSeconds": cooldown,
+			"message":         "6 位验证码已发送至新邮箱，10 分钟内有效。",
+		})
+	})
+
+	// Self-service email change (ALWAYS requires 6-digit email verification code; preserves oauth_sub)
+	mux.HandleFunc("/api/auth/change-email", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		u, ok := requireSessionUser(w, r)
+		if !ok {
+			return
+		}
+		var req struct {
+			NewEmail         string `json:"newEmail"`
+			CurrentPassword  string `json:"currentPassword"`
+			EmailCode        string `json:"emailCode"`
+			VerificationCode string `json:"verificationCode"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+			return
+		}
+		newEmail := strings.ToLower(strings.TrimSpace(req.NewEmail))
+		if newEmail == "" || !strings.Contains(newEmail, "@") || len(newEmail) > 120 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请输入有效的新邮箱地址"})
+			return
+		}
+		if strings.EqualFold(newEmail, u.Email) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "新邮箱不能与当前邮箱相同"})
+			return
+		}
+		conn := d.Store.DB()
+		var pwHash string
+		if err := conn.QueryRowContext(r.Context(), `SELECT COALESCE(password_hash,'') FROM users WHERE id = ? LIMIT 1`, u.ID).Scan(&pwHash); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "查询账号信息失败"})
+			return
+		}
+		if strings.TrimSpace(pwHash) != "" {
+			if strings.TrimSpace(req.CurrentPassword) == "" || !auth.VerifyPassword(pwHash, req.CurrentPassword) {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "当前本地密码不正确，无法修改邮箱"})
+				return
+			}
+		}
+		var conflictID string
+		if err := conn.QueryRowContext(r.Context(), `SELECT id FROM users WHERE LOWER(email) = LOWER(?) AND id != ? LIMIT 1`, newEmail, u.ID).Scan(&conflictID); err == nil {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "该邮箱已被其他账号使用"})
+			return
+		}
+		// Mandatory 6-digit verification code check for email change
+		code := strings.TrimSpace(req.VerificationCode)
+		if code == "" {
+			code = strings.TrimSpace(req.EmailCode)
+		}
+		if err := d.Auth.VerifyScopedEmailVerificationCode("change_email:"+u.ID, newEmail, code); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		oldEmail := u.Email
+		if err := d.Store.WithWriteLock(func(c *sql.DB) error {
+			// NOTE: Intentionally preserves oauth_sub so wimotek/Oauth binding is unaffected by local email changes.
+			_, e := c.Exec(`UPDATE users SET email = ?, email_verified = TRUE WHERE id = ?`, newEmail, u.ID)
+			return e
+		}); err != nil {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "修改邮箱失败，请确认该邮箱未被占用"})
+			return
+		}
+		u.Email = newEmail
+		u.EmailVerified = true
+		ttl := 14 * 24 * time.Hour
+		newToken, err := d.Auth.SignToken(auth.SessionClaims{
+			UserID:   u.ID,
+			Email:    u.Email,
+			Role:     u.Role,
+			IssuedAt: time.Now().Unix(),
+			Expires:  time.Now().Add(ttl).Unix(),
+			Provider: u.AuthProvider,
+		})
+		if err == nil {
+			setSessionCookie(w, r, newToken, int(ttl.Seconds()))
+		}
+		d.Audit.Record(newEmail, "auth.change_email", oldEmail+" -> "+newEmail, clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Updated local email (OAuth sub preserved)")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"user":       u,
+			"token":      newToken,
+			"oauthBound": u.OAuthBound,
+			"message":    "邮箱已验证并修改成功，原有 wimotek/Oauth 绑定与短链数据均不受影响。",
+		})
+	})
+
+	// Self-service password change (or set local password for OAuth-only users)
+	mux.HandleFunc("/api/auth/change-password", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		u, ok := requireSessionUser(w, r)
+		if !ok {
+			return
+		}
+		var req struct {
+			CurrentPassword string `json:"currentPassword"`
+			NewPassword     string `json:"newPassword"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+			return
+		}
+		if len(req.NewPassword) < 8 || len(req.NewPassword) > 128 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "新密码长度需在 8～128 位之间"})
+			return
+		}
+		conn := d.Store.DB()
+		var pwHash string
+		if err := conn.QueryRowContext(r.Context(), `SELECT COALESCE(password_hash,'') FROM users WHERE id = ? LIMIT 1`, u.ID).Scan(&pwHash); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "查询账号信息失败"})
+			return
+		}
+		if strings.TrimSpace(pwHash) != "" {
+			if strings.TrimSpace(req.CurrentPassword) == "" || !auth.VerifyPassword(pwHash, req.CurrentPassword) {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "当前密码不正确"})
+				return
+			}
+			if req.CurrentPassword == req.NewPassword {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "新密码不能与当前密码相同"})
+				return
+			}
+		}
+		newHash, err := auth.HashPassword(req.NewPassword)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "密码加密失败"})
+			return
+		}
+		if err := d.Store.WithWriteLock(func(c *sql.DB) error {
+			_, e := c.Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, newHash, u.ID)
+			return e
+		}); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "更新密码失败"})
+			return
+		}
+		u.HasLocalPassword = true
+		ttl := 14 * 24 * time.Hour
+		newToken, err := d.Auth.SignToken(auth.SessionClaims{
+			UserID:   u.ID,
+			Email:    u.Email,
+			Role:     u.Role,
+			IssuedAt: time.Now().Unix(),
+			Expires:  time.Now().Add(ttl).Unix(),
+			Provider: u.AuthProvider,
+		})
+		if err == nil {
+			setSessionCookie(w, r, newToken, int(ttl.Seconds()))
+		}
+		d.Audit.Record(u.Email, "auth.change_password", "/api/auth/change-password", clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Updated local login password")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"user":    u,
+			"token":   newToken,
+			"message": "登录密码已更新成功。",
+		})
+	})
+
 	mux.HandleFunc("/api/auth/me", func(w http.ResponseWriter, r *http.Request) {
 		token := extractAuthToken(r)
-		if token == "" {
+		if token == "" || strings.HasPrefix(token, "wmk_live_") {
 			writeJSON(w, http.StatusOK, map[string]any{"authenticated": false})
 			return
 		}
@@ -630,15 +1449,19 @@ func NewRouter(d Deps) http.Handler {
 			return
 		}
 		var u authUser
+		var oauthSub, pwHash string
 		err = d.Store.DB().QueryRowContext(
 			r.Context(),
-			`SELECT id, email, name, role, tier, status, auth_provider FROM users WHERE id = ? LIMIT 1`,
+			`SELECT id, email, name, role, tier, status, auth_provider, email_verified, COALESCE(oauth_sub,''), COALESCE(password_hash,''), COALESCE(api_mcp_access,'inherit') FROM users WHERE id = ? LIMIT 1`,
 			claims.UserID,
-		).Scan(&u.ID, &u.Email, &u.Name, &u.Role, &u.Tier, &u.Status, &u.AuthProvider)
+		).Scan(&u.ID, &u.Email, &u.Name, &u.Role, &u.Tier, &u.Status, &u.AuthProvider, &u.EmailVerified, &oauthSub, &pwHash, &u.ApiMcpAccess)
 		if err != nil || u.Status != "active" {
 			writeJSON(w, http.StatusOK, map[string]any{"authenticated": false})
 			return
 		}
+		u.OAuthBound = strings.TrimSpace(oauthSub) != ""
+		u.HasLocalPassword = strings.TrimSpace(pwHash) != ""
+		u.CanUseApiMcp = d.Config.Get().CanUserUseApiMcp(u.Role, u.Tier, u.ApiMcpAccess)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"authenticated": true,
 			"token":         token,
@@ -647,7 +1470,172 @@ func NewRouter(d Deps) http.Handler {
 	})
 
 	// =========================================================================
-	// Short Links API (Role-enforced 302 vs Admin 301 Cache TTL / 307 + Batch + Per-Link Stats)
+	// Link Groups CRUD (/api/groups, /api/groups/{id})
+	// =========================================================================
+	loadLinkGroups := func(conn *sql.DB) []map[string]any {
+		groups := make([]map[string]any, 0)
+		if conn == nil {
+			return groups
+		}
+		rows, err := conn.Query(`SELECT id, name, description, created_at FROM link_groups ORDER BY created_at ASC`)
+		if err != nil {
+			return groups
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var gid, gname, gdesc string
+			var gcreated time.Time
+			if rows.Scan(&gid, &gname, &gdesc, &gcreated) == nil {
+				groups = append(groups, map[string]any{
+					"id":          gid,
+					"name":        gname,
+					"description": gdesc,
+					"createdAt":   gcreated.UTC().Format(time.RFC3339),
+				})
+			}
+		}
+		return groups
+	}
+
+	computeUserQuota := func(conn *sql.DB, u *authUser, cfg config.Config) (used int, limit *int, remaining *int, allowed bool, reason string) {
+		if conn != nil {
+			_ = conn.QueryRow(`SELECT COUNT(1) FROM short_links WHERE owner_id = ? AND is_system_protected = FALSE`, u.ID).Scan(&used)
+		}
+		if u.Role == "super_admin" || u.Tier == "unlimited" {
+			return used, nil, nil, true, ""
+		}
+		policies := cfg.TierPolicies
+		if len(policies) == 0 {
+			policies = config.DefaultTierPolicies()
+		}
+		for _, p := range policies {
+			if p.Tier == u.Tier {
+				if p.MaxLinks == nil {
+					return used, nil, nil, true, ""
+				}
+				lim := *p.MaxLinks
+				rem := lim - used
+				if rem < 0 {
+					rem = 0
+				}
+				if used >= lim {
+					return used, &lim, &rem, false, fmt.Sprintf("当前级别 (%s) 短链配额已达上限 (%d/%d)，请升级级别或删除旧短链", p.Label, used, lim)
+				}
+				return used, &lim, &rem, true, ""
+			}
+		}
+		return used, nil, nil, true, ""
+	}
+
+	checkDomainTier := func(conn *sql.DB, u *authUser, domHost string) (bool, string) {
+		if isAdminRole(u.Role) || conn == nil {
+			return true, ""
+		}
+		var allowedRaw string
+		err := conn.QueryRow(`SELECT allowed_tiers FROM domains WHERE host = ? LIMIT 1`, domHost).Scan(&allowedRaw)
+		if err != nil || strings.TrimSpace(allowedRaw) == "" {
+			return true, ""
+		}
+		parts := strings.Split(allowedRaw, ",")
+		for _, part := range parts {
+			if strings.EqualFold(strings.TrimSpace(part), u.Tier) {
+				return true, ""
+			}
+		}
+		return false, fmt.Sprintf("域名 %s 仅对以下用户级别开放: %s", domHost, strings.TrimSpace(allowedRaw))
+	}
+
+	mux.HandleFunc("/api/groups", func(w http.ResponseWriter, r *http.Request) {
+		u, ok := requireUser(w, r)
+		if !ok {
+			return
+		}
+		conn := d.Store.DB()
+		switch r.Method {
+		case http.MethodGet:
+			writeJSON(w, http.StatusOK, map[string]any{"groups": loadLinkGroups(conn)})
+		case http.MethodPost:
+			var req struct {
+				Name        string `json:"name"`
+				Description string `json:"description"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+				return
+			}
+			name := strings.TrimSpace(req.Name)
+			if name == "" || len([]rune(name)) > 64 {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "分组名称不能为空且不超过 64 个字符"})
+				return
+			}
+			desc := strings.TrimSpace(req.Description)
+			newID := "grp_" + auth.RandomToken(4)
+			now := time.Now().UTC()
+			err := d.Store.WithWriteLock(func(c *sql.DB) error {
+				_, e := c.Exec(`INSERT INTO link_groups (id, name, description, created_at) VALUES (?, ?, ?, ?)`, newID, name, desc, now)
+				return e
+			})
+			if err != nil {
+				writeJSON(w, http.StatusConflict, map[string]string{"error": "分组名称已存在或创建失败"})
+				return
+			}
+			d.Audit.Record(u.Email, "group.create", name, clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Created link group")
+			writeJSON(w, http.StatusCreated, map[string]any{
+				"group": map[string]any{
+					"id":          newID,
+					"name":        name,
+					"description": desc,
+					"createdAt":   now.Format(time.RFC3339),
+				},
+			})
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		}
+	})
+
+	mux.HandleFunc("/api/groups/", func(w http.ResponseWriter, r *http.Request) {
+		u, ok := requireUser(w, r)
+		if !ok {
+			return
+		}
+		if r.Method != http.MethodDelete {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		if !isAdminRole(u.Role) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "仅管理员可删除短链分组"})
+			return
+		}
+		gid := strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/api/groups/"))
+		if gid == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "group id required"})
+			return
+		}
+		err := d.Store.WithWriteLock(func(c *sql.DB) error {
+			_, _ = c.Exec(`UPDATE short_links SET group_id = NULL, updated_at = CURRENT_TIMESTAMP WHERE group_id = ?`, gid)
+			res, e := c.Exec(`DELETE FROM link_groups WHERE id = ?`, gid)
+			if e != nil {
+				return e
+			}
+			if rowsAffected, _ := res.RowsAffected(); rowsAffected == 0 {
+				return sql.ErrNoRows
+			}
+			return nil
+		})
+		if err == sql.ErrNoRows {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "group not found"})
+			return
+		}
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		d.Audit.Record(u.Email, "group.delete", gid, clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Deleted link group and ungrouped links")
+		writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+	})
+
+	// =========================================================================
+	// Short Links API (Full Business Parity: Groups, Quotas, Password/Expiry, Health Check, Batch)
 	// =========================================================================
 	mux.HandleFunc("/api/links", func(w http.ResponseWriter, r *http.Request) {
 		u, ok := requireUser(w, r)
@@ -655,15 +1643,30 @@ func NewRouter(d Deps) http.Handler {
 			return
 		}
 		conn := d.Store.DB()
+		cfg := d.Config.Get()
 
 		switch r.Method {
 		case http.MethodGet:
+			if !hasScope(u, "links:read") {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "API Key 缺少 links:read 权限"})
+				return
+			}
+			query := `
+				SELECT l.id, l.slug, l.domain, l.target_url, l.title, l.group_id, COALESCE(g.name, ''),
+				       l.seo_description, l.seo_indexable, l.redirect_code, l.cache_ttl_seconds,
+				       l.password_hash, l.expires_at, l.max_clicks, l.clicks, l.unique_clicks,
+				       l.enabled, l.is_system_protected, l.owner_id, COALESCE(usr.name, l.owner_id),
+				       COALESCE(l.health_status, 'unknown'), COALESCE(l.health_http_code, 0),
+				       COALESCE(l.health_error, ''), l.health_checked_at, l.created_at, l.updated_at
+				FROM short_links l
+				LEFT JOIN link_groups g ON l.group_id = g.id
+				LEFT JOIN users usr ON l.owner_id = usr.id`
 			var rows *sql.Rows
 			var err error
 			if isAdminRole(u.Role) {
-				rows, err = conn.Query(`SELECT id, slug, domain, target_url, title, seo_description, seo_indexable, redirect_code, cache_ttl_seconds, clicks, unique_clicks, enabled, is_system_protected, owner_id, created_at FROM short_links ORDER BY created_at DESC LIMIT 500`)
+				rows, err = conn.Query(query + ` ORDER BY l.created_at DESC LIMIT 500`)
 			} else {
-				rows, err = conn.Query(`SELECT id, slug, domain, target_url, title, seo_description, seo_indexable, redirect_code, cache_ttl_seconds, clicks, unique_clicks, enabled, is_system_protected, owner_id, created_at FROM short_links WHERE owner_id = ? ORDER BY created_at DESC LIMIT 500`, u.ID)
+				rows, err = conn.Query(query+` WHERE l.owner_id = ? ORDER BY l.created_at DESC LIMIT 500`, u.ID)
 			}
 			if err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -672,44 +1675,111 @@ func NewRouter(d Deps) http.Handler {
 			defer rows.Close()
 			list := make([]map[string]any, 0)
 			for rows.Next() {
-				var id, slug, dom, target, title, seoDesc, ownerID string
+				var id, slug, dom, target, title, groupName, seoDesc, pwdHash, ownerID, ownerName string
+				var groupID sql.NullString
 				var seoIdx, enabled, protected bool
-				var redir, ttl int
+				var redir, ttl, healthCode int
+				var healthStatus, healthErr string
+				var maxClicks sql.NullInt64
 				var clicks, uniqueClicks int64
-				var createdAt time.Time
-				if err := rows.Scan(&id, &slug, &dom, &target, &title, &seoDesc, &seoIdx, &redir, &ttl, &clicks, &uniqueClicks, &enabled, &protected, &ownerID, &createdAt); err == nil {
+				var expiresAt, healthCheckedAt sql.NullTime
+				var createdAt, updatedAt time.Time
+				if err := rows.Scan(
+					&id, &slug, &dom, &target, &title, &groupID, &groupName,
+					&seoDesc, &seoIdx, &redir, &ttl,
+					&pwdHash, &expiresAt, &maxClicks, &clicks, &uniqueClicks,
+					&enabled, &protected, &ownerID, &ownerName,
+					&healthStatus, &healthCode, &healthErr, &healthCheckedAt, &createdAt, &updatedAt,
+				); err == nil {
+					var grpVal any
+					if groupID.Valid && groupID.String != "" {
+						grpVal = groupID.String
+					}
+					var expVal any
+					if expiresAt.Valid {
+						expVal = expiresAt.Time.UTC().Format(time.RFC3339)
+					}
+					var maxVal any
+					if maxClicks.Valid && maxClicks.Int64 > 0 {
+						maxVal = maxClicks.Int64
+					}
+					var checkedVal any
+					if healthCheckedAt.Valid {
+						checkedVal = healthCheckedAt.Time.UTC().Format(time.RFC3339)
+					}
 					list = append(list, map[string]any{
 						"id":                id,
 						"slug":              slug,
 						"domain":            dom,
 						"targetUrl":         target,
 						"title":             title,
+						"groupId":           grpVal,
+						"groupName":         groupName,
 						"seoDescription":    seoDesc,
 						"seoIndexable":      seoIdx,
 						"redirectCode":      redir,
 						"cacheTtlSeconds":   ttl,
+						"hasPassword":       strings.TrimSpace(pwdHash) != "",
+						"expiresAt":         expVal,
+						"maxClicks":         maxVal,
 						"clicks":            clicks,
 						"uniqueClicks":      uniqueClicks,
 						"enabled":           enabled,
 						"isSystemProtected": protected,
 						"ownerId":           ownerID,
+						"ownerName":         ownerName,
+						"healthStatus":      healthStatus,
+						"healthHttpCode":    healthCode,
+						"healthError":       healthErr,
+						"healthCheckedAt":   checkedVal,
 						"createdAt":         createdAt.UTC().Format(time.RFC3339),
+						"updatedAt":         updatedAt.UTC().Format(time.RFC3339),
 					})
 				}
 			}
-			writeJSON(w, http.StatusOK, map[string]any{"links": list})
+			used, lim, rem, _, _ := computeUserQuota(conn, u, cfg)
+			policies := cfg.TierPolicies
+			if len(policies) == 0 {
+				policies = config.DefaultTierPolicies()
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"links":        list,
+				"groups":       loadLinkGroups(conn),
+				"tierPolicies": policies,
+				"currentUserQuota": map[string]any{
+					"tier":      u.Tier,
+					"used":      used,
+					"limit":     lim,
+					"remaining": rem,
+				},
+			})
 
 		case http.MethodPost:
+			if !hasScope(u, "links:write") {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "API Key 缺少 links:write 权限"})
+				return
+			}
+			_, _, _, quotaAllowed, quotaReason := computeUserQuota(conn, u, cfg)
+			if !quotaAllowed {
+				d.Audit.Record(u.Email, "link.create_blocked", "/api/links", clientIP(r), d.GeoIP.Lookup(r).CountryCode, "blocked", quotaReason)
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": quotaReason})
+				return
+			}
+
 			var req struct {
-				TargetURL         string `json:"targetUrl"`
-				Slug              string `json:"slug"`
-				Domain            string `json:"domain"`
-				Title             string `json:"title"`
-				SeoDescription    string `json:"seoDescription"`
-				SeoIndexable      *bool  `json:"seoIndexable"`
-				RedirectCode      int    `json:"redirectCode"`
-				CacheTtlSeconds   int    `json:"cacheTtlSeconds"`
-				IsSystemProtected bool   `json:"isSystemProtected"`
+				TargetURL         string  `json:"targetUrl"`
+				Slug              string  `json:"slug"`
+				Domain            string  `json:"domain"`
+				GroupID           *string `json:"groupId"`
+				Title             string  `json:"title"`
+				SeoDescription    string  `json:"seoDescription"`
+				SeoIndexable      *bool   `json:"seoIndexable"`
+				RedirectCode      int     `json:"redirectCode"`
+				CacheTtlSeconds   int     `json:"cacheTtlSeconds"`
+				Password          string  `json:"password"`
+				ExpiresAt         *string `json:"expiresAt"`
+				MaxClicks         *int    `json:"maxClicks"`
+				IsSystemProtected bool    `json:"isSystemProtected"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
@@ -723,7 +1793,6 @@ func NewRouter(d Deps) http.Handler {
 			if slug == "" {
 				slug = auth.RandomToken(3)
 			}
-			cfg := d.Config.Get()
 			if strings.EqualFold("/"+slug, cfg.AdminPath) || isReservedSlug(slug) {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "slug conflicts with a reserved system route"})
 				return
@@ -732,6 +1801,49 @@ func NewRouter(d Deps) http.Handler {
 			if dom == "" {
 				dom = cfg.IssuerHostname()
 			}
+			if okDom, domReason := checkDomainTier(conn, u, dom); !okDom {
+				d.Audit.Record(u.Email, "link.domain_denied", dom, clientIP(r), d.GeoIP.Lookup(r).CountryCode, "blocked", domReason)
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": domReason})
+				return
+			}
+
+			// Resolve optional groupId
+			var groupIDVal any
+			var groupName string
+			if req.GroupID != nil && strings.TrimSpace(*req.GroupID) != "" {
+				gid := strings.TrimSpace(*req.GroupID)
+				if err := conn.QueryRow(`SELECT name FROM link_groups WHERE id = ?`, gid).Scan(&groupName); err == nil {
+					groupIDVal = gid
+				}
+			}
+
+			// Hash optional link access password
+			pwdHash := ""
+			if strings.TrimSpace(req.Password) != "" {
+				hashed, hashErr := auth.HashPassword(strings.TrimSpace(req.Password))
+				if hashErr != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to hash password"})
+					return
+				}
+				pwdHash = hashed
+			}
+
+			// Parse optional expiresAt
+			var expVal any
+			var expStr any
+			if req.ExpiresAt != nil && strings.TrimSpace(*req.ExpiresAt) != "" {
+				if parsed, okTime := parseFlexibleTime(*req.ExpiresAt); okTime {
+					expVal = parsed.UTC()
+					expStr = parsed.UTC().Format(time.RFC3339)
+				}
+			}
+
+			// Optional maxClicks
+			var maxClicksVal any
+			if req.MaxClicks != nil && *req.MaxClicks > 0 {
+				maxClicksVal = *req.MaxClicks
+			}
+
 			// Role enforcement: regular users are strictly fixed to HTTP 302 (cache_ttl_seconds=0)
 			redirectCode := 302
 			cacheTTL := 0
@@ -751,12 +1863,14 @@ func NewRouter(d Deps) http.Handler {
 			if title == "" {
 				title = slug
 			}
+			targetURL := strings.TrimSpace(req.TargetURL)
 			newID := "lnk_" + auth.RandomToken(6)
+			now := time.Now().UTC()
 			err := d.Store.WithWriteLock(func(c *sql.DB) error {
 				_, e := c.Exec(
-					`INSERT INTO short_links (id, slug, domain, target_url, title, seo_description, seo_indexable, redirect_code, cache_ttl_seconds, enabled, is_system_protected, owner_id)
-					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, TRUE, ?, ?)`,
-					newID, slug, dom, strings.TrimSpace(req.TargetURL), title, strings.TrimSpace(req.SeoDescription), seoIdx, redirectCode, cacheTTL, req.IsSystemProtected, u.ID,
+					`INSERT INTO short_links (id, slug, domain, target_url, title, group_id, seo_description, seo_indexable, redirect_code, cache_ttl_seconds, password_hash, expires_at, max_clicks, enabled, is_system_protected, owner_id, health_status, health_http_code, health_error, created_at, updated_at)
+					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, TRUE, ?, ?, 'unknown', 0, '', ?, ?)`,
+					newID, slug, dom, targetURL, title, groupIDVal, strings.TrimSpace(req.SeoDescription), seoIdx, redirectCode, cacheTTL, pwdHash, expVal, maxClicksVal, req.IsSystemProtected, u.ID, now, now,
 				)
 				return e
 			})
@@ -764,15 +1878,91 @@ func NewRouter(d Deps) http.Handler {
 				writeJSON(w, http.StatusConflict, map[string]string{"error": "short link slug already exists or DB error"})
 				return
 			}
-			d.Audit.Record(u.Email, "create_link", "/"+slug, clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", fmt.Sprintf("HTTP %d (TTL=%ds)", redirectCode, cacheTTL))
-			writeJSON(w, http.StatusCreated, map[string]any{"id": newID, "slug": slug, "redirectCode": redirectCode, "cacheTtlSeconds": cacheTTL})
+
+			// Non-blocking background URL health check on create
+			if cfg.HealthCheck.AutoCheckOnCreate {
+				timeoutSec := healthcheck.NormalizeTimeoutSec(cfg.HealthCheck.TimeoutSeconds)
+				go func(linkID, dst string, tSec int) {
+					ctx, cancel := context.WithTimeout(context.Background(), time.Duration(tSec+2)*time.Second)
+					defer cancel()
+					healthcheck.CheckAndSaveLink(ctx, d.Store, linkID, dst, tSec)
+				}(newID, targetURL, timeoutSec)
+			}
+
+			d.Audit.Record(u.Email, "create_link", "/"+slug, clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", fmt.Sprintf("HTTP %d (TTL=%ds, Group=%s)", redirectCode, cacheTTL, groupName))
+			writeJSON(w, http.StatusCreated, map[string]any{
+				"id":              newID,
+				"slug":            slug,
+				"redirectCode":    redirectCode,
+				"cacheTtlSeconds": cacheTTL,
+				"link": map[string]any{
+					"id":                newID,
+					"slug":              slug,
+					"domain":            dom,
+					"targetUrl":         targetURL,
+					"title":             title,
+					"groupId":           groupIDVal,
+					"groupName":         groupName,
+					"seoDescription":    strings.TrimSpace(req.SeoDescription),
+					"seoIndexable":      seoIdx,
+					"redirectCode":      redirectCode,
+					"cacheTtlSeconds":   cacheTTL,
+					"hasPassword":       pwdHash != "",
+					"expiresAt":         expStr,
+					"maxClicks":         maxClicksVal,
+					"clicks":            0,
+					"uniqueClicks":      0,
+					"enabled":           true,
+					"isSystemProtected": req.IsSystemProtected,
+					"ownerId":           u.ID,
+					"ownerName":         u.Name,
+					"healthStatus":      "unknown",
+					"healthHttpCode":    0,
+					"healthError":       "",
+					"healthCheckedAt":   nil,
+					"createdAt":         now.Format(time.RFC3339),
+					"updatedAt":         now.Format(time.RFC3339),
+				},
+			})
 
 		default:
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		}
 	})
 
-	// Batch link updates (supports admin batch 301 + Cache TTL / 302 / 307)
+	// On-demand batch/all URL health check
+	mux.HandleFunc("/api/links/check-health", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		u, ok := requireUser(w, r)
+		if !ok {
+			return
+		}
+		if !hasScope(u, "links:write") {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "API Key 缺少 links:write 权限"})
+			return
+		}
+		var req struct {
+			IDs []string `json:"ids"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		ownerFilter := ""
+		if !isAdminRole(u.Role) {
+			ownerFilter = u.ID
+		}
+		timeoutSec := healthcheck.NormalizeTimeoutSec(d.Config.Get().HealthCheck.TimeoutSeconds)
+		summary, err := healthcheck.CheckLinksBatch(r.Context(), d.Store, req.IDs, ownerFilter, timeoutSec)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		d.Audit.Record(u.Email, "link.health_check", fmt.Sprintf("%d links", summary.Checked), clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", fmt.Sprintf("Checked %d: %d healthy, %d invalid", summary.Checked, summary.Healthy, summary.Invalid))
+		writeJSON(w, http.StatusOK, summary)
+	})
+
+	// Batch link updates (supports group move, enable/pause, SEO, admin 301+TTL/302/307, delete, and health check)
 	mux.HandleFunc("/api/links/batch", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
@@ -782,9 +1972,14 @@ func NewRouter(d Deps) http.Handler {
 		if !ok {
 			return
 		}
+		if !hasScope(u, "links:write") {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "API Key 缺少 links:write 权限"})
+			return
+		}
 		var req struct {
 			IDs             []string `json:"ids"`
 			Action          string   `json:"action"`
+			GroupID         *string  `json:"groupId"`
 			RedirectCode    int      `json:"redirectCode"`
 			CacheTtlSeconds int      `json:"cacheTtlSeconds"`
 			SeoIndexable    *bool    `json:"seoIndexable"`
@@ -798,7 +1993,38 @@ func NewRouter(d Deps) http.Handler {
 			return
 		}
 
+		if req.Action == "check_health" {
+			ownerFilter := ""
+			if !isAdminRole(u.Role) {
+				ownerFilter = u.ID
+			}
+			timeoutSec := healthcheck.NormalizeTimeoutSec(d.Config.Get().HealthCheck.TimeoutSeconds)
+			summary, err := healthcheck.CheckLinksBatch(r.Context(), d.Store, req.IDs, ownerFilter, timeoutSec)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
+			d.Audit.Record(u.Email, "link.batch_check_health", fmt.Sprintf("%d links", summary.Checked), clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", fmt.Sprintf("Checked %d: %d healthy, %d invalid", summary.Checked, summary.Healthy, summary.Invalid))
+			writeJSON(w, http.StatusOK, map[string]any{
+				"affected":         summary.Checked,
+				"skippedProtected": len(req.IDs) - summary.Checked,
+				"healthy":          summary.Healthy,
+				"invalid":          summary.Invalid,
+			})
+			return
+		}
+
+		var resolvedGroupID any
+		if req.Action == "set_group" && req.GroupID != nil && strings.TrimSpace(*req.GroupID) != "" {
+			gid := strings.TrimSpace(*req.GroupID)
+			var existsName string
+			if err := d.Store.DB().QueryRow(`SELECT name FROM link_groups WHERE id = ?`, gid).Scan(&existsName); err == nil {
+				resolvedGroupID = gid
+			}
+		}
+
 		affected := 0
+		skippedProtected := 0
 		_ = d.Store.WithWriteLock(func(c *sql.DB) error {
 			for _, id := range req.IDs {
 				var ownerID string
@@ -807,11 +2033,13 @@ func NewRouter(d Deps) http.Handler {
 					continue
 				}
 				if !isAdminRole(u.Role) && ownerID != u.ID {
+					skippedProtected++
 					continue
 				}
 				switch req.Action {
 				case "delete":
 					if protected {
+						skippedProtected++
 						continue
 					}
 					if _, err := c.Exec(`DELETE FROM short_links WHERE id = ? AND is_system_protected = FALSE`, id); err == nil {
@@ -823,6 +2051,10 @@ func NewRouter(d Deps) http.Handler {
 					}
 				case "pause":
 					if _, err := c.Exec(`UPDATE short_links SET enabled = FALSE, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, id); err == nil {
+						affected++
+					}
+				case "set_group":
+					if _, err := c.Exec(`UPDATE short_links SET group_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, resolvedGroupID, id); err == nil {
 						affected++
 					}
 				case "set_seo":
@@ -847,10 +2079,11 @@ func NewRouter(d Deps) http.Handler {
 			}
 			return nil
 		})
-		writeJSON(w, http.StatusOK, map[string]any{"affected": affected})
+		d.Audit.Record(u.Email, "link.batch_"+req.Action, fmt.Sprintf("%d links", affected), clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", fmt.Sprintf("Affected %d, skipped %d", affected, skippedProtected))
+		writeJSON(w, http.StatusOK, map[string]any{"affected": affected, "skippedProtected": skippedProtected})
 	})
 
-	// Single Link PATCH / DELETE / GET stats
+	// Single Link PATCH / DELETE / GET stats / POST check-health
 	mux.HandleFunc("/api/links/", func(w http.ResponseWriter, r *http.Request) {
 		u, ok := requireUser(w, r)
 		if !ok {
@@ -859,8 +2092,54 @@ func NewRouter(d Deps) http.Handler {
 		rest := strings.TrimPrefix(r.URL.Path, "/api/links/")
 		conn := d.Store.DB()
 
+		// POST /api/links/{id}/check-health
+		if strings.HasSuffix(rest, "/check-health") && r.Method == http.MethodPost {
+			if !hasScope(u, "links:write") {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "API Key 缺少 links:write 权限"})
+				return
+			}
+			id := strings.TrimSuffix(rest, "/check-health")
+			var slug, dom, target, ownerID string
+			err := conn.QueryRow(`SELECT slug, domain, target_url, owner_id FROM short_links WHERE id = ?`, id).Scan(&slug, &dom, &target, &ownerID)
+			if err == sql.ErrNoRows {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "short link not found"})
+				return
+			}
+			if !isAdminRole(u.Role) && ownerID != u.ID {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+				return
+			}
+			timeoutSec := healthcheck.NormalizeTimeoutSec(d.Config.Get().HealthCheck.TimeoutSeconds)
+			res := healthcheck.CheckAndSaveLink(r.Context(), d.Store, id, target, timeoutSec)
+			auditStatus := "success"
+			auditDetail := fmt.Sprintf("HTTP %d (%dms)", res.HTTPCode, res.LatencyMs)
+			if res.Status != "healthy" {
+				auditStatus = "failed"
+				auditDetail = fmt.Sprintf("%s (%dms)", res.Error, res.LatencyMs)
+			}
+			d.Audit.Record(u.Email, "link.health_check", dom+"/"+slug, clientIP(r), d.GeoIP.Lookup(r).CountryCode, auditStatus, auditDetail)
+			writeJSON(w, http.StatusOK, map[string]any{
+				"probe": res,
+				"link": map[string]any{
+					"id":              id,
+					"slug":            slug,
+					"domain":          dom,
+					"targetUrl":       target,
+					"healthStatus":    res.Status,
+					"healthHttpCode":  res.HTTPCode,
+					"healthError":     res.Error,
+					"healthCheckedAt": res.CheckedAt.UTC().Format(time.RFC3339),
+				},
+			})
+			return
+		}
+
 		// GET /api/links/{id}/stats
 		if strings.HasSuffix(rest, "/stats") && r.Method == http.MethodGet {
+			if !hasScope(u, "analytics:read", "links:read") {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "API Key 缺少 analytics:read 权限"})
+				return
+			}
 			id := strings.TrimSuffix(rest, "/stats")
 			var slug, dom, target, title, ownerID string
 			var redir, ttl int
@@ -937,13 +2216,16 @@ func NewRouter(d Deps) http.Handler {
 		}
 
 		id := rest
-		var ownerID, slug, targetURL, title string
+		var ownerID, slug, curDomain, targetURL, title, seoDesc, pwdHash string
+		var groupID sql.NullString
+		var expiresAt sql.NullTime
+		var maxClicks sql.NullInt64
 		var protected, enabled, seoIdx bool
 		var curCode, curTTL int
 		err := conn.QueryRow(
-			`SELECT owner_id, slug, target_url, title, is_system_protected, enabled, seo_indexable, redirect_code, cache_ttl_seconds FROM short_links WHERE id = ?`,
+			`SELECT owner_id, slug, domain, target_url, title, group_id, seo_description, password_hash, expires_at, max_clicks, is_system_protected, enabled, seo_indexable, redirect_code, cache_ttl_seconds FROM short_links WHERE id = ?`,
 			id,
-		).Scan(&ownerID, &slug, &targetURL, &title, &protected, &enabled, &seoIdx, &curCode, &curTTL)
+		).Scan(&ownerID, &slug, &curDomain, &targetURL, &title, &groupID, &seoDesc, &pwdHash, &expiresAt, &maxClicks, &protected, &enabled, &seoIdx, &curCode, &curTTL)
 		if err == sql.ErrNoRows {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "short link not found"})
 			return
@@ -952,19 +2234,39 @@ func NewRouter(d Deps) http.Handler {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
 			return
 		}
+		if !hasScope(u, "links:write") {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "API Key 缺少 links:write 权限"})
+			return
+		}
 
 		switch r.Method {
 		case http.MethodPatch:
+			rawBytes, readErr := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+			if readErr != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+				return
+			}
+			var rawMap map[string]json.RawMessage
+			if err := json.Unmarshal(rawBytes, &rawMap); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+				return
+			}
 			var req struct {
 				TargetURL         *string `json:"targetUrl"`
+				Domain            *string `json:"domain"`
+				GroupID           *string `json:"groupId"`
 				Title             *string `json:"title"`
+				SeoDescription    *string `json:"seoDescription"`
 				Enabled           *bool   `json:"enabled"`
 				IsSystemProtected *bool   `json:"isSystemProtected"`
 				SeoIndexable      *bool   `json:"seoIndexable"`
 				RedirectCode      *int    `json:"redirectCode"`
 				CacheTtlSeconds   *int    `json:"cacheTtlSeconds"`
+				ExpiresAt         *string `json:"expiresAt"`
+				MaxClicks         *int    `json:"maxClicks"`
+				Password          *string `json:"password"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			if err := json.Unmarshal(rawBytes, &req); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
 				return
 			}
@@ -972,15 +2274,51 @@ func NewRouter(d Deps) http.Handler {
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": "普通用户固定 HTTP 302，无权修改跳转码或 301 回源缓存"})
 				return
 			}
+
+			targetChanged := false
 			if req.TargetURL != nil {
 				if !isSafeHTTPURL(*req.TargetURL) {
 					writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid targetUrl"})
 					return
 				}
-				targetURL = strings.TrimSpace(*req.TargetURL)
+				nextTarget := strings.TrimSpace(*req.TargetURL)
+				if nextTarget != targetURL {
+					targetURL = nextTarget
+					targetChanged = true
+				}
+			}
+			if req.Domain != nil && strings.TrimSpace(*req.Domain) != "" && strings.TrimSpace(*req.Domain) != curDomain {
+				nextDom := strings.TrimSpace(*req.Domain)
+				if okDom, domReason := checkDomainTier(conn, u, nextDom); !okDom {
+					writeJSON(w, http.StatusForbidden, map[string]string{"error": domReason})
+					return
+				}
+				var dup int
+				_ = conn.QueryRow(`SELECT COUNT(1) FROM short_links WHERE domain = ? AND slug = ? AND id <> ?`, nextDom, slug, id).Scan(&dup)
+				if dup > 0 {
+					writeJSON(w, http.StatusConflict, map[string]string{"error": fmt.Sprintf("短码 %s 在域名 %s 下已存在", slug, nextDom)})
+					return
+				}
+				curDomain = nextDom
+			}
+			if _, hasGroupKey := rawMap["groupId"]; hasGroupKey {
+				if req.GroupID == nil || strings.TrimSpace(*req.GroupID) == "" {
+					groupID = sql.NullString{Valid: false}
+				} else {
+					gid := strings.TrimSpace(*req.GroupID)
+					var gname string
+					if err := conn.QueryRow(`SELECT name FROM link_groups WHERE id = ?`, gid).Scan(&gname); err == nil {
+						groupID = sql.NullString{String: gid, Valid: true}
+					} else {
+						groupID = sql.NullString{Valid: false}
+					}
+				}
 			}
 			if req.Title != nil {
 				title = strings.TrimSpace(*req.Title)
+			}
+			if req.SeoDescription != nil {
+				seoDesc = strings.TrimSpace(*req.SeoDescription)
 			}
 			if req.IsSystemProtected != nil {
 				protected = *req.IsSystemProtected
@@ -990,6 +2328,28 @@ func NewRouter(d Deps) http.Handler {
 			}
 			if req.SeoIndexable != nil {
 				seoIdx = *req.SeoIndexable
+			}
+			if _, hasExpKey := rawMap["expiresAt"]; hasExpKey {
+				if req.ExpiresAt == nil || strings.TrimSpace(*req.ExpiresAt) == "" {
+					expiresAt = sql.NullTime{Valid: false}
+				} else if parsed, okTime := parseFlexibleTime(*req.ExpiresAt); okTime {
+					expiresAt = sql.NullTime{Time: parsed.UTC(), Valid: true}
+				}
+			}
+			if _, hasMaxKey := rawMap["maxClicks"]; hasMaxKey {
+				if req.MaxClicks == nil || *req.MaxClicks <= 0 {
+					maxClicks = sql.NullInt64{Valid: false}
+				} else {
+					maxClicks = sql.NullInt64{Int64: int64(*req.MaxClicks), Valid: true}
+				}
+			}
+			if req.Password != nil {
+				trimmedPwd := strings.TrimSpace(*req.Password)
+				if trimmedPwd == "" {
+					pwdHash = ""
+				} else if hashed, hashErr := auth.HashPassword(trimmedPwd); hashErr == nil {
+					pwdHash = hashed
+				}
 			}
 			if req.RedirectCode != nil && isAdminRole(u.Role) {
 				if *req.RedirectCode == 301 || *req.RedirectCode == 302 || *req.RedirectCode == 307 {
@@ -1005,14 +2365,50 @@ func NewRouter(d Deps) http.Handler {
 			} else {
 				curTTL = 0
 			}
-			_ = d.Store.WithWriteLock(func(c *sql.DB) error {
+
+			var grpArg any
+			if groupID.Valid {
+				grpArg = groupID.String
+			}
+			var expArg any
+			if expiresAt.Valid {
+				expArg = expiresAt.Time.UTC()
+			}
+			var maxArg any
+			if maxClicks.Valid {
+				maxArg = maxClicks.Int64
+			}
+
+			err = d.Store.WithWriteLock(func(c *sql.DB) error {
+				if targetChanged {
+					_, e := c.Exec(
+						`UPDATE short_links SET domain = ?, target_url = ?, title = ?, group_id = ?, seo_description = ?, password_hash = ?, expires_at = ?, max_clicks = ?, enabled = ?, is_system_protected = ?, seo_indexable = ?, redirect_code = ?, cache_ttl_seconds = ?, health_status = 'unknown', health_http_code = 0, health_error = '', health_checked_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+						curDomain, targetURL, title, grpArg, seoDesc, pwdHash, expArg, maxArg, enabled, protected, seoIdx, curCode, curTTL, id,
+					)
+					return e
+				}
 				_, e := c.Exec(
-					`UPDATE short_links SET target_url = ?, title = ?, enabled = ?, is_system_protected = ?, seo_indexable = ?, redirect_code = ?, cache_ttl_seconds = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
-					targetURL, title, enabled, protected, seoIdx, curCode, curTTL, id,
+					`UPDATE short_links SET domain = ?, target_url = ?, title = ?, group_id = ?, seo_description = ?, password_hash = ?, expires_at = ?, max_clicks = ?, enabled = ?, is_system_protected = ?, seo_indexable = ?, redirect_code = ?, cache_ttl_seconds = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+					curDomain, targetURL, title, grpArg, seoDesc, pwdHash, expArg, maxArg, enabled, protected, seoIdx, curCode, curTTL, id,
 				)
 				return e
 			})
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
 			_ = d.Cache.Delete(r.Context(), "slug:"+slug)
+
+			cfg := d.Config.Get()
+			if targetChanged && cfg.HealthCheck.AutoCheckOnCreate {
+				timeoutSec := healthcheck.NormalizeTimeoutSec(cfg.HealthCheck.TimeoutSeconds)
+				go func(linkID, dst string, tSec int) {
+					ctx, cancel := context.WithTimeout(context.Background(), time.Duration(tSec+2)*time.Second)
+					defer cancel()
+					healthcheck.CheckAndSaveLink(ctx, d.Store, linkID, dst, tSec)
+				}(id, targetURL, timeoutSec)
+			}
+
 			writeJSON(w, http.StatusOK, map[string]any{"updated": true, "isSystemProtected": protected, "redirectCode": curCode, "cacheTtlSeconds": curTTL})
 
 		case http.MethodDelete:
@@ -1036,15 +2432,29 @@ func NewRouter(d Deps) http.Handler {
 	// Global Analytics + Referring Websites (来源网站信息)
 	// =========================================================================
 	mux.HandleFunc("/api/analytics", func(w http.ResponseWriter, r *http.Request) {
-		_, ok := requireUser(w, r)
+		u, ok := requireUser(w, r)
 		if !ok {
 			return
 		}
+		if !hasScope(u, "analytics:read", "links:read") {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "API Key 缺少 analytics:read 权限"})
+			return
+		}
 		conn := d.Store.DB()
+		admin := isAdminRole(u.Role)
 		var totalClicks, uniqueClicks, activeLinks int64
-		_ = conn.QueryRow(`SELECT COALESCE(SUM(clicks),0), COALESCE(SUM(unique_clicks),0), COALESCE(SUM(CASE WHEN enabled THEN 1 ELSE 0 END),0) FROM short_links`).Scan(&totalClicks, &uniqueClicks, &activeLinks)
+		if admin {
+			_ = conn.QueryRow(`SELECT COALESCE(SUM(clicks),0), COALESCE(SUM(unique_clicks),0), COALESCE(SUM(CASE WHEN enabled THEN 1 ELSE 0 END),0) FROM short_links`).Scan(&totalClicks, &uniqueClicks, &activeLinks)
+		} else {
+			_ = conn.QueryRow(`SELECT COALESCE(SUM(clicks),0), COALESCE(SUM(unique_clicks),0), COALESCE(SUM(CASE WHEN enabled THEN 1 ELSE 0 END),0) FROM short_links WHERE owner_id = ?`, u.ID).Scan(&totalClicks, &uniqueClicks, &activeLinks)
+		}
 
-		geoRows, _ := conn.QueryContext(r.Context(), `SELECT country_code, region, COUNT(*) AS cnt FROM click_events GROUP BY country_code, region ORDER BY cnt DESC LIMIT 12`)
+		var geoRows *sql.Rows
+		if admin {
+			geoRows, _ = conn.QueryContext(r.Context(), `SELECT country_code, region, COUNT(*) AS cnt FROM click_events GROUP BY country_code, region ORDER BY cnt DESC LIMIT 12`)
+		} else {
+			geoRows, _ = conn.QueryContext(r.Context(), `SELECT c.country_code, c.region, COUNT(*) AS cnt FROM click_events c INNER JOIN short_links l ON l.id = c.link_id WHERE l.owner_id = ? GROUP BY c.country_code, c.region ORDER BY cnt DESC LIMIT 12`, u.ID)
+		}
 		geoList := make([]map[string]any, 0)
 		if geoRows != nil {
 			for geoRows.Next() {
@@ -1057,7 +2467,12 @@ func NewRouter(d Deps) http.Handler {
 			_ = geoRows.Close()
 		}
 
-		siteRows, _ := conn.QueryContext(r.Context(), `SELECT referrer_host, referrer, COUNT(*) AS cnt, COUNT(DISTINCT ip_hash) AS uv FROM click_events GROUP BY referrer_host, referrer ORDER BY cnt DESC LIMIT 20`)
+		var siteRows *sql.Rows
+		if admin {
+			siteRows, _ = conn.QueryContext(r.Context(), `SELECT referrer_host, referrer, COUNT(*) AS cnt, COUNT(DISTINCT ip_hash) AS uv FROM click_events GROUP BY referrer_host, referrer ORDER BY cnt DESC LIMIT 20`)
+		} else {
+			siteRows, _ = conn.QueryContext(r.Context(), `SELECT c.referrer_host, c.referrer, COUNT(*) AS cnt, COUNT(DISTINCT c.ip_hash) AS uv FROM click_events c INNER JOIN short_links l ON l.id = c.link_id WHERE l.owner_id = ? GROUP BY c.referrer_host, c.referrer ORDER BY cnt DESC LIMIT 20`, u.ID)
+		}
 		sites := make([]map[string]any, 0)
 		var totalRef int64
 		if siteRows != nil {
@@ -1080,10 +2495,19 @@ func NewRouter(d Deps) http.Handler {
 			sites[i]["share"] = share
 		}
 
-		recentRows, _ := conn.QueryContext(r.Context(), `
-			SELECT c.id, COALESCE(l.slug,''), COALESCE(l.domain,''), c.referrer_host, c.referrer_url, c.referrer, c.country_code, c.region, c.device, COALESCE(l.redirect_code,302), c.created_at
-			FROM click_events c LEFT JOIN short_links l ON l.id = c.link_id
-			ORDER BY c.created_at DESC LIMIT 30`)
+		var recentRows *sql.Rows
+		if admin {
+			recentRows, _ = conn.QueryContext(r.Context(), `
+				SELECT c.id, COALESCE(l.slug,''), COALESCE(l.domain,''), c.referrer_host, c.referrer_url, c.referrer, c.country_code, c.region, c.device, COALESCE(l.redirect_code,302), c.created_at
+				FROM click_events c LEFT JOIN short_links l ON l.id = c.link_id
+				ORDER BY c.created_at DESC LIMIT 30`)
+		} else {
+			recentRows, _ = conn.QueryContext(r.Context(), `
+				SELECT c.id, COALESCE(l.slug,''), COALESCE(l.domain,''), c.referrer_host, c.referrer_url, c.referrer, c.country_code, c.region, c.device, COALESCE(l.redirect_code,302), c.created_at
+				FROM click_events c INNER JOIN short_links l ON l.id = c.link_id
+				WHERE l.owner_id = ?
+				ORDER BY c.created_at DESC LIMIT 30`, u.ID)
+		}
 		recent := make([]map[string]any, 0)
 		if recentRows != nil {
 			for recentRows.Next() {
@@ -1112,21 +2536,21 @@ func NewRouter(d Deps) http.Handler {
 	})
 
 	// =========================================================================
-	// 307 Local Interstitial Template API
+	// 307 Local Interstitial Template API (Admin-Only)
 	// =========================================================================
 	mux.HandleFunc("/api/interstitial", func(w http.ResponseWriter, r *http.Request) {
-		u, ok := requireUser(w, r)
+		u, ok := requireSessionUser(w, r)
 		if !ok {
+			return
+		}
+		if !isAdminRole(u.Role) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "仅管理员可访问 307 中间页模板设置"})
 			return
 		}
 		switch r.Method {
 		case http.MethodGet:
 			writeJSON(w, http.StatusOK, map[string]any{"interstitial": d.Config.Get().Interstitial})
 		case http.MethodPut:
-			if !isAdminRole(u.Role) {
-				writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin required to edit 307 interstitial template"})
-				return
-			}
 			var next config.InterstitialConfig
 			if err := json.NewDecoder(r.Body).Decode(&next); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid interstitial payload"})
@@ -1153,22 +2577,78 @@ func NewRouter(d Deps) http.Handler {
 	})
 
 	// =========================================================================
-	// Settings (wimotek/Oauth + Anti-Bot + Root 301 Forwarding)
+	// Invalid / Broken Destination URL Interstitial Template API (Admin-Only)
+	// =========================================================================
+	mux.HandleFunc("/api/invalid-interstitial", func(w http.ResponseWriter, r *http.Request) {
+		u, ok := requireSessionUser(w, r)
+		if !ok {
+			return
+		}
+		if !isAdminRole(u.Role) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "仅管理员可访问失效网址提示中间页模板"})
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			writeJSON(w, http.StatusOK, map[string]any{"invalidInterstitial": d.Config.Get().InvalidInterstitial})
+		case http.MethodPut:
+			var next config.InvalidInterstitialConfig
+			if err := json.NewDecoder(r.Body).Decode(&next); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+				return
+			}
+			switch next.Preset {
+			case "maintenance_notice", "clean_status", "dark_terminal", "brand_support":
+			default:
+				next.Preset = "maintenance_notice"
+			}
+			next.PrimaryColor = sanitizeHexColor(next.PrimaryColor)
+			if len(next.CustomHtml) > 32000 {
+				next.CustomHtml = next.CustomHtml[:32000]
+			}
+			cfg := d.Config.Get()
+			cfg.InvalidInterstitial = next
+			if err := d.Config.Save(cfg); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
+			d.Audit.Record(u.Email, "update_invalid_interstitial", "/api/invalid-interstitial", clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", fmt.Sprintf("Enabled=%v Preset=%s", next.Enabled, next.Preset))
+			writeJSON(w, http.StatusOK, map[string]any{"invalidInterstitial": cfg.InvalidInterstitial})
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		}
+	})
+
+	// =========================================================================
+	// Settings (wimotek/Oauth + Anti-Bot + Root 301 Forwarding — Admin-Only)
 	// =========================================================================
 	mux.HandleFunc("/api/settings", func(w http.ResponseWriter, r *http.Request) {
-		u, ok := requireUser(w, r)
+		u, ok := requireSessionUser(w, r)
 		if !ok {
+			return
+		}
+		if !isAdminRole(u.Role) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "仅管理员可查看或修改系统配置"})
 			return
 		}
 		switch r.Method {
 		case http.MethodGet:
 			cfg := d.Config.Get()
 			writeJSON(w, http.StatusOK, map[string]any{
-				"issuerUrl":               cfg.IssuerURL,
-				"adminPath":               cfg.AdminPath,
-				"allowRegistration":       cfg.AllowRegistration,
-				"rootRedirectEnabled":     cfg.RootRedirectEnabled,
-				"rootRedirectUrl":         cfg.RootRedirectURL,
+				"issuerUrl":                    cfg.IssuerURL,
+				"adminPath":                    cfg.AdminPath,
+				"allowRegistration":            cfg.AllowRegistration,
+				"requireEmailVerification":     true,
+				"smtpHost":                     cfg.EffectiveSMTPHost(),
+				"smtpPort":                     maxInt(cfg.SMTP.Port, 587),
+				"smtpEncryption":               cfg.EffectiveSMTPEncryption(),
+				"smtpUsername":                 cfg.EffectiveSMTPUsername(),
+				"smtpFrom":                     cfg.EffectiveSMTPFrom(),
+				"smtpFromName":                 cfg.EffectiveSMTPFromName(),
+				"smtpPasswordConfigured":       cfg.EffectiveSMTPPassword() != "",
+				"smtpConfigured":               cfg.IsSMTPConfigured(),
+				"rootRedirectEnabled":          cfg.RootRedirectEnabled,
+				"rootRedirectUrl":              cfg.RootRedirectURL,
 				"oauthEnabled":                 cfg.OAuth.Enabled,
 				"oauthConfigured":              cfg.EffectiveOAuthSecret() != "",
 				"oauthSecretHint":              maskSecretHint(cfg.EffectiveOAuthSecret()),
@@ -1184,16 +2664,23 @@ func NewRouter(d Deps) http.Handler {
 				"redirectRateLimitPerMin":      cfg.AntiBot.RedirectRatePerMin,
 				"blockedRequestsCount":         d.Auth.BlockedCount(),
 				"seoIndexNowKey":               cfg.SEOIndexNowKey,
+				"autoHealthCheckEnabled":       cfg.HealthCheck.Enabled,
+				"autoCheckOnCreate":            cfg.HealthCheck.AutoCheckOnCreate,
+				"healthCheckTimeoutSec":        healthcheck.NormalizeTimeoutSec(cfg.HealthCheck.TimeoutSeconds),
 				"interstitial":                 cfg.Interstitial,
+				"invalidInterstitial":          cfg.InvalidInterstitial,
 			})
 		case http.MethodPatch:
-			if !isAdminRole(u.Role) {
-				writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin required"})
-				return
-			}
 			var req struct {
 				AdminPath               *string `json:"adminPath"`
 				AllowRegistration       *bool   `json:"allowRegistration"`
+				SMTPHost                *string `json:"smtpHost"`
+				SMTPPort                *int    `json:"smtpPort"`
+				SMTPEncryption          *string `json:"smtpEncryption"`
+				SMTPUsername            *string `json:"smtpUsername"`
+				SMTPPassword            *string `json:"smtpPassword"`
+				SMTPFrom                *string `json:"smtpFrom"`
+				SMTPFromName            *string `json:"smtpFromName"`
 				RootRedirectEnabled     *bool   `json:"rootRedirectEnabled"`
 				RootRedirectURL         *string `json:"rootRedirectUrl"`
 				OAuthAutoRedirect       *bool   `json:"oauthAutoRedirect"`
@@ -1207,12 +2694,16 @@ func NewRouter(d Deps) http.Handler {
 				LoginRateLimitMax       *int    `json:"loginRateLimitMax"`
 				LoginRateLimitWindowMin *int    `json:"loginRateLimitWindowMin"`
 				RedirectRateLimitPerMin *int    `json:"redirectRateLimitPerMin"`
+				AutoHealthCheckEnabled  *bool   `json:"autoHealthCheckEnabled"`
+				AutoCheckOnCreate       *bool   `json:"autoCheckOnCreate"`
+				HealthCheckTimeoutSec   *int    `json:"healthCheckTimeoutSec"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid settings payload"})
 				return
 			}
 			cfg := d.Config.Get()
+			cfg.RequireEmailVerification = true
 			if req.AdminPath != nil {
 				cleanSlug := strings.Trim(strings.TrimSpace(*req.AdminPath), "/")
 				if cleanSlug != "" && isValidAdminPathSlug(cleanSlug) {
@@ -1222,14 +2713,39 @@ func NewRouter(d Deps) http.Handler {
 			if req.AllowRegistration != nil {
 				cfg.AllowRegistration = *req.AllowRegistration
 			}
+			if req.SMTPHost != nil {
+				cfg.SMTP.Host = strings.TrimSpace(*req.SMTPHost)
+			}
+			if req.SMTPPort != nil && *req.SMTPPort > 0 && *req.SMTPPort <= 65535 {
+				cfg.SMTP.Port = *req.SMTPPort
+			}
+			if req.SMTPEncryption != nil {
+				enc := strings.ToLower(strings.TrimSpace(*req.SMTPEncryption))
+				if enc == "starttls" || enc == "ssl" || enc == "none" {
+					cfg.SMTP.Encryption = enc
+				}
+			}
+			if req.SMTPUsername != nil {
+				cfg.SMTP.Username = strings.TrimSpace(*req.SMTPUsername)
+			}
+			if req.SMTPPassword != nil && strings.TrimSpace(*req.SMTPPassword) != "" {
+				cfg.SMTP.Password = strings.TrimSpace(*req.SMTPPassword)
+			}
+			if req.SMTPFrom != nil {
+				cfg.SMTP.From = strings.TrimSpace(*req.SMTPFrom)
+			}
+			if req.SMTPFromName != nil {
+				cfg.SMTP.FromName = strings.TrimSpace(*req.SMTPFromName)
+			}
 			if req.RootRedirectEnabled != nil {
 				cfg.RootRedirectEnabled = *req.RootRedirectEnabled
 			}
 			if req.RootRedirectURL != nil && isSafeHTTPURL(*req.RootRedirectURL) {
 				cfg.RootRedirectURL = strings.TrimSpace(*req.RootRedirectURL)
 			}
-			// Note: OAuth is ONLY enabled via explicit POST /api/oauth/connect; auto-redirect is always enabled by default
-			cfg.OAuth.AutoRedirect = true
+			if req.OAuthAutoRedirect != nil {
+				cfg.OAuth.AutoRedirect = *req.OAuthAutoRedirect
+			}
 			if req.OAuthIssuerURL != nil && isSafeHTTPURL(*req.OAuthIssuerURL) {
 				cfg.OAuth.IssuerURL = strings.TrimRight(strings.TrimSpace(*req.OAuthIssuerURL), "/")
 			}
@@ -1261,12 +2777,177 @@ func NewRouter(d Deps) http.Handler {
 			if req.RedirectRateLimitPerMin != nil && *req.RedirectRateLimitPerMin >= 10 && *req.RedirectRateLimitPerMin <= 10000 {
 				cfg.AntiBot.RedirectRatePerMin = *req.RedirectRateLimitPerMin
 			}
+			reloadCron := false
+			if req.AutoHealthCheckEnabled != nil {
+				cfg.HealthCheck.Enabled = *req.AutoHealthCheckEnabled
+				for i := range cfg.CronTasks {
+					if cfg.CronTasks[i].Key == "url_health_check" {
+						cfg.CronTasks[i].Enabled = *req.AutoHealthCheckEnabled
+					}
+				}
+				reloadCron = true
+			}
+			if req.AutoCheckOnCreate != nil {
+				cfg.HealthCheck.AutoCheckOnCreate = *req.AutoCheckOnCreate
+			}
+			if req.HealthCheckTimeoutSec != nil {
+				cfg.HealthCheck.TimeoutSeconds = healthcheck.NormalizeTimeoutSec(*req.HealthCheckTimeoutSec)
+				reloadCron = true
+			}
 			if err := d.Config.Save(cfg); err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 				return
 			}
-			d.Audit.Record(u.Email, "update_settings", "/api/settings", clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Updated system/OAuth/Anti-Bot config")
+			if reloadCron && d.Scheduler != nil {
+				d.Scheduler.Reload(cfg)
+			}
+			d.Audit.Record(u.Email, "update_settings", "/api/settings", clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Updated system/OAuth/Anti-Bot/HealthCheck/SMTP config")
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		}
+	})
+
+	// Send live SMTP test email (admin-only; supports unsaved draft overrides)
+	mux.HandleFunc("/api/settings/test-smtp", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		u, ok := requireSessionUser(w, r)
+		if !ok {
+			return
+		}
+		if !isAdminRole(u.Role) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "仅管理员可测试 SMTP 发信配置"})
+			return
+		}
+		var req struct {
+			ToEmail        string `json:"toEmail"`
+			SMTPHost       string `json:"smtpHost"`
+			SMTPPort       int    `json:"smtpPort"`
+			SMTPEncryption string `json:"smtpEncryption"`
+			SMTPUsername   string `json:"smtpUsername"`
+			SMTPPassword   string `json:"smtpPassword"`
+			SMTPFrom       string `json:"smtpFrom"`
+			SMTPFromName   string `json:"smtpFromName"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		cfg := d.Config.Get()
+		host := strings.TrimSpace(req.SMTPHost)
+		if host == "" {
+			host = cfg.EffectiveSMTPHost()
+		}
+		port := req.SMTPPort
+		if port <= 0 {
+			port = maxInt(cfg.SMTP.Port, 587)
+		}
+		enc := strings.ToLower(strings.TrimSpace(req.SMTPEncryption))
+		if enc == "" {
+			enc = cfg.EffectiveSMTPEncryption()
+		}
+		username := strings.TrimSpace(req.SMTPUsername)
+		if username == "" {
+			username = cfg.EffectiveSMTPUsername()
+		}
+		password := strings.TrimSpace(req.SMTPPassword)
+		if password == "" {
+			password = cfg.EffectiveSMTPPassword()
+		}
+		from := strings.TrimSpace(req.SMTPFrom)
+		if from == "" {
+			from = cfg.EffectiveSMTPFrom()
+		}
+		fromName := strings.TrimSpace(req.SMTPFromName)
+		if fromName == "" {
+			fromName = cfg.EffectiveSMTPFromName()
+		}
+		toEmail := strings.TrimSpace(req.ToEmail)
+		if toEmail == "" {
+			toEmail = u.Email
+		}
+		if !strings.Contains(toEmail, "@") {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请输入有效的测试收件人邮箱"})
+			return
+		}
+		if err := d.Auth.SendTestEmail(host, port, enc, username, password, from, fromName, toEmail); err != nil {
+			d.Audit.Record(u.Email, "smtp.test", toEmail, clientIP(r), d.GeoIP.Lookup(r).CountryCode, "failed", err.Error())
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "测试邮件发送失败：" + err.Error()})
+			return
+		}
+		d.Audit.Record(u.Email, "smtp.test", toEmail, clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", fmt.Sprintf("Sent SMTP test via %s:%d (%s)", host, port, enc))
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"message": fmt.Sprintf("测试邮件已成功发送至 %s（%s:%d / %s）", toEmail, host, port, strings.ToUpper(enc)),
+		})
+	})
+
+	// Tier Policies management (maxLinks + allowApiMcp — Admin-Only)
+	mux.HandleFunc("/api/tiers", func(w http.ResponseWriter, r *http.Request) {
+		u, ok := requireSessionUser(w, r)
+		if !ok {
+			return
+		}
+		if !isAdminRole(u.Role) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "仅管理员可管理用户等级策略"})
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			cfg := d.Config.Get()
+			policies := cfg.TierPolicies
+			if len(policies) == 0 {
+				policies = config.DefaultTierPolicies()
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"tierPolicies": policies})
+		case http.MethodPatch:
+			var req struct {
+				Tier        string `json:"tier"`
+				MaxLinks    *int   `json:"maxLinks"`
+				HasMaxLinks bool   `json:"-"`
+				AllowApiMcp *bool  `json:"allowApiMcp"`
+			}
+			rawBody, err := io.ReadAll(io.LimitReader(r.Body, 1<<16))
+			if err != nil || json.Unmarshal(rawBody, &req) != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+				return
+			}
+			var rawMap map[string]any
+			_ = json.Unmarshal(rawBody, &rawMap)
+			_, hasMaxLinks := rawMap["maxLinks"]
+
+			cfg := d.Config.Get()
+			if len(cfg.TierPolicies) == 0 {
+				cfg.TierPolicies = config.DefaultTierPolicies()
+			}
+			found := false
+			for i := range cfg.TierPolicies {
+				if cfg.TierPolicies[i].Tier == req.Tier {
+					found = true
+					if hasMaxLinks {
+						if req.MaxLinks == nil || *req.MaxLinks < 0 {
+							cfg.TierPolicies[i].MaxLinks = nil
+						} else {
+							v := *req.MaxLinks
+							cfg.TierPolicies[i].MaxLinks = &v
+						}
+					}
+					if req.AllowApiMcp != nil {
+						cfg.TierPolicies[i].AllowApiMcp = *req.AllowApiMcp
+					}
+					break
+				}
+			}
+			if !found {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "tier not found"})
+				return
+			}
+			if err := d.Config.Save(cfg); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
+			d.Audit.Record(u.Email, "tier.update", req.Tier, clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Updated tier quota/API-MCP policy")
+			writeJSON(w, http.StatusOK, map[string]any{"tierPolicies": cfg.TierPolicies})
 		default:
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		}
@@ -1278,7 +2959,7 @@ func NewRouter(d Deps) http.Handler {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 			return
 		}
-		u, ok := requireUser(w, r)
+		u, ok := requireSessionUser(w, r)
 		if !ok {
 			return
 		}
@@ -1354,7 +3035,7 @@ func NewRouter(d Deps) http.Handler {
 		if req.OAuthRedirectURI != nil && isSafeHTTPURL(*req.OAuthRedirectURI) {
 			cfg.OAuth.RedirectURI = strings.TrimSpace(*req.OAuthRedirectURI)
 		}
-		cfg.OAuth.AutoRedirect = true
+		cfg.OAuth.AutoRedirect = false
 		cfg.OAuth.Enabled = true
 
 		if err := d.Config.Save(cfg); err != nil {
@@ -1374,7 +3055,7 @@ func NewRouter(d Deps) http.Handler {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 			return
 		}
-		u, ok := requireUser(w, r)
+		u, ok := requireSessionUser(w, r)
 		if !ok {
 			return
 		}
@@ -1408,6 +3089,7 @@ func NewRouter(d Deps) http.Handler {
 
 		switch r.Method {
 		case http.MethodGet:
+			admin := isAdminRole(u.Role)
 			rows, err := conn.QueryContext(r.Context(), `
 				SELECT d.id, d.host, d.is_default, d.root_redirect_enabled, d.root_redirect_url, d.allowed_tiers, d.dns_verified, d.created_at,
 				       COUNT(l.id) AS link_count, COALESCE(SUM(l.clicks), 0) AS total_clicks
@@ -1428,10 +3110,26 @@ func NewRouter(d Deps) http.Handler {
 				var linkCount, totalClicks int64
 				if rows.Scan(&id, &host, &isDef, &rootEn, &rootURL, &tiersCSV, &dnsVer, &createdAt, &linkCount, &totalClicks) == nil {
 					tiers := make([]string, 0)
+					allowedForUser := admin
 					for _, t := range strings.Split(tiersCSV, ",") {
 						if tr := strings.TrimSpace(t); tr != "" {
 							tiers = append(tiers, tr)
+							if strings.EqualFold(tr, u.Tier) {
+								allowedForUser = true
+							}
 						}
+					}
+					if !admin {
+						if !allowedForUser {
+							continue
+						}
+						list = append(list, map[string]any{
+							"id":           id,
+							"host":         host,
+							"isDefault":    isDef,
+							"allowedTiers": tiers,
+						})
+						continue
 					}
 					list = append(list, map[string]any{
 						"id":                  id,
@@ -1446,6 +3144,10 @@ func NewRouter(d Deps) http.Handler {
 						"createdAt":           createdAt.UTC().Format(time.RFC3339),
 					})
 				}
+			}
+			if !admin {
+				writeJSON(w, http.StatusOK, map[string]any{"domains": list})
+				return
 			}
 			cfg := d.Config.Get()
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -1509,7 +3211,7 @@ func NewRouter(d Deps) http.Handler {
 	})
 
 	mux.HandleFunc("/api/domains/", func(w http.ResponseWriter, r *http.Request) {
-		u, ok := requireUser(w, r)
+		u, ok := requireSessionUser(w, r)
 		if !ok {
 			return
 		}
@@ -1619,8 +3321,12 @@ func NewRouter(d Deps) http.Handler {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 			return
 		}
-		u, ok := requireUser(w, r)
+		u, ok := requireSessionUser(w, r)
 		if !ok {
+			return
+		}
+		if !isAdminRole(u.Role) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "仅管理员可触发全站搜索引擎推送"})
 			return
 		}
 		var count int
@@ -1640,7 +3346,7 @@ func NewRouter(d Deps) http.Handler {
 	// User Management & Access Control (RBAC + Tiers + Session Revocation)
 	// =========================================================================
 	mux.HandleFunc("/api/users", func(w http.ResponseWriter, r *http.Request) {
-		u, ok := requireUser(w, r)
+		u, ok := requireSessionUser(w, r)
 		if !ok {
 			return
 		}
@@ -1652,12 +3358,13 @@ func NewRouter(d Deps) http.Handler {
 
 		switch r.Method {
 		case http.MethodGet:
+			cfg := d.Config.Get()
 			rows, err := conn.QueryContext(r.Context(), `
-				SELECT u.id, u.email, u.name, u.role, u.tier, u.status, u.auth_provider, u.last_login_at, u.created_at,
+				SELECT u.id, u.email, u.name, u.role, u.tier, u.status, u.auth_provider, u.oauth_sub, u.email_verified, COALESCE(u.api_mcp_access, 'inherit'), u.last_login_at, u.created_at,
 				       COUNT(l.id) AS link_count
 				FROM users u
 				LEFT JOIN short_links l ON l.owner_id = u.id AND l.is_system_protected = FALSE
-				GROUP BY u.id, u.email, u.name, u.role, u.tier, u.status, u.auth_provider, u.last_login_at, u.created_at
+				GROUP BY u.id, u.email, u.name, u.role, u.tier, u.status, u.auth_provider, u.oauth_sub, u.email_verified, u.api_mcp_access, u.last_login_at, u.created_at
 				ORDER BY u.created_at ASC`)
 			if err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -1666,32 +3373,42 @@ func NewRouter(d Deps) http.Handler {
 			defer rows.Close()
 			list := make([]map[string]any, 0)
 			for rows.Next() {
-				var id, email, name, role, tier, status, provider string
+				var id, email, name, role, tier, status, provider, oauthSub, apiMcpAccess string
+				var emailVerified bool
 				var lastLogin sql.NullTime
 				var createdAt time.Time
 				var linkCount int
-				if rows.Scan(&id, &email, &name, &role, &tier, &status, &provider, &lastLogin, &createdAt, &linkCount) == nil {
+				if rows.Scan(&id, &email, &name, &role, &tier, &status, &provider, &oauthSub, &emailVerified, &apiMcpAccess, &lastLogin, &createdAt, &linkCount) == nil {
 					var lastStr any = nil
 					if lastLogin.Valid {
 						lastStr = lastLogin.Time.UTC().Format(time.RFC3339)
 					}
 					list = append(list, map[string]any{
-						"id":           id,
-						"email":        email,
-						"name":         name,
-						"role":         role,
-						"tier":         tier,
-						"status":       status,
-						"authProvider": provider,
-						"linkCount":    linkCount,
-						"lastLoginAt":  lastStr,
-						"createdAt":    createdAt.UTC().Format(time.RFC3339),
+						"id":            id,
+						"email":         email,
+						"name":          name,
+						"role":          role,
+						"tier":          tier,
+						"status":        status,
+						"authProvider":  provider,
+						"oauthBound":    strings.TrimSpace(oauthSub) != "",
+						"emailVerified": emailVerified,
+						"apiMcpAccess":  apiMcpAccess,
+						"canUseApiMcp":  cfg.CanUserUseApiMcp(role, tier, apiMcpAccess),
+						"linkCount":     linkCount,
+						"lastLoginAt":   lastStr,
+						"createdAt":     createdAt.UTC().Format(time.RFC3339),
 					})
 				}
 			}
+			policies := cfg.TierPolicies
+			if len(policies) == 0 {
+				policies = config.DefaultTierPolicies()
+			}
 			writeJSON(w, http.StatusOK, map[string]any{
 				"users":             list,
-				"allowRegistration": d.Config.Get().AllowRegistration,
+				"tierPolicies":      policies,
+				"allowRegistration": cfg.AllowRegistration,
 			})
 
 		case http.MethodPost:
@@ -1732,7 +3449,7 @@ func NewRouter(d Deps) http.Handler {
 			newID := "usr_" + auth.RandomToken(6)
 			err = d.Store.WithWriteLock(func(c *sql.DB) error {
 				_, e := c.Exec(
-					`INSERT INTO users (id, email, name, password_hash, role, tier, status, auth_provider) VALUES (?, ?, ?, ?, ?, ?, 'active', 'local')`,
+					`INSERT INTO users (id, email, name, password_hash, role, tier, status, auth_provider, email_verified, api_mcp_access) VALUES (?, ?, ?, ?, ?, ?, 'active', 'local', TRUE, 'inherit')`,
 					newID, email, name, hash, role, tier,
 				)
 				return e
@@ -1750,7 +3467,7 @@ func NewRouter(d Deps) http.Handler {
 	})
 
 	mux.HandleFunc("/api/users/", func(w http.ResponseWriter, r *http.Request) {
-		u, ok := requireUser(w, r)
+		u, ok := requireSessionUser(w, r)
 		if !ok {
 			return
 		}
@@ -1761,8 +3478,9 @@ func NewRouter(d Deps) http.Handler {
 		id := strings.TrimPrefix(r.URL.Path, "/api/users/")
 		conn := d.Store.DB()
 
-		var targetEmail, targetRole, targetTier, targetStatus string
-		err := conn.QueryRow(`SELECT email, role, tier, status FROM users WHERE id = ?`, id).Scan(&targetEmail, &targetRole, &targetTier, &targetStatus)
+		var targetEmail, targetName, targetRole, targetTier, targetStatus, targetApiMcp string
+		var targetVerified bool
+		err := conn.QueryRow(`SELECT email, name, role, tier, status, email_verified, COALESCE(api_mcp_access, 'inherit') FROM users WHERE id = ?`, id).Scan(&targetEmail, &targetName, &targetRole, &targetTier, &targetStatus, &targetVerified, &targetApiMcp)
 		if err == sql.ErrNoRows {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "user not found"})
 			return
@@ -1771,10 +3489,13 @@ func NewRouter(d Deps) http.Handler {
 		switch r.Method {
 		case http.MethodPatch:
 			var req struct {
-				Role     *string `json:"role"`
-				Tier     *string `json:"tier"`
-				Status   *string `json:"status"`
-				Password *string `json:"password"`
+				Name          *string `json:"name"`
+				Role          *string `json:"role"`
+				Tier          *string `json:"tier"`
+				Status        *string `json:"status"`
+				Password      *string `json:"password"`
+				EmailVerified *bool   `json:"emailVerified"`
+				ApiMcpAccess  *string `json:"apiMcpAccess"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
@@ -1788,6 +3509,12 @@ func NewRouter(d Deps) http.Handler {
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": "不能停用超级管理员或当前登录账号"})
 				return
 			}
+			if req.Name != nil {
+				cleanName := strings.TrimSpace(*req.Name)
+				if len([]rune(cleanName)) >= 1 && len([]rune(cleanName)) <= 48 {
+					targetName = cleanName
+				}
+			}
 			if req.Role != nil && targetRole != "super_admin" && (*req.Role == "admin" || *req.Role == "member") {
 				targetRole = *req.Role
 			}
@@ -1800,16 +3527,22 @@ func NewRouter(d Deps) http.Handler {
 					d.Auth.RevokeUser(id)
 				}
 			}
+			if req.EmailVerified != nil {
+				targetVerified = *req.EmailVerified
+			}
+			if req.ApiMcpAccess != nil && (*req.ApiMcpAccess == "inherit" || *req.ApiMcpAccess == "enabled" || *req.ApiMcpAccess == "disabled") {
+				targetApiMcp = *req.ApiMcpAccess
+			}
 			_ = d.Store.WithWriteLock(func(c *sql.DB) error {
 				if req.Password != nil && len(*req.Password) >= 8 {
 					if h, err := auth.HashPassword(*req.Password); err == nil {
 						_, _ = c.Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, h, id)
 					}
 				}
-				_, e := c.Exec(`UPDATE users SET role = ?, tier = ?, status = ? WHERE id = ?`, targetRole, targetTier, targetStatus, id)
+				_, e := c.Exec(`UPDATE users SET name = ?, role = ?, tier = ?, status = ?, email_verified = ?, api_mcp_access = ? WHERE id = ?`, targetName, targetRole, targetTier, targetStatus, targetVerified, targetApiMcp, id)
 				return e
 			})
-			d.Audit.Record(u.Email, "user.update", targetEmail, clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", fmt.Sprintf("role=%s tier=%s status=%s", targetRole, targetTier, targetStatus))
+			d.Audit.Record(u.Email, "user.update", targetEmail, clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", fmt.Sprintf("name=%s role=%s tier=%s status=%s apiMcp=%s", targetName, targetRole, targetTier, targetStatus, targetApiMcp))
 			writeJSON(w, http.StatusOK, map[string]any{"updated": true})
 
 		case http.MethodDelete:
@@ -1834,8 +3567,12 @@ func NewRouter(d Deps) http.Handler {
 	// REST API Keys & MCP Server Management
 	// =========================================================================
 	mux.HandleFunc("/api/apikeys", func(w http.ResponseWriter, r *http.Request) {
-		u, ok := requireUser(w, r)
+		u, ok := requireSessionUser(w, r)
 		if !ok {
+			return
+		}
+		if !u.CanUseApiMcp {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "当前账号或所属等级未开启 API / MCP 功能，请联系管理员开通"})
 			return
 		}
 		conn := d.Store.DB()
@@ -1908,8 +3645,10 @@ func NewRouter(d Deps) http.Handler {
 				"links:read":     true,
 				"links:write":    true,
 				"analytics:read": true,
-				"domains:read":   true,
 				"mcp:invoke":     true,
+			}
+			if isAdminRole(u.Role) {
+				allowedScopes["domains:read"] = true
 			}
 			scopes := make([]string, 0)
 			seenScope := map[string]bool{}
@@ -1964,8 +3703,12 @@ func NewRouter(d Deps) http.Handler {
 	})
 
 	mux.HandleFunc("/api/apikeys/", func(w http.ResponseWriter, r *http.Request) {
-		u, ok := requireUser(w, r)
+		u, ok := requireSessionUser(w, r)
 		if !ok {
+			return
+		}
+		if !u.CanUseApiMcp {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "当前账号或所属等级未开启 API / MCP 功能，请联系管理员开通"})
 			return
 		}
 		id := strings.TrimPrefix(r.URL.Path, "/api/apikeys/")
@@ -2009,8 +3752,10 @@ func NewRouter(d Deps) http.Handler {
 					"links:read":     true,
 					"links:write":    true,
 					"analytics:read": true,
-					"domains:read":   true,
 					"mcp:invoke":     true,
+				}
+				if isAdminRole(u.Role) {
+					allowedScopes["domains:read"] = true
 				}
 				cleaned := make([]string, 0)
 				seen := map[string]bool{}
@@ -2080,20 +3825,32 @@ func NewRouter(d Deps) http.Handler {
 		}
 	})
 
-	// Authenticated dashboard MCP test endpoint (proxies to MCP server with current user's identity)
+	// Authenticated dashboard MCP test endpoint (proxies to MCP server with current user's isolated principal)
 	mux.HandleFunc("/api/mcp/test", func(w http.ResponseWriter, r *http.Request) {
-		u, ok := requireUser(w, r)
+		u, ok := requireSessionUser(w, r)
 		if !ok {
 			return
 		}
-		d.MCP.ServeWithActor(w, r, "dashboard:"+u.Email)
+		if !u.CanUseApiMcp {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "当前账号或所属等级未开启 API / MCP 功能，请联系管理员开通"})
+			return
+		}
+		d.MCP.ServeWithPrincipal(w, r, &mcp.Principal{
+			Actor:     "dashboard:" + u.Email,
+			UserID:    u.ID,
+			Email:     u.Email,
+			Role:      u.Role,
+			Tier:      u.Tier,
+			IsAdmin:   isAdminRole(u.Role),
+			ViaApiKey: false,
+		})
 	})
 
 	// =========================================================================
 	// Audit Logs, Scheduled Tasks & Database Backups
 	// =========================================================================
 	mux.HandleFunc("/api/audit-cron", func(w http.ResponseWriter, r *http.Request) {
-		u, ok := requireUser(w, r)
+		u, ok := requireSessionUser(w, r)
 		if !ok {
 			return
 		}
@@ -2164,7 +3921,7 @@ func NewRouter(d Deps) http.Handler {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 			return
 		}
-		u, ok := requireUser(w, r)
+		u, ok := requireSessionUser(w, r)
 		if !ok {
 			return
 		}
@@ -2247,7 +4004,7 @@ func NewRouter(d Deps) http.Handler {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 			return
 		}
-		u, ok := requireUser(w, r)
+		u, ok := requireSessionUser(w, r)
 		if !ok {
 			return
 		}
@@ -2269,7 +4026,7 @@ func NewRouter(d Deps) http.Handler {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 			return
 		}
-		u, ok := requireUser(w, r)
+		u, ok := requireSessionUser(w, r)
 		if !ok {
 			return
 		}
@@ -2283,6 +4040,68 @@ func NewRouter(d Deps) http.Handler {
 		}
 		d.Audit.Record(u.Email, "audit.rotate", "/data/logs", clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Rotated and pruned audit logs")
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+
+	// Run any scheduled task immediately (db_backup, audit_rotate, expired_cleanup, url_health_check)
+	mux.HandleFunc("/api/audit-cron/run", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		u, ok := requireSessionUser(w, r)
+		if !ok {
+			return
+		}
+		if !isAdminRole(u.Role) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin required"})
+			return
+		}
+		var req struct {
+			Key string `json:"key"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+			return
+		}
+		cfg := d.Config.Get()
+		switch strings.TrimSpace(req.Key) {
+		case "db_backup":
+			dest, err := d.Store.Backup(cfg.BackupRetentionCount)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
+			d.Audit.Record(u.Email, "db.backup_manual", filepath.Base(dest), clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Manual database backup completed")
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "备份完成: " + filepath.Base(dest)})
+		case "audit_rotate":
+			if err := d.Audit.RotateAndPrune(); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
+			d.Audit.Record(u.Email, "audit.rotate", "/data/logs", clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Rotated and pruned audit logs")
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "审计日志已执行滚动归档"})
+		case "expired_cleanup":
+			now := time.Now().UTC()
+			_ = d.Store.WithWriteLock(func(conn *sql.DB) error {
+				_, _ = conn.Exec(`UPDATE short_links SET enabled = FALSE WHERE expires_at IS NOT NULL AND expires_at <= ? AND is_system_protected = FALSE`, now)
+				_, _ = conn.Exec(`DELETE FROM kv_cache WHERE expires_at <= ?`, now.Unix())
+				return nil
+			})
+			d.Audit.Record(u.Email, "cron.run.expired_cleanup", "short_links", clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Expired links and cache cleaned")
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已清理过期短链与失效缓存"})
+		case "url_health_check":
+			timeoutSec := healthcheck.NormalizeTimeoutSec(cfg.HealthCheck.TimeoutSeconds)
+			summary, err := healthcheck.CheckLinksBatch(r.Context(), d.Store, nil, "", timeoutSec)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
+			msg := fmt.Sprintf("巡检完成：共检测 %d 条，正常 %d 条，无效网址 %d 条", summary.Checked, summary.Healthy, summary.Invalid)
+			d.Audit.Record(u.Email, "cron.run.url_health_check", "short_links", clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", msg)
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": msg, "summary": summary})
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported task key"})
+		}
 	})
 
 	// MCP Server Endpoint (authenticated via Bearer API Key)
@@ -2315,7 +4134,13 @@ func NewRouter(d Deps) http.Handler {
 	// =========================================================================
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		cfg := d.Config.Get()
-		reqHost := strings.ToLower(strings.TrimSpace(r.Host))
+		rawHost := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
+		if rawHost != "" {
+			rawHost = strings.TrimSpace(strings.Split(rawHost, ",")[0])
+		} else {
+			rawHost = strings.TrimSpace(r.Host)
+		}
+		reqHost := strings.ToLower(rawHost)
 		if h, _, err := net.SplitHostPort(reqHost); err == nil && h != "" {
 			reqHost = h
 		}
@@ -2362,30 +4187,59 @@ func NewRouter(d Deps) http.Handler {
 
 		// Resolve short link (prefer exact Host+slug match, fallback to slug match)
 		if cfg.Initialized && d.Store.DB() != nil {
-			var linkID, targetURL, title, dom string
+			var linkID, targetURL, title, dom, pwdHash, healthStatus, healthErr string
 			var redirectCode, cacheTTL int
+			var clicks int64
+			var maxClicks sql.NullInt64
 			var enabled bool
-			var expiresAt sql.NullTime
+			var expiresAt, healthCheckedAt sql.NullTime
 			err := d.Store.DB().QueryRow(
-				`SELECT id, domain, target_url, title, redirect_code, cache_ttl_seconds, enabled, expires_at FROM short_links WHERE domain = ? AND slug = ? LIMIT 1`,
+				`SELECT id, domain, target_url, title, redirect_code, cache_ttl_seconds, password_hash, enabled, expires_at, max_clicks, clicks, COALESCE(health_status, 'unknown'), COALESCE(health_error, ''), health_checked_at FROM short_links WHERE domain = ? AND slug = ? LIMIT 1`,
 				reqHost, clean,
-			).Scan(&linkID, &dom, &targetURL, &title, &redirectCode, &cacheTTL, &enabled, &expiresAt)
+			).Scan(&linkID, &dom, &targetURL, &title, &redirectCode, &cacheTTL, &pwdHash, &enabled, &expiresAt, &maxClicks, &clicks, &healthStatus, &healthErr, &healthCheckedAt)
 			if err == sql.ErrNoRows {
 				err = d.Store.DB().QueryRow(
-					`SELECT id, domain, target_url, title, redirect_code, cache_ttl_seconds, enabled, expires_at FROM short_links WHERE slug = ? LIMIT 1`,
+					`SELECT id, domain, target_url, title, redirect_code, cache_ttl_seconds, password_hash, enabled, expires_at, max_clicks, clicks, COALESCE(health_status, 'unknown'), COALESCE(health_error, ''), health_checked_at FROM short_links WHERE slug = ? LIMIT 1`,
 					clean,
-				).Scan(&linkID, &dom, &targetURL, &title, &redirectCode, &cacheTTL, &enabled, &expiresAt)
+				).Scan(&linkID, &dom, &targetURL, &title, &redirectCode, &cacheTTL, &pwdHash, &enabled, &expiresAt, &maxClicks, &clicks, &healthStatus, &healthErr, &healthCheckedAt)
 			}
-			if err == nil && enabled && isSafeHTTPURL(targetURL) {
+			if err == nil {
 				ip := clientIP(r)
 				if !d.Auth.AllowRedirect(ip, cfg.AntiBot.RedirectRatePerMin) {
 					w.Header().Set("Retry-After", "60")
 					http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
 					return
 				}
-				if expiresAt.Valid && expiresAt.Time.Before(time.Now().UTC()) {
-					http.Error(w, "Short link has expired", http.StatusGone)
+				if !enabled {
+					renderLinkStatusPage(w, http.StatusGone, "该短链接已暂停访问", "管理员已停用此短链，请联系链接提供方。")
 					return
+				}
+				if expiresAt.Valid && expiresAt.Time.Before(time.Now().UTC()) {
+					renderLinkStatusPage(w, http.StatusGone, "该短链接已过期", "此短链已超过设定的有效期。")
+					return
+				}
+				if maxClicks.Valid && maxClicks.Int64 > 0 && clicks >= maxClicks.Int64 {
+					renderLinkStatusPage(w, http.StatusGone, "该短链接已达到访问次数上限", "此短链已达到设定的最大点击次数限制。")
+					return
+				}
+				if !isSafeHTTPURL(targetURL) {
+					renderLinkStatusPage(w, http.StatusBadRequest, "目标地址无效", "该短链指向的目标网址格式不安全或无效。")
+					return
+				}
+				if strings.TrimSpace(pwdHash) != "" {
+					submittedPwd := ""
+					if r.Method == http.MethodPost {
+						_ = r.ParseForm()
+						submittedPwd = strings.TrimSpace(r.FormValue("password"))
+					}
+					if submittedPwd == "" || !auth.VerifyPassword(pwdHash, submittedPwd) {
+						errMsg := ""
+						if r.Method == http.MethodPost {
+							errMsg = "访问密码不正确，请重新输入。"
+						}
+						renderPasswordGatePage(w, title, errMsg)
+						return
+					}
 				}
 
 				loc := d.GeoIP.Lookup(r)
@@ -2409,6 +4263,23 @@ func NewRouter(d Deps) http.Handler {
 						return err
 					})
 				}()
+
+				// Auto Invalid-URL Gate: serve customizable HTTP 503 recovery notice instead of letting browser hang on dead target
+				if healthStatus == "invalid" && cfg.InvalidInterstitial.Enabled && r.URL.Query().Get("force") != "1" {
+					checkedAtStr := ""
+					if healthCheckedAt.Valid {
+						checkedAtStr = healthCheckedAt.Time.UTC().Format("2006-01-02 15:04:05 UTC")
+					}
+					w.Header().Set("Content-Type", "text/html; charset=utf-8")
+					w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+					w.Header().Set("X-Robots-Tag", "noindex, nofollow")
+					w.Header().Set("X-Wimotek-Mode", "invalid-url-interstitial")
+					w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src https: data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					shortURL := "/" + clean
+					_, _ = w.Write([]byte(renderInvalidInterstitialHTML(cfg.InvalidInterstitial, title, targetURL, shortURL, healthErr, checkedAtStr)))
+					return
+				}
 
 				// 307 renders local configurable HTML interstitial page
 				if redirectCode == 307 {
@@ -2445,6 +4316,50 @@ func NewRouter(d Deps) http.Handler {
 	})
 
 	return mux
+}
+
+func parseFlexibleTime(raw string) (time.Time, bool) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return time.Time{}, false
+	}
+	layouts := []string{
+		time.RFC3339,
+		time.RFC3339Nano,
+		"2006-01-02T15:04",
+		"2006-01-02 15:04:05",
+		"2006-01-02",
+	}
+	for _, layout := range layouts {
+		if t, err := time.Parse(layout, v); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func renderLinkStatusPage(w http.ResponseWriter, status int, heading, detail string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(fmt.Sprintf(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>%s</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#F8FAFC;color:#0F172A;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;padding:24px}.card{max-width:420px;width:100%%;background:#fff;border:1px solid #E2E8F0;border-radius:12px;padding:28px;text-align:center;box-shadow:0 8px 24px rgba(15,23,42,.06)}h1{margin:0 0 8px;font-size:18px}p{margin:0;color:#64748B;font-size:13px;line-height:1.6}</style></head><body><div class="card"><h1>%s</h1><p>%s</p></div></body></html>`, html.EscapeString(heading), html.EscapeString(heading), html.EscapeString(detail))))
+}
+
+func renderPasswordGatePage(w http.ResponseWriter, title, errMsg string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
+	w.WriteHeader(http.StatusUnauthorized)
+	errBlock := ""
+	if errMsg != "" {
+		errBlock = `<p style="color:#DC2626;font-size:12px;margin:10px 0 0">` + html.EscapeString(errMsg) + `</p>`
+	}
+	pageTitle := title
+	if strings.TrimSpace(pageTitle) == "" {
+		pageTitle = "受密码保护的短链接"
+	}
+	_, _ = w.Write([]byte(fmt.Sprintf(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>%s</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#F8FAFC;color:#0F172A;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;padding:24px}.card{max-width:380px;width:100%%;background:#fff;border:1px solid #E2E8F0;border-radius:12px;padding:28px;box-shadow:0 8px 24px rgba(15,23,42,.06)}h1{margin:0 0 6px;font-size:18px}p{margin:0 0 16px;color:#64748B;font-size:13px}input{width:100%%;box-sizing:border-box;padding:10px 12px;border:1px solid #CBD5E1;border-radius:8px;font-size:14px;margin-bottom:12px}button{width:100%%;padding:10px 14px;background:#2563EB;color:#fff;border:0;border-radius:8px;font-size:14px;font-weight:600;cursor:pointer}</style></head><body><form class="card" method="POST"><h1>%s</h1><p>此短链接已启用访问密码保护，请输入密码后继续跳转。</p><input type="password" name="password" placeholder="请输入访问密码" required autofocus /><button type="submit">验证并访问</button>%s</form></body></html>`, html.EscapeString(pageTitle), html.EscapeString(pageTitle), errBlock)))
 }
 
 func extractAuthToken(r *http.Request) string {

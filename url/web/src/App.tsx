@@ -1,12 +1,10 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   Activity,
-  BarChart2,
-  Check,
+  AlertTriangle,
   ChevronDown,
   ChevronRight,
   Code2,
-  Copy,
   Cpu,
   Eye,
   EyeOff,
@@ -14,17 +12,20 @@ import {
   Globe,
   Globe2,
   Link2,
-  Loader2,
   Lock,
   LogOut,
+  Mail,
+  Pencil,
   Plug,
+  RotateCcw,
   Save,
+  Send,
   Settings,
   ShieldCheck,
   SlidersHorizontal,
-  Trash2,
-  Unlock,
   Unplug,
+  UserCheck,
+  UserPlus,
   Users,
   X,
 } from 'lucide-react';
@@ -35,7 +36,7 @@ import {
   type AntiBotSolution,
 } from './components/AntiBotCaptcha';
 import { DomainsPanel, type ProductionDomain } from './components/DomainsPanel';
-import { UsersPanel, type ProductionUser } from './components/UsersPanel';
+import { UsersPanel, type ProductionTierPolicy, type ProductionUser } from './components/UsersPanel';
 import { ApiMcpPanel, type ProductionApiKey } from './components/ApiMcpPanel';
 import {
   AuditBackupPanel,
@@ -43,6 +44,12 @@ import {
   type ProductionBackupFile,
   type ProductionCronTask,
 } from './components/AuditBackupPanel';
+import {
+  LinksPanel,
+  type ProductionLinkGroup,
+  type ProductionShortLink,
+  type ProductionUserQuota,
+} from './components/LinksPanel';
 
 interface SetupStatus {
   initialized: boolean;
@@ -54,6 +61,9 @@ interface SetupStatus {
   admin_path: string;
   antibot_mode: 'builtin' | 'turnstile' | 'off';
   turnstile_site_key: string;
+  allow_registration?: boolean;
+  require_email_verification?: boolean;
+  smtp_configured?: boolean;
 }
 
 interface AuthUser {
@@ -64,23 +74,20 @@ interface AuthUser {
   tier: string;
   status: string;
   auth_provider: string;
+  email_verified?: boolean;
+  emailVerified?: boolean;
+  oauthBound?: boolean;
+  hasLocalPassword?: boolean;
+  apiMcpAccess?: 'inherit' | 'enabled' | 'disabled';
+  canUseApiMcp?: boolean;
 }
 
-interface ShortLinkItem {
-  id: string;
-  slug: string;
-  domain: string;
-  targetUrl: string;
-  title: string;
-  seoDescription: string;
-  seoIndexable: boolean;
-  redirectCode: 301 | 302 | 307;
-  cacheTtlSeconds: number;
-  clicks: number;
-  uniqueClicks: number;
-  enabled: boolean;
-  isSystemProtected: boolean;
-  createdAt: string;
+interface PendingOAuth {
+  sub: string;
+  email: string;
+  name: string;
+  existingLocalAccount: boolean;
+  allowRegistration: boolean;
 }
 
 interface ReferrerSite {
@@ -121,6 +128,23 @@ interface InterstitialConfig {
   custom_html: string;
 }
 
+interface InvalidInterstitialConfig {
+  enabled: boolean;
+  preset: 'maintenance_clean' | 'service_alert' | 'minimal_notice' | 'brand_recovery';
+  brand_name: string;
+  headline: string;
+  subtitle: string;
+  status_note: string;
+  retry_text: string;
+  support_contact: string;
+  primary_color: string;
+  show_error_reason: boolean;
+  show_target_url: boolean;
+  show_direct_link: boolean;
+  use_custom_html: boolean;
+  custom_html: string;
+}
+
 interface SettingsState {
   issuerUrl: string;
   adminPath: string;
@@ -141,8 +165,36 @@ interface SettingsState {
   redirectRateLimitPerMin: number;
   blockedRequestsCount: number;
   allowRegistration?: boolean;
+  smtpHost?: string;
+  smtpPort?: number;
+  smtpEncryption?: 'starttls' | 'ssl' | 'none';
+  smtpUsername?: string;
+  smtpFrom?: string;
+  smtpFromName?: string;
+  smtpPasswordConfigured?: boolean;
+  smtpConfigured?: boolean;
   seoIndexNowKey?: string;
+  autoHealthCheckEnabled?: boolean;
+  autoCheckOnCreate?: boolean;
+  healthCheckTimeoutSec?: number;
+  invalidInterstitial?: InvalidInterstitialConfig;
 }
+
+const SMTP_PRESETS: {
+  id: string;
+  label: string;
+  host: string;
+  port: number;
+  encryption: 'starttls' | 'ssl' | 'none';
+  hint: string;
+}[] = [
+  { id: 'qq', label: 'QQ 邮箱', host: 'smtp.qq.com', port: 465, encryption: 'ssl', hint: '请使用 QQ 邮箱设置中生成的 16 位授权码作为密码' },
+  { id: '163', label: '网易 163', host: 'smtp.163.com', port: 465, encryption: 'ssl', hint: '请在网易邮箱 POP3/SMTP 设置中开启并获取授权密码' },
+  { id: 'exmail', label: '腾讯企业邮', host: 'smtp.exmail.qq.com', port: 465, encryption: 'ssl', hint: '支持企业域名发信，需在成员安全设置中开启客户端专用密码' },
+  { id: 'aliyun', label: '阿里企业邮', host: 'smtp.qiye.aliyun.com', port: 465, encryption: 'ssl', hint: '发件人地址需与登录账号一致' },
+  { id: 'gmail', label: 'Gmail', host: 'smtp.gmail.com', port: 587, encryption: 'starttls', hint: '请使用 Google 账号「应用专用密码 (App Password)」' },
+  { id: 'resend', label: 'Resend', host: 'smtp.resend.com', port: 465, encryption: 'ssl', hint: '账号填写 resend，密码填写 Resend API Key' },
+];
 
 type Tab = 'links' | 'analytics' | 'domains' | 'interstitial' | 'users' | 'api_mcp' | 'audit_cron' | 'settings';
 
@@ -250,6 +302,110 @@ function buildPreviewHtml(cfg: InterstitialConfig): string {
     .replaceAll('{{COUNTDOWN_SCRIPT}}', '');
 }
 
+const INVALID_PRESETS: {
+  id: InvalidInterstitialConfig['preset'];
+  label: string;
+  desc: string;
+  defaults: Partial<InvalidInterstitialConfig>;
+}[] = [
+  {
+    id: 'maintenance_clean',
+    label: '待恢复提示页（默认标准）',
+    desc: '清晰告知目标网址暂时异常，支持重试与查看错误原因',
+    defaults: {
+      headline: '目标网址暂时无法访问，正在等待恢复',
+      subtitle: '系统已检测到该短链指向的目标站点当前存在访问异常（如域名解析失败、连接超时或服务故障），为避免您的浏览器长时间卡顿，已自动拦截并展示此提示页。',
+      status_note: '状态：目标站点待恢复 · 系统会自动定期复检，恢复后短链将自动恢复正常跳转。',
+      retry_text: '重新尝试访问',
+      support_contact: '如需协助，请联系链接发布者或站点管理员。',
+      primary_color: '#D97706',
+      show_error_reason: true,
+      show_target_url: true,
+      show_direct_link: true,
+    },
+  },
+  {
+    id: 'service_alert',
+    label: '服务维护告警页（高对比）',
+    desc: '醒目状态横幅 + 诊断详情卡片，适合技术团队与运维通告',
+    defaults: {
+      headline: '目标服务暂时不可用（待恢复）',
+      subtitle: '目标页面当前无法正常响应请求。我们已自动标记该链接并持续监控可用性，待目标站点恢复后将自动重新启用。',
+      status_note: '可用性检测异常 · 自动保护已启用（避免浏览器 60s+ 超时白屏）',
+      retry_text: '刷新检测状态',
+      support_contact: '技术支持：请稍后再试或联系管理员核实目标服务状态。',
+      primary_color: '#DC2626',
+      show_error_reason: true,
+      show_target_url: true,
+      show_direct_link: false,
+    },
+  },
+  {
+    id: 'minimal_notice',
+    label: '极简失效提示页',
+    desc: '轻量克制排版，只保留核心说明与重试按钮',
+    defaults: {
+      headline: '页面暂时无法打开',
+      subtitle: '目标网址当前访问异常，请稍后再试。',
+      status_note: '待恢复',
+      retry_text: '重试',
+      support_contact: '',
+      primary_color: '#0F172A',
+      show_error_reason: false,
+      show_target_url: true,
+      show_direct_link: false,
+    },
+  },
+  {
+    id: 'brand_recovery',
+    label: '品牌公告 / 临时替换引导页',
+    desc: '适合营销活动过期、官网维护或通知访客联系官方客服',
+    defaults: {
+      headline: '当前活动页面维护中，敬请期待恢复',
+      subtitle: '您访问的链接目标页面暂时不可用，我们正在尽快处理并恢复服务。感谢您的理解与耐心等待。',
+      status_note: '温馨提示：您可以收藏此短链，待目标页面恢复后即可直接访问。',
+      retry_text: '再次检查',
+      support_contact: '官方客服：support@wimotek.com',
+      primary_color: '#2563EB',
+      show_error_reason: false,
+      show_target_url: true,
+      show_direct_link: true,
+    },
+  },
+];
+
+function buildInvalidPreviewHtml(cfg: InvalidInterstitialConfig): string {
+  const color = /^#[0-9a-fA-F]{6}$/.test(cfg.primary_color) ? cfg.primary_color : '#D97706';
+  const targetUrl = 'https://expired-campaign.example.invalid/autumn';
+  const targetHost = 'expired-campaign.example.invalid';
+  const errorReason = '域名解析失败 (NXDOMAIN)';
+  const checkedAt = '2026-11-28 18:45:00';
+  const base =
+    cfg.use_custom_html && cfg.custom_html.trim()
+      ? cfg.custom_html
+      : `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"/><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a}.card{width:100%;max-width:460px;background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:28px;box-shadow:0 12px 30px rgba(15,23,42,.06)}.top{display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;font-size:13px;font-weight:700}.badge{font-size:11px;color:#b45309;background:#fffbeb;border:1px solid #fde68a;padding:2px 8px;border-radius:6px}h1{margin:0 0 8px;font-size:18px;line-height:1.4}p{margin:0 0 14px;font-size:13px;color:#475569;line-height:1.65}.note{padding:10px 12px;border-radius:8px;background:#fffbeb;border:1px solid #fde68a;color:#92400e;font-size:12px;margin-bottom:12px}.err{padding:10px 12px;border-radius:8px;background:#fef2f2;border:1px solid #fecaca;color:#991b1b;font-size:12px;font-family:monospace;margin-bottom:12px}.dest{padding:10px 12px;border-radius:8px;background:#f8fafc;border:1px solid #e2e8f0;font-family:monospace;font-size:12px;margin-bottom:14px;word-break:break-all;color:#334155}.actions{display:flex;flex-wrap:wrap;gap:8px}.btn{flex:1;min-width:140px;display:inline-block;text-align:center;padding:10px 16px;border-radius:8px;background:{{PRIMARY_COLOR}};color:#fff;text-decoration:none;font-size:13px;font-weight:600}.btn-sec{flex:1;min-width:140px;display:inline-block;text-align:center;padding:10px 16px;border-radius:8px;border:1px solid #cbd5e1;color:#334155;text-decoration:none;font-size:13px;font-weight:600}.foot{margin-top:16px;padding-top:12px;border-top:1px solid #f1f5f9;font-size:11px;color:#64748b}</style></head><body><div class="card"><div class="top"><span>{{BRAND_NAME}}</span><span class="badge">目标异常 · 待恢复</span></div><h1>{{HEADLINE}}</h1><p>{{SUBTITLE}}</p>{{STATUS_NOTE_BLOCK}}{{ERROR_REASON_BLOCK}}{{TARGET_URL_BLOCK}}<div class="actions"><a class="btn" href="javascript:void(0)">{{RETRY_TEXT}}</a>{{DIRECT_LINK_BUTTON}}</div>{{SUPPORT_CONTACT_BLOCK}}</div></body></html>`;
+
+  return base
+    .replaceAll('{{BRAND_NAME}}', escapeHtml(cfg.brand_name))
+    .replaceAll('{{TITLE}}', escapeHtml('秋季活动页'))
+    .replaceAll('{{HEADLINE}}', escapeHtml(cfg.headline))
+    .replaceAll('{{SUBTITLE}}', escapeHtml(cfg.subtitle))
+    .replaceAll('{{STATUS_NOTE}}', escapeHtml(cfg.status_note))
+    .replaceAll('{{RETRY_TEXT}}', escapeHtml(cfg.retry_text))
+    .replaceAll('{{SUPPORT_CONTACT}}', escapeHtml(cfg.support_contact))
+    .replaceAll('{{TARGET_URL}}', escapeHtml(targetUrl))
+    .replaceAll('{{TARGET_HOST}}', escapeHtml(targetHost))
+    .replaceAll('{{SHORT_URL}}', escapeHtml('https://u.wimotek.com/autumn-promo'))
+    .replaceAll('{{ERROR_REASON}}', escapeHtml(errorReason))
+    .replaceAll('{{CHECKED_AT}}', escapeHtml(checkedAt))
+    .replaceAll('{{PRIMARY_COLOR}}', color)
+    .replaceAll('{{STATUS_NOTE_BLOCK}}', cfg.status_note ? `<div class="note">${escapeHtml(cfg.status_note)}</div>` : '')
+    .replaceAll('{{ERROR_REASON_BLOCK}}', cfg.show_error_reason ? `<div class="err">检测原因：${escapeHtml(errorReason)} · 检测时间：${escapeHtml(checkedAt)}</div>` : '')
+    .replaceAll('{{TARGET_URL_BLOCK}}', cfg.show_target_url ? `<div class="dest"><strong>${escapeHtml(targetHost)}</strong><br/>${escapeHtml(targetUrl)}</div>` : '')
+    .replaceAll('{{DIRECT_LINK_BUTTON}}', cfg.show_direct_link ? `<a class="btn-sec" href="${escapeHtml(targetUrl)}" rel="noopener noreferrer">仍尝试直接打开原网址</a>` : '')
+    .replaceAll('{{SUPPORT_CONTACT_BLOCK}}', cfg.support_contact ? `<div class="foot">${escapeHtml(cfg.support_contact)}</div>` : '');
+}
+
 /**
  * Pure Production Frontend Entry (Zero Simulation / Demo Code).
  * Connects directly to the embedded Go backend APIs.
@@ -259,7 +415,18 @@ export default function App() {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
   const [activeTab, setActiveTab] = useState<Tab>('links');
-  const [loggedOut, setLoggedOut] = useState(() => window.location.pathname === '/logged-out');
+  const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
+
+  // Pending OAuth onboarding state (bind existing local account or create new local account)
+  const [pendingOAuth, setPendingOAuth] = useState<PendingOAuth | null>(null);
+  const [oauthOnboardTab, setOauthOnboardTab] = useState<'bind' | 'register'>('register');
+  const [oauthBindEmail, setOauthBindEmail] = useState('');
+  const [oauthBindPassword, setOauthBindPassword] = useState('');
+  const [oauthRegNickname, setOauthRegNickname] = useState('');
+  const [oauthRegPassword, setOauthRegPassword] = useState('');
+  const [oauthTrustDays, setOauthTrustDays] = useState<0 | 7 | 14 | 30>(14);
+  const [oauthOnboardBusy, setOauthOnboardBusy] = useState(false);
+  const [oauthOnboardError, setOauthOnboardError] = useState('');
 
   // Setup wizard states
   const [driver, setDriver] = useState<'sqlite3' | 'mysql'>('sqlite3');
@@ -272,19 +439,54 @@ export default function App() {
   const [adminPassword, setAdminPassword] = useState('');
   const [feedback, setFeedback] = useState('');
 
-  // Login + 4-Layer High-Strength Anti-AI CAPTCHA states
+  // Login + Registration + Trust Device + 4-Layer Anti-AI CAPTCHA states
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
+  const [trustDeviceDays, setTrustDeviceDays] = useState<0 | 7 | 14 | 30>(14);
+  const [regNickname, setRegNickname] = useState('');
+  const [regEmail, setRegEmail] = useState('');
+  const [regCode, setRegCode] = useState('');
+  const [regPassword, setRegPassword] = useState('');
+  const [regConfirmPassword, setRegConfirmPassword] = useState('');
+  const [codeSending, setCodeSending] = useState(false);
+  const [codeCooldown, setCodeCooldown] = useState(0);
+  const [codeHint, setCodeHint] = useState('');
   const [challenge, setChallenge] = useState<AntiBotChallengePayload | null>(null);
   const [captchaSolution, setCaptchaSolution] = useState<AntiBotSolution>(EMPTY_ANTIBOT_SOLUTION);
   const [honeypot, setHoneypot] = useState('');
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginError, setLoginError] = useState('');
 
+  // Account profile, email-change & password-change modal (accessible to all logged-in users)
+  const [editNicknameOpen, setEditNicknameOpen] = useState(false);
+  const [profileTab, setProfileTab] = useState<'profile' | 'email' | 'password'>('profile');
+  const [myNickname, setMyNickname] = useState('');
+  const [myNicknameSaving, setMyNicknameSaving] = useState(false);
+  const [myNicknameError, setMyNicknameError] = useState('');
+  const [myNicknameSuccess, setMyNicknameSuccess] = useState('');
+  const [newEmailInput, setNewEmailInput] = useState('');
+  const [currentPasswordInput, setCurrentPasswordInput] = useState('');
+  const [changeEmailCode, setChangeEmailCode] = useState('');
+  const [changeEmailCodeSending, setChangeEmailCodeSending] = useState(false);
+  const [changeEmailCooldown, setChangeEmailCooldown] = useState(0);
+  const [changeEmailHint, setChangeEmailHint] = useState('');
+  const [changeEmailSaving, setChangeEmailSaving] = useState(false);
+  const [changeEmailError, setChangeEmailError] = useState('');
+  const [changeEmailSuccess, setChangeEmailSuccess] = useState('');
+  const [pwdCurrentInput, setPwdCurrentInput] = useState('');
+  const [pwdNewInput, setPwdNewInput] = useState('');
+  const [pwdConfirmInput, setPwdConfirmInput] = useState('');
+  const [pwdSaving, setPwdSaving] = useState(false);
+  const [pwdError, setPwdError] = useState('');
+  const [pwdSuccess, setPwdSuccess] = useState('');
+
   // Workspace states
-  const [links, setLinks] = useState<ShortLinkItem[]>([]);
+  const [links, setLinks] = useState<ProductionShortLink[]>([]);
+  const [groups, setGroups] = useState<ProductionLinkGroup[]>([]);
+  const [currentUserQuota, setCurrentUserQuota] = useState<ProductionUserQuota | null>(null);
   const [domains, setDomains] = useState<ProductionDomain[]>([]);
   const [usersList, setUsersList] = useState<ProductionUser[]>([]);
+  const [tierPolicies, setTierPolicies] = useState<ProductionTierPolicy[]>([]);
   const [apiKeys, setApiKeys] = useState<ProductionApiKey[]>([]);
   const [auditData, setAuditData] = useState<{
     auditLogs: ProductionAuditLog[];
@@ -301,29 +503,6 @@ export default function App() {
     backupRetentionCount: 7,
     dbDriver: 'sqlite3',
   });
-  const [newTarget, setNewTarget] = useState('');
-  const [newDomain, setNewDomain] = useState('');
-  const [newSlug, setNewSlug] = useState('');
-  const [newTitle, setNewTitle] = useState('');
-  const [newCode, setNewCode] = useState<301 | 302 | 307>(302);
-  const [newTtl, setNewTtl] = useState(300);
-  const [linkMsg, setLinkMsg] = useState('');
-  const [creatingLink, setCreatingLink] = useState(false);
-  const [batchBusy, setBatchBusy] = useState(false);
-  const [busyLinkId, setBusyLinkId] = useState<string | null>(null);
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const [batchCode, setBatchCode] = useState<301 | 302 | 307>(301);
-  const [batchTtl, setBatchTtl] = useState(300);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
-
-  // Per-link stats modal
-  const [statsModal, setStatsModal] = useState<{
-    link: ShortLinkItem;
-    totalClicks: number;
-    uniqueVisitors: number;
-    referrerSites: ReferrerSite[];
-    recentClicks: ClickLog[];
-  } | null>(null);
 
   // Analytics state
   const [analytics, setAnalytics] = useState<{
@@ -335,9 +514,12 @@ export default function App() {
     recentClicks: ClickLog[];
   } | null>(null);
 
-  // 307 Interstitial editor state
+  // Interstitial editors state (307 + Invalid URL recovery)
+  const [interstitialMode, setInterstitialMode] = useState<'307' | 'invalid'>('307');
   const [interstitial, setInterstitial] = useState<InterstitialConfig | null>(null);
   const [interstitialMsg, setInterstitialMsg] = useState('');
+  const [invalidInterstitial, setInvalidInterstitial] = useState<InvalidInterstitialConfig | null>(null);
+  const [invalidMsg, setInvalidMsg] = useState('');
 
   // Settings state
   const [settings, setSettings] = useState<SettingsState | null>(null);
@@ -345,14 +527,21 @@ export default function App() {
   const [showClientSecret, setShowClientSecret] = useState(false);
   const [oauthWebhookSecret, setOauthWebhookSecret] = useState('');
   const [showWebhookSecret, setShowWebhookSecret] = useState(false);
+  const [smtpPassword, setSmtpPassword] = useState('');
+  const [showSmtpPassword, setShowSmtpPassword] = useState(false);
+  const [smtpTestEmail, setSmtpTestEmail] = useState('');
+  const [smtpTesting, setSmtpTesting] = useState(false);
+  const [smtpTestMsg, setSmtpTestMsg] = useState('');
+  const [smtpTestErr, setSmtpTestErr] = useState('');
+  const [smtpPresetHint, setSmtpPresetHint] = useState('');
   const [showOAuthAdvanced, setShowOAuthAdvanced] = useState(false);
   const [settingsMsg, setSettingsMsg] = useState('');
   const [oauthConnecting, setOauthConnecting] = useState(false);
   const [oauthConnectError, setOauthConnectError] = useState('');
   const [oauthConnectMsg, setOauthConnectMsg] = useState('');
 
-  const isLocalFallback = new URLSearchParams(window.location.search).get('local') === '1';
   const isAdmin = user?.role === 'super_admin' || user?.role === 'admin';
+  const canUseApiMcp = isAdmin || Boolean(user?.canUseApiMcp);
 
   const loadChallenge = useCallback(async () => {
     const controller = new AbortController();
@@ -387,17 +576,20 @@ export default function App() {
     const requests = [
       fetch('/api/links', opts),
       fetch('/api/analytics', opts),
-      fetch('/api/interstitial', opts),
-      fetch('/api/settings', opts),
+      isAdmin ? fetch('/api/interstitial', opts) : Promise.resolve(null),
+      isAdmin ? fetch('/api/invalid-interstitial', opts) : Promise.resolve(null),
+      isAdmin ? fetch('/api/settings', opts) : Promise.resolve(null),
       fetch('/api/domains', opts),
-      fetch('/api/apikeys', opts),
+      canUseApiMcp ? fetch('/api/apikeys', opts) : Promise.resolve(null),
       isAdmin ? fetch('/api/users', opts) : Promise.resolve(null),
       isAdmin ? fetch('/api/audit-cron', opts) : Promise.resolve(null),
     ];
-    const [lRes, aRes, iRes, sRes, dRes, kRes, uRes, acRes] = await Promise.all(requests);
+    const [lRes, aRes, iRes, invRes, sRes, dRes, kRes, uRes, acRes] = await Promise.all(requests);
     if (lRes && lRes.ok) {
       const d = await lRes.json();
       setLinks(d.links || []);
+      setGroups(d.groups || []);
+      setCurrentUserQuota(d.currentUserQuota || null);
     }
     if (aRes && aRes.ok) {
       setAnalytics(await aRes.json());
@@ -406,22 +598,33 @@ export default function App() {
       const d = await iRes.json();
       if (d.interstitial) setInterstitial(d.interstitial);
     }
+    if (invRes && invRes.ok) {
+      const d = await invRes.json();
+      if (d.invalidInterstitial) setInvalidInterstitial(d.invalidInterstitial);
+    }
     if (sRes && sRes.ok) {
-      setSettings(await sRes.json());
+      const d = await sRes.json();
+      setSettings(d);
+      if (d.invalidInterstitial) {
+        setInvalidInterstitial((prev) => prev || d.invalidInterstitial);
+      }
     }
     if (dRes && dRes.ok) {
       const d = await dRes.json();
-      const list: ProductionDomain[] = d.domains || [];
-      setDomains(list);
-      setNewDomain((prev) => prev || list.find((item) => item.isDefault)?.host || list[0]?.host || '');
+      setDomains(d.domains || []);
     }
     if (kRes && kRes.ok) {
       const d = await kRes.json();
       setApiKeys(d.apiKeys || []);
+    } else if (!canUseApiMcp) {
+      setApiKeys([]);
     }
     if (uRes && uRes.ok) {
       const d = await uRes.json();
       setUsersList(d.users || []);
+      if (Array.isArray(d.tierPolicies)) {
+        setTierPolicies(d.tierPolicies);
+      }
     }
     if (acRes && acRes.ok) {
       const d = await acRes.json();
@@ -434,36 +637,69 @@ export default function App() {
         dbDriver: d.dbDriver || 'sqlite3',
       });
     }
-  }, [isAdmin]);
+  }, [isAdmin, canUseApiMcp]);
 
   useEffect(() => {
     Promise.all([
       fetch('/api/setup/status', { cache: 'no-store' }).then((r) => r.json()).catch(() => null),
       fetch('/api/auth/me', { credentials: 'include', cache: 'no-store' }).then((r) => r.json()).catch(() => null),
-    ]).then(([st, me]) => {
+      fetch('/api/auth/oauth/pending', { credentials: 'include', cache: 'no-store' }).then((r) => r.json()).catch(() => null),
+    ]).then(([st, me, pend]) => {
       if (st) setStatus(st);
       if (me?.authenticated && me.user) {
         setUser(me.user);
+      } else if (pend?.pending) {
+        const raw = typeof pend.pending === 'object' ? pend.pending : pend;
+        const allowReg = Boolean(raw.allowRegistration);
+        const p: PendingOAuth = {
+          sub: raw.sub || '',
+          email: raw.email || '',
+          name: raw.name || '',
+          existingLocalAccount: Boolean(raw.existingLocalAccount),
+          allowRegistration: allowReg,
+        };
+        setPendingOAuth(p);
+        setOauthBindEmail(p.email);
+        setOauthRegNickname(p.name || p.email.split('@')[0] || '新用户');
+        setOauthOnboardTab(p.existingLocalAccount || !allowReg ? 'bind' : 'register');
       }
       setAuthChecked(true);
     });
   }, []);
 
   useEffect(() => {
+    if (codeCooldown <= 0) return;
+    const t = window.setTimeout(() => setCodeCooldown((v) => Math.max(0, v - 1)), 1000);
+    return () => window.clearTimeout(t);
+  }, [codeCooldown]);
+
+  useEffect(() => {
+    if (changeEmailCooldown <= 0) return;
+    const t = window.setTimeout(() => setChangeEmailCooldown((v) => Math.max(0, v - 1)), 1000);
+    return () => window.clearTimeout(t);
+  }, [changeEmailCooldown]);
+
+  useEffect(() => {
+    if (!user) return;
+    const adminOnlyTabs: Tab[] = ['domains', 'interstitial', 'users', 'audit_cron', 'settings'];
+    if ((!isAdmin && adminOnlyTabs.includes(activeTab)) || (activeTab === 'api_mcp' && !canUseApiMcp)) {
+      setActiveTab('links');
+    }
+  }, [user, isAdmin, canUseApiMcp, activeTab]);
+
+  useEffect(() => {
     if (user) {
       loadWorkspace();
-    } else if (status?.initialized && authChecked && !loggedOut) {
-      // Default behavior: auto-redirect to hosted OAuth login whenever OAuth is connected & enabled
-      if (status.oauth_active && !isLocalFallback) {
-        const ret = encodeURIComponent(window.location.pathname + window.location.search);
-        window.location.replace(`/login?returnTo=${ret}`);
-        return;
-      }
+    } else if (status?.initialized && authChecked && !pendingOAuth) {
       loadChallenge();
     }
-  }, [user, status, authChecked, loggedOut, isLocalFallback, loadChallenge, loadWorkspace]);
+  }, [user, status, authChecked, pendingOAuth, loadChallenge, loadWorkspace]);
 
   const previewHtml = useMemo(() => (interstitial ? buildPreviewHtml(interstitial) : ''), [interstitial]);
+  const invalidPreviewHtml = useMemo(
+    () => (invalidInterstitial ? buildInvalidPreviewHtml(invalidInterstitial) : ''),
+    [invalidInterstitial],
+  );
 
   async function handleTestDb() {
     setFeedback('正在测试数据库连接...');
@@ -535,7 +771,7 @@ export default function App() {
           sliderDurationMs: captchaSolution.sliderDurationMs,
           sliderTrail: captchaSolution.sliderTrail,
           website: honeypot,
-          trustDeviceDays: 14,
+          trustDeviceDays,
         }),
       });
       const body = await res.json().catch(() => ({}));
@@ -545,7 +781,6 @@ export default function App() {
         return;
       }
       if (body.user) {
-        setLoggedOut(false);
         setUser(body.user);
       }
     } catch (err) {
@@ -560,138 +795,378 @@ export default function App() {
     }
   }
 
-  async function handleLogout() {
-    await fetch('/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
-    setUser(null);
-    setLoggedOut(true);
-    window.history.replaceState({}, '', '/logged-out');
+  async function handleSendVerificationCode() {
+    if (!regEmail.trim() || !regEmail.includes('@')) {
+      setLoginError('请先填写有效的邮箱地址。');
+      return;
+    }
+    setCodeSending(true);
+    setLoginError('');
+    setCodeHint('');
+    try {
+      const res = await fetch('/api/auth/send-verification-code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: regEmail.trim() }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setLoginError(body.error || '发送验证码失败');
+        return;
+      }
+      setCodeCooldown(typeof body.cooldown === 'number' ? body.cooldown : 60);
+      setCodeHint(body.message || '验证码已发送至您的邮箱，10 分钟内有效。');
+    } finally {
+      setCodeSending(false);
+    }
   }
 
-  async function handleCreateLink(e: FormEvent) {
+  async function handleLocalRegister(e: FormEvent) {
     e.preventDefault();
-    if (creatingLink) return;
-    setCreatingLink(true);
-    setLinkMsg('');
+    setLoginError('');
+    if (!regNickname.trim()) {
+      setLoginError('请输入用户昵称。');
+      return;
+    }
+    if (regPassword.length < 8) {
+      setLoginError('密码长度至少需要 8 位。');
+      return;
+    }
+    if (regPassword !== regConfirmPassword) {
+      setLoginError('两次输入的密码不一致。');
+      return;
+    }
+    if (status?.require_email_verification && regCode.trim().length < 6) {
+      setLoginError('请输入发送到邮箱的 6 位验证码。');
+      return;
+    }
+    if (status?.antibot_mode !== 'off') {
+      if (!captchaSolution.powReady) {
+        setLoginError('SHA-256 算力校验尚未完成，请稍候 1 秒后再试。');
+        return;
+      }
+      if (captchaSolution.captchaCode.trim().length < 6) {
+        setLoginError('请输入图形验证码中的 6 位字符。');
+        return;
+      }
+      if (challenge?.requireSlider && !captchaSolution.sliderAligned) {
+        setLoginError('请拖动滑块对齐至蓝色目标槽位。');
+        return;
+      }
+    }
+    setLoginBusy(true);
     try {
-      const res = await fetch('/api/links', {
+      const res = await fetch('/api/auth/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
         body: JSON.stringify({
-          targetUrl: newTarget,
-          domain: newDomain,
-          slug: newSlug.trim(),
-          title: newTitle.trim(),
-          redirectCode: isAdmin ? newCode : 302,
-          cacheTtlSeconds: isAdmin && newCode === 301 ? newTtl : 0,
+          name: regNickname.trim(),
+          email: regEmail.trim(),
+          password: regPassword,
+          verificationCode: regCode.trim(),
+          challengeToken: challenge?.challengeToken || '',
+          captchaCode: captchaSolution.captchaCode.trim().toUpperCase(),
+          powNonce: captchaSolution.powNonce,
+          sliderPosition: captchaSolution.sliderPosition,
+          sliderDurationMs: captchaSolution.sliderDurationMs,
+          sliderTrail: captchaSolution.sliderTrail,
+          website: honeypot,
+          trustDeviceDays,
         }),
       });
       const body = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setLinkMsg(body.error || '创建失败');
+        setLoginError(body.error || '注册失败');
+        void loadChallenge();
         return;
       }
-      setNewTarget('');
-      setNewSlug('');
-      setNewTitle('');
-      setLinkMsg(`已创建短链 /${body.slug} (HTTP ${body.redirectCode})`);
-      await loadWorkspace();
+      if (body.user) {
+        setUser(body.user);
+      }
     } finally {
-      setCreatingLink(false);
+      setLoginBusy(false);
     }
   }
 
-  async function handleBatchRedirect() {
-    if (!isAdmin || selectedIds.length === 0 || batchBusy) return;
-    setBatchBusy(true);
+  async function handleOAuthBind(e: FormEvent) {
+    e.preventDefault();
+    setOauthOnboardBusy(true);
+    setOauthOnboardError('');
     try {
-      const res = await fetch('/api/links/batch', {
+      const res = await fetch('/api/auth/oauth/bind', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
         body: JSON.stringify({
-          ids: selectedIds,
-          action: 'set_redirect',
-          redirectCode: batchCode,
-          cacheTtlSeconds: batchCode === 301 ? batchTtl : 0,
+          email: oauthBindEmail.trim(),
+          password: oauthBindPassword,
+          trustDeviceDays: oauthTrustDays,
         }),
       });
       const body = await res.json().catch(() => ({}));
-      if (res.ok) {
-        setLinkMsg(`已批量更新 ${body.affected} 条短链为 HTTP ${batchCode}${batchCode === 301 ? ` (TTL ${batchTtl}s)` : ''}`);
-        setSelectedIds([]);
-        await loadWorkspace();
-      } else {
-        setLinkMsg(body.error || '批量操作失败');
+      if (!res.ok) {
+        setOauthOnboardError(body.error || '绑定本地账号失败');
+        return;
       }
+      setPendingOAuth(null);
+      window.history.replaceState({}, '', '/');
+      if (body.user) setUser(body.user);
     } finally {
-      setBatchBusy(false);
+      setOauthOnboardBusy(false);
     }
   }
 
-  async function handleToggleLockLink(link: ShortLinkItem) {
-    if (busyLinkId === link.id) return;
-    const nextLocked = !link.isSystemProtected;
-    setBusyLinkId(link.id);
-    setLinkMsg('');
-    setLinks((prev) => prev.map((item) => (item.id === link.id ? { ...item, isSystemProtected: nextLocked } : item)));
+  async function handleOAuthRegister(e: FormEvent) {
+    e.preventDefault();
+    if (!oauthRegNickname.trim()) {
+      setOauthOnboardError('请输入用户昵称。');
+      return;
+    }
+    if (oauthRegPassword && oauthRegPassword.length < 8) {
+      setOauthOnboardError('可选本地密码若填写则至少需要 8 位。');
+      return;
+    }
+    setOauthOnboardBusy(true);
+    setOauthOnboardError('');
     try {
-      const res = await fetch(`/api/links/${link.id}`, {
+      const res = await fetch('/api/auth/oauth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          name: oauthRegNickname.trim(),
+          password: oauthRegPassword,
+          trustDeviceDays: oauthTrustDays,
+        }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setOauthOnboardError(body.error || '创建本地账号失败');
+        return;
+      }
+      setPendingOAuth(null);
+      window.history.replaceState({}, '', '/');
+      if (body.user) setUser(body.user);
+    } finally {
+      setOauthOnboardBusy(false);
+    }
+  }
+
+  async function handleOAuthCancel() {
+    await fetch('/api/auth/oauth/cancel', { method: 'POST', credentials: 'include' }).catch(() => {});
+    setPendingOAuth(null);
+    setOauthOnboardError('');
+    window.history.replaceState({}, '', '/');
+    void loadChallenge();
+  }
+
+  useEffect(() => {
+    if (!isAdmin && ['domains', 'interstitial', 'users', 'audit_cron', 'settings'].includes(activeTab)) {
+      setActiveTab('links');
+    }
+  }, [isAdmin, activeTab]);
+
+  useEffect(() => {
+    if (changeEmailCooldown <= 0) return;
+    const timer = window.setInterval(() => {
+      setChangeEmailCooldown((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [changeEmailCooldown]);
+
+  async function handleSaveMyNickname(e: FormEvent) {
+    e.preventDefault();
+    const trimmed = myNickname.trim();
+    if (!trimmed || trimmed.length > 40) {
+      setMyNicknameError('昵称长度需在 1 到 40 个字符之间。');
+      return;
+    }
+    setMyNicknameSaving(true);
+    setMyNicknameError('');
+    setMyNicknameSuccess('');
+    try {
+      const res = await fetch('/api/auth/profile', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
-        body: JSON.stringify({ isSystemProtected: nextLocked }),
+        body: JSON.stringify({ name: trimmed }),
       });
-      if (res.ok) {
-        setLinkMsg(nextLocked ? `已锁定短链 /${link.slug}（防误删已开启）` : `已解锁短链 /${link.slug}，现在可正常删除`);
-        await loadWorkspace();
-      } else {
-        const b = await res.json().catch(() => ({}));
-        setLinks((prev) => prev.map((item) => (item.id === link.id ? { ...item, isSystemProtected: !nextLocked } : item)));
-        setLinkMsg(b.error || '切换锁定状态失败');
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setMyNicknameError(body.error || '更新昵称失败');
+        return;
       }
-    } catch {
-      setLinks((prev) => prev.map((item) => (item.id === link.id ? { ...item, isSystemProtected: !nextLocked } : item)));
-      setLinkMsg('网络异常，切换锁定状态失败');
+      setUser((prev) => (prev ? { ...prev, name: body.user?.name || trimmed } : prev));
+      setMyNicknameSuccess('昵称已更新。');
+      await loadWorkspace();
     } finally {
-      setBusyLinkId((cur) => (cur === link.id ? null : cur));
+      setMyNicknameSaving(false);
     }
   }
 
-  async function handleDeleteLink(link: ShortLinkItem) {
-    if (link.isSystemProtected || busyLinkId === link.id) return;
-    setBusyLinkId(link.id);
-    setLinkMsg('');
+  async function handleSendEmailChangeCode() {
+    const email = newEmailInput.trim().toLowerCase();
+    if (!email || !email.includes('@')) {
+      setChangeEmailError('请先输入有效的新邮箱地址。');
+      return;
+    }
+    setChangeEmailCodeSending(true);
+    setChangeEmailError('');
+    setChangeEmailHint('');
     try {
-      const res = await fetch(`/api/links/${link.id}`, { method: 'DELETE', credentials: 'include' });
-      if (res.ok || res.status === 404) {
-        setLinks((prev) => prev.filter((item) => item.id !== link.id));
-        setSelectedIds((prev) => prev.filter((x) => x !== link.id));
-        setLinkMsg(res.ok ? `已删除短链 /${link.slug}` : `短链 /${link.slug} 已不存在，已刷新列表`);
-        void loadWorkspace();
-      } else {
-        const b = await res.json().catch(() => ({}));
-        setLinkMsg(b.error || '删除失败');
+      const res = await fetch('/api/auth/send-email-change-code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ newEmail: email }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setChangeEmailError(body.error || '发送验证码失败');
+        if (typeof body.cooldownSeconds === 'number' && body.cooldownSeconds > 0) {
+          setChangeEmailCooldown(body.cooldownSeconds);
+        }
+        return;
       }
-    } catch {
-      setLinkMsg('网络异常，删除短链失败');
+      setChangeEmailCooldown(typeof body.cooldownSeconds === 'number' ? body.cooldownSeconds : 60);
+      setChangeEmailHint(body.message || '6 位验证码已发送至新邮箱，10 分钟内有效。');
     } finally {
-      setBusyLinkId((cur) => (cur === link.id ? null : cur));
+      setChangeEmailCodeSending(false);
     }
   }
 
-  async function openStats(link: ShortLinkItem) {
-    const res = await fetch(`/api/links/${link.id}/stats`, { credentials: 'include' });
-    if (res.ok) {
-      const d = await res.json();
-      setStatsModal({
-        link,
-        totalClicks: d.totalClicks || 0,
-        uniqueVisitors: d.uniqueVisitors || 0,
-        referrerSites: d.referrerSites || [],
-        recentClicks: d.recentClicks || [],
-      });
+  async function handleChangeEmail(e: FormEvent) {
+    e.preventDefault();
+    const email = newEmailInput.trim().toLowerCase();
+    if (!email || !email.includes('@')) {
+      setChangeEmailError('请输入有效的新邮箱地址。');
+      return;
     }
+    setChangeEmailSaving(true);
+    setChangeEmailError('');
+    setChangeEmailSuccess('');
+    try {
+      const res = await fetch('/api/auth/change-email', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          newEmail: email,
+          currentPassword: currentPasswordInput,
+          emailCode: changeEmailCode.trim(),
+        }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setChangeEmailError(body.error || '修改邮箱失败');
+        return;
+      }
+      if (body.user) {
+        setUser(body.user);
+      } else {
+        setUser((prev) => (prev ? { ...prev, email, emailVerified: true } : prev));
+      }
+      setCurrentPasswordInput('');
+      setChangeEmailCode('');
+      setNewEmailInput('');
+      setChangeEmailHint('');
+      setChangeEmailSuccess(body.message || '邮箱已修改成功，wimotek/Oauth 绑定不受影响。');
+      await loadWorkspace();
+    } finally {
+      setChangeEmailSaving(false);
+    }
+  }
+
+  async function handleChangePassword(e: FormEvent) {
+    e.preventDefault();
+    setPwdError('');
+    setPwdSuccess('');
+    if (user?.hasLocalPassword !== false && !pwdCurrentInput.trim()) {
+      setPwdError('请输入当前登录密码。');
+      return;
+    }
+    if (pwdNewInput.length < 8 || pwdNewInput.length > 128) {
+      setPwdError('新密码长度需在 8～128 位之间。');
+      return;
+    }
+    if (pwdNewInput !== pwdConfirmInput) {
+      setPwdError('两次输入的新密码不一致。');
+      return;
+    }
+    setPwdSaving(true);
+    try {
+      const res = await fetch('/api/auth/change-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          currentPassword: pwdCurrentInput,
+          newPassword: pwdNewInput,
+        }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setPwdError(body.error || '修改密码失败');
+        return;
+      }
+      if (body.user) setUser(body.user);
+      setPwdCurrentInput('');
+      setPwdNewInput('');
+      setPwdConfirmInput('');
+      setPwdSuccess(body.message || '登录密码已更新成功。');
+    } finally {
+      setPwdSaving(false);
+    }
+  }
+
+  async function handleSendTestSmtp() {
+    if (!settings || !isAdmin) return;
+    setSmtpTesting(true);
+    setSmtpTestMsg('');
+    setSmtpTestErr('');
+    try {
+      const res = await fetch('/api/settings/test-smtp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          toEmail: (smtpTestEmail || user?.email || '').trim(),
+          smtpHost: settings.smtpHost || '',
+          smtpPort: settings.smtpPort ?? 587,
+          smtpEncryption: settings.smtpEncryption || 'starttls',
+          smtpUsername: settings.smtpUsername || '',
+          smtpPassword: smtpPassword.trim() || undefined,
+          smtpFrom: settings.smtpFrom || '',
+          smtpFromName: settings.smtpFromName || '',
+        }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setSmtpTestErr(body.error || '测试邮件发送失败');
+        return;
+      }
+      setSmtpTestMsg(body.message || '测试邮件发送成功！');
+    } finally {
+      setSmtpTesting(false);
+    }
+  }
+
+  async function handleLogout() {
+    await fetch('/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
+    setUser(null);
+    setPendingOAuth(null);
+    setAuthMode('login');
+    setLoginError('');
+    window.history.replaceState({}, '', '/');
+    // Refresh setup status so registration toggle changes are reflected on login screen immediately
+    fetch('/api/setup/status', { cache: 'no-store' })
+      .then((r) => r.json())
+      .then((st) => {
+        if (st) setStatus(st);
+      })
+      .catch(() => {});
+    void loadChallenge();
   }
 
   async function handleSaveInterstitial(e: FormEvent) {
@@ -712,6 +1187,24 @@ export default function App() {
     }
   }
 
+  async function handleSaveInvalidInterstitial(e: FormEvent) {
+    e.preventDefault();
+    if (!invalidInterstitial || !isAdmin) return;
+    setInvalidMsg('');
+    const res = await fetch('/api/invalid-interstitial', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify(invalidInterstitial),
+    });
+    if (res.ok) {
+      setInvalidMsg('失效网址自动提示中间页模板已保存并生效。');
+    } else {
+      const b = await res.json().catch(() => ({}));
+      setInvalidMsg(b.error || '保存失败');
+    }
+  }
+
   async function handleConnectOAuth() {
     if (!settings || !isAdmin) return;
     setOauthConnecting(true);
@@ -722,7 +1215,7 @@ export default function App() {
         oauthIssuerUrl: settings.oauthIssuerUrl,
         oauthClientId: settings.oauthClientId,
         oauthRedirectUri: settings.oauthRedirectUri,
-        oauthAutoRedirect: true,
+        oauthAutoRedirect: false,
       };
       if (oauthClientSecret.trim()) {
         payload.oauthClientSecret = oauthClientSecret.trim();
@@ -776,13 +1269,23 @@ export default function App() {
     e.preventDefault();
     if (!settings || !isAdmin) return;
     setSettingsMsg('');
-    const { oauthEnabled: _ignoreOAuthEnabled, ...restSettings } = settings;
-    const payload: Record<string, unknown> = { ...restSettings, oauthAutoRedirect: true };
+    const {
+      oauthEnabled: _ignoreOAuthEnabled,
+      invalidInterstitial: _ignoreInvalidInterstitial,
+      smtpConfigured: _ignoreSmtpConfigured,
+      smtpPasswordConfigured: _ignoreSmtpPwdCfg,
+      allowRegistration: _ignoreAllowRegistration,
+      ...restSettings
+    } = settings;
+    const payload: Record<string, unknown> = { ...restSettings, oauthAutoRedirect: false };
     if (oauthClientSecret.trim()) {
       payload.oauthClientSecret = oauthClientSecret.trim();
     }
     if (oauthWebhookSecret.trim()) {
       payload.oauthWebhookSecret = oauthWebhookSecret.trim();
+    }
+    if (smtpPassword.trim()) {
+      payload.smtpPassword = smtpPassword.trim();
     }
     const res = await fetch('/api/settings', {
       method: 'PATCH',
@@ -793,7 +1296,8 @@ export default function App() {
     if (res.ok) {
       setOauthClientSecret('');
       setOauthWebhookSecret('');
-      setSettingsMsg('系统配置已保存（注意：OAuth 登录仅在点击「连接 OAuth」成功后启用）。');
+      setSmtpPassword('');
+      setSettingsMsg('系统配置已保存。');
       await loadWorkspace();
     } else {
       const b = await res.json().catch(() => ({}));
@@ -883,57 +1387,205 @@ export default function App() {
     );
   }
 
-  // 2. Static /logged-out page (prevents OAuth redirect loop after logout)
-  if (!user && loggedOut) {
+  // 2. OAuth First-Time Onboarding (Bind Existing Local Account OR Create New Local Account)
+  if (!user && pendingOAuth) {
     return (
       <main className="min-h-screen flex items-center justify-center p-6 bg-slate-50 dark:bg-slate-950">
-        <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-[10px] p-8 text-center space-y-4">
-          <img src="/logo.svg" alt="wimotek/url" className="w-10 h-10 mx-auto" />
-          <h1 className="text-lg font-semibold">您已安全退出登录</h1>
-          <p className="text-xs text-slate-500 leading-relaxed">
-            本地会话已清除。为防止重定向死循环，系统不会自动跳转，如需继续管理请点击下方重新登录。
-          </p>
-          <div className="flex gap-2 justify-center pt-2">
-            {status.oauth_active ? (
-              <a href="/login" className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium">
-                重新登录 (wimotek/Oauth)
-              </a>
-            ) : (
+        <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-[10px] p-6 space-y-5">
+          <div className="flex items-center gap-3">
+            <img src="/logo.svg" alt="wimotek/url" className="w-9 h-9" />
+            <div>
+              <h1 className="text-base font-semibold">wimotek/Oauth 首次登录引导</h1>
+              <p className="text-xs text-slate-500">该 OAuth 账号尚未关联本地账户，请选择绑定或新建</p>
+            </div>
+          </div>
+
+          <div className="p-3 rounded-lg bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900/60 text-xs space-y-0.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-slate-900 dark:text-slate-100">{pendingOAuth.name || 'OAuth 用户'}</span>
+              <span className="px-1.5 py-0.5 rounded bg-blue-600 text-white text-[10px] font-medium">wimotek/Oauth 已验证</span>
+            </div>
+            <div className="font-mono text-slate-600 dark:text-slate-300">{pendingOAuth.email}</div>
+            {pendingOAuth.existingLocalAccount && (
+              <p className="text-[11px] text-amber-700 dark:text-amber-300 pt-1">
+                检测到系统内已存在同邮箱本地账号，请优先输入本地密码完成安全绑定。
+              </p>
+            )}
+          </div>
+
+          {!pendingOAuth.allowRegistration && (
+            <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 text-amber-800 dark:text-amber-300 text-xs">
+              管理员已关闭所有新用户注册，当前仅支持绑定已有本地账号。
+            </div>
+          )}
+
+          {pendingOAuth.allowRegistration && (
+            <div className="grid grid-cols-2 gap-1.5 p-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs">
               <button
                 type="button"
                 onClick={() => {
-                  setLoggedOut(false);
-                  window.history.replaceState({}, '', '/');
+                  setOauthOnboardTab('bind');
+                  setOauthOnboardError('');
                 }}
-                className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium"
+                className={`py-1.5 rounded-md font-medium inline-flex items-center justify-center gap-1 ${
+                  oauthOnboardTab === 'bind'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400'
+                }`}
               >
-                重新登录
+                <UserCheck className="w-3.5 h-3.5" />
+                绑定已有本地账号
               </button>
-            )}
-          </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setOauthOnboardTab('register');
+                  setOauthOnboardError('');
+                }}
+                className={`py-1.5 rounded-md font-medium inline-flex items-center justify-center gap-1 ${
+                  oauthOnboardTab === 'register'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                <UserPlus className="w-3.5 h-3.5" />
+                新建本地账号
+              </button>
+            </div>
+          )}
+
+          {oauthOnboardTab === 'bind' || !pendingOAuth.allowRegistration ? (
+            <form onSubmit={handleOAuthBind} className="space-y-3.5 text-xs">
+              <label className="block space-y-1">
+                <span className="font-medium">已有本地账号邮箱</span>
+                <input
+                  type="email"
+                  required
+                  value={oauthBindEmail}
+                  onChange={(e) => setOauthBindEmail(e.target.value)}
+                  className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="font-medium">本地账号密码（验证归属权）</span>
+                <input
+                  type="password"
+                  required
+                  value={oauthBindPassword}
+                  onChange={(e) => setOauthBindPassword(e.target.value)}
+                  placeholder="输入该本地账号的登录密码"
+                  className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="font-medium">信任此设备</span>
+                <select
+                  value={oauthTrustDays}
+                  onChange={(e) => setOauthTrustDays(Number(e.target.value) as 0 | 7 | 14 | 30)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                >
+                  <option value={0}>不信任（仅本次浏览器会话）</option>
+                  <option value={7}>信任此设备 7 天</option>
+                  <option value={14}>信任此设备 14 天</option>
+                  <option value={30}>信任此设备 30 天</option>
+                </select>
+              </label>
+              {oauthOnboardError && (
+                <div className="p-2.5 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-red-700 dark:text-red-300">
+                  {oauthOnboardError}
+                </div>
+              )}
+              <button
+                type="submit"
+                disabled={oauthOnboardBusy}
+                className="w-full py-2.5 px-4 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-sm font-medium"
+              >
+                {oauthOnboardBusy ? '绑定中...' : '确认绑定并登录'}
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={handleOAuthRegister} className="space-y-3.5 text-xs">
+              <label className="block space-y-1">
+                <span className="font-medium">用户昵称（将显示于后台右上角）</span>
+                <input
+                  type="text"
+                  required
+                  maxLength={40}
+                  value={oauthRegNickname}
+                  onChange={(e) => setOauthRegNickname(e.target.value)}
+                  placeholder="设置您的显示昵称"
+                  className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="font-medium">邮箱地址（已通过 OAuth 验证）</span>
+                <input
+                  type="email"
+                  readOnly
+                  value={pendingOAuth.email}
+                  className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-500 font-mono"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="font-medium">可选：设置本地登录密码（留空则仅用 OAuth 登录）</span>
+                <input
+                  type="password"
+                  minLength={8}
+                  value={oauthRegPassword}
+                  onChange={(e) => setOauthRegPassword(e.target.value)}
+                  placeholder="可选，至少 8 位"
+                  className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="font-medium">信任此设备</span>
+                <select
+                  value={oauthTrustDays}
+                  onChange={(e) => setOauthTrustDays(Number(e.target.value) as 0 | 7 | 14 | 30)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                >
+                  <option value={0}>不信任（仅本次浏览器会话）</option>
+                  <option value={7}>信任此设备 7 天</option>
+                  <option value={14}>信任此设备 14 天</option>
+                  <option value={30}>信任此设备 30 天</option>
+                </select>
+              </label>
+              {oauthOnboardError && (
+                <div className="p-2.5 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-red-700 dark:text-red-300">
+                  {oauthOnboardError}
+                </div>
+              )}
+              <button
+                type="submit"
+                disabled={oauthOnboardBusy}
+                className="w-full py-2.5 px-4 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-sm font-medium"
+              >
+                {oauthOnboardBusy ? '创建中...' : '新建本地账号并进入后台'}
+              </button>
+            </form>
+          )}
+
+          <button
+            type="button"
+            onClick={handleOAuthCancel}
+            className="w-full py-2 px-4 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            取消并返回登录页
+          </button>
         </div>
       </main>
     );
   }
 
-  // 3. Mode A auto-redirect state (only when OAuth IS active & configured)
-  if (!user && status.oauth_active && status.oauth_auto_redirect && !isLocalFallback) {
-    return (
-      <div className="min-h-screen flex flex-col items-center justify-center gap-3 text-sm text-slate-500">
-        <div>正在安全跳转至 wimotek/Oauth 统一认证中心...</div>
-        <a href="/?local=1" className="text-xs text-blue-600 hover:underline">
-          切换本地应急登录
-        </a>
-      </div>
-    );
-  }
-
-  // 4. Local Sign-In Form with Visible Anti-Bot Challenge + Rate Limit Status
+  // 3. Local Sign-In / Self-Registration Form (Direct Landing — No Auto-Redirect Loop & No /logged-out Page)
   if (!user) {
+    const canRegister = Boolean(status.allow_registration);
+    const isRegisterMode = canRegister && authMode === 'register';
+
     return (
       <main className="min-h-screen flex items-center justify-center p-6 bg-slate-50 dark:bg-slate-950">
         <form
-          onSubmit={handleLocalLogin}
+          onSubmit={isRegisterMode ? handleLocalRegister : handleLocalLogin}
           className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-[10px] p-6 space-y-4"
         >
           <div className="flex items-center gap-3">
@@ -941,7 +1593,11 @@ export default function App() {
             <div>
               <h1 className="text-lg font-semibold">wimotek/url</h1>
               <p className="text-xs text-slate-500">
-                {status.oauth_active ? '本地应急登录 / wimotek/Oauth' : '管理员本地登录（可在后台配置 wimotek/Oauth）'}
+                {isRegisterMode
+                  ? '注册新用户账号（支持昵称与邮箱验证）'
+                  : status.oauth_active
+                    ? '本地账号登录或使用 wimotek/Oauth 统一认证'
+                    : '账号登录（可在后台配置 wimotek/Oauth）'}
               </p>
             </div>
           </div>
@@ -957,26 +1613,123 @@ export default function App() {
             aria-hidden="true"
           />
 
-          <label className="block space-y-1 text-xs">
-            <span className="font-medium">邮箱地址</span>
-            <input
-              type="email"
-              required
-              value={loginEmail}
-              onChange={(e) => setLoginEmail(e.target.value)}
-              className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
-            />
-          </label>
+          {isRegisterMode ? (
+            <>
+              <label className="block space-y-1 text-xs">
+                <span className="font-medium">用户昵称</span>
+                <input
+                  type="text"
+                  required
+                  maxLength={40}
+                  value={regNickname}
+                  onChange={(e) => setRegNickname(e.target.value)}
+                  placeholder="设置您的显示昵称（展示在后台右上角）"
+                  className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                />
+              </label>
 
-          <label className="block space-y-1 text-xs">
-            <span className="font-medium">密码</span>
-            <input
-              type="password"
-              required
-              value={loginPassword}
-              onChange={(e) => setLoginPassword(e.target.value)}
-              className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
-            />
+              <label className="block space-y-1 text-xs">
+                <span className="font-medium">邮箱地址</span>
+                <input
+                  type="email"
+                  required
+                  value={regEmail}
+                  onChange={(e) => setRegEmail(e.target.value)}
+                  placeholder="name@example.com"
+                  className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                />
+              </label>
+
+              <div className="space-y-1 text-xs">
+                <span className="font-medium block">邮箱验证码（6 位数字，注册必填）</span>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    required
+                    maxLength={6}
+                    value={regCode}
+                    onChange={(e) => setRegCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    placeholder="输入 6 位验证码"
+                    className="flex-1 px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                  />
+                  <button
+                    type="button"
+                    disabled={codeSending || codeCooldown > 0}
+                    onClick={handleSendVerificationCode}
+                    className="px-3 py-2 rounded-lg border border-blue-600 text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/30 font-medium whitespace-nowrap disabled:opacity-50"
+                  >
+                    {codeCooldown > 0 ? `${codeCooldown}s 后重发` : codeSending ? '发送中...' : '发送验证码'}
+                  </button>
+                </div>
+                {codeHint && <p className="text-emerald-600 dark:text-emerald-400 text-[11px]">{codeHint}</p>}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                <label className="block space-y-1">
+                  <span className="font-medium">登录密码（至少 8 位）</span>
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    autoComplete="new-password"
+                    value={regPassword}
+                    onChange={(e) => setRegPassword(e.target.value)}
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className="font-medium">确认密码</span>
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    autoComplete="new-password"
+                    value={regConfirmPassword}
+                    onChange={(e) => setRegConfirmPassword(e.target.value)}
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                  />
+                </label>
+              </div>
+            </>
+          ) : (
+            <>
+              <label className="block space-y-1 text-xs">
+                <span className="font-medium">邮箱地址</span>
+                <input
+                  type="email"
+                  required
+                  value={loginEmail}
+                  onChange={(e) => setLoginEmail(e.target.value)}
+                  className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                />
+              </label>
+
+              <label className="block space-y-1 text-xs">
+                <span className="font-medium">密码</span>
+                <input
+                  type="password"
+                  required
+                  value={loginPassword}
+                  onChange={(e) => setLoginPassword(e.target.value)}
+                  className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                />
+              </label>
+            </>
+          )}
+
+          {/* Trust This Device Selector */}
+          <label className="flex items-center justify-between gap-3 text-xs pt-0.5">
+            <span className="font-medium text-slate-700 dark:text-slate-300">信任此设备</span>
+            <select
+              value={trustDeviceDays}
+              onChange={(e) => setTrustDeviceDays(Number(e.target.value) as 0 | 7 | 14 | 30)}
+              className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent text-xs"
+            >
+              <option value={0}>不信任（仅本次浏览器会话）</option>
+              <option value={7}>7 天免重复登录</option>
+              <option value={14}>14 天免重复登录</option>
+              <option value={30}>30 天免重复登录</option>
+            </select>
           </label>
 
           {/* 4-Layer High-Strength Anti-AI CAPTCHA & Rate-Limit Protection */}
@@ -1011,16 +1764,46 @@ export default function App() {
             disabled={loginBusy}
             className="w-full py-2.5 px-4 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-sm font-medium"
           >
-            {loginBusy ? '验证登录中...' : '登录后台'}
+            {loginBusy ? (isRegisterMode ? '注册中...' : '验证登录中...') : isRegisterMode ? '注册并登录' : '登录后台'}
           </button>
 
-          {status.oauth_active && (
+          {!isRegisterMode && status.oauth_active && (
             <a
               href="/login"
               className="block w-full text-center py-2 px-4 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
             >
               使用 wimotek/Oauth 统一认证登录
             </a>
+          )}
+
+          {canRegister && (
+            <div className="pt-1 text-center text-xs text-slate-500">
+              {isRegisterMode ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('login');
+                    setLoginError('');
+                    void loadChallenge();
+                  }}
+                  className="text-blue-600 dark:text-blue-400 hover:underline font-medium"
+                >
+                  已有账号？返回登录
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('register');
+                    setLoginError('');
+                    void loadChallenge();
+                  }}
+                  className="text-blue-600 dark:text-blue-400 hover:underline font-medium"
+                >
+                  还没有账号？立即注册
+                </button>
+              )}
+            </div>
           )}
         </form>
       </main>
@@ -1036,16 +1819,16 @@ export default function App() {
           <span className="font-semibold text-sm shrink-0">wimotek/url</span>
           <nav className="flex items-center gap-1 ml-2 text-xs overflow-x-auto no-scrollbar">
             {[
-              { id: 'links' as Tab, label: '短链管理', icon: Link2, adminOnly: false },
-              { id: 'analytics' as Tab, label: '统计与来源', icon: Globe2, adminOnly: false },
-              { id: 'domains' as Tab, label: '多域名与 SEO', icon: Globe, adminOnly: false },
-              { id: 'interstitial' as Tab, label: '307 中间页', icon: FileCode2, adminOnly: false },
-              { id: 'users' as Tab, label: '用户管理', icon: Users, adminOnly: true },
-              { id: 'api_mcp' as Tab, label: 'API 与 MCP', icon: Cpu, adminOnly: false },
-              { id: 'audit_cron' as Tab, label: '审计与备份', icon: Activity, adminOnly: true },
-              { id: 'settings' as Tab, label: '系统 / OAuth', icon: Settings, adminOnly: false },
+              { id: 'links' as Tab, label: '短链管理', icon: Link2, visible: true },
+              { id: 'analytics' as Tab, label: '统计与来源', icon: Globe2, visible: true },
+              { id: 'domains' as Tab, label: '多域名与 SEO', icon: Globe, visible: isAdmin },
+              { id: 'interstitial' as Tab, label: '中间页模板', icon: FileCode2, visible: isAdmin },
+              { id: 'users' as Tab, label: '用户管理', icon: Users, visible: isAdmin },
+              { id: 'api_mcp' as Tab, label: 'API 与 MCP', icon: Cpu, visible: canUseApiMcp },
+              { id: 'audit_cron' as Tab, label: '审计与备份', icon: Activity, visible: isAdmin },
+              { id: 'settings' as Tab, label: '系统 / OAuth', icon: Settings, visible: isAdmin },
             ]
-              .filter((item) => !item.adminOnly || isAdmin)
+              .filter((item) => item.visible)
               .map((item) => {
                 const Icon = item.icon;
                 return (
@@ -1067,10 +1850,34 @@ export default function App() {
           </nav>
         </div>
 
-        <div className="flex items-center gap-3 text-xs">
-          <span className="hidden sm:inline text-slate-500 font-mono">
-            {user.email} ({user.role})
-          </span>
+        <div className="flex items-center gap-2.5 text-xs shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              setProfileTab('profile');
+              setMyNickname(user.name || '');
+              setMyNicknameError('');
+              setMyNicknameSuccess('');
+              setNewEmailInput('');
+              setCurrentPasswordInput('');
+              setChangeEmailCode('');
+              setChangeEmailError('');
+              setChangeEmailSuccess('');
+              setChangeEmailHint('');
+              setPwdCurrentInput('');
+              setPwdNewInput('');
+              setPwdConfirmInput('');
+              setPwdError('');
+              setPwdSuccess('');
+              setEditNicknameOpen(true);
+            }}
+            title={`当前账号：${user.email}（点击进入个人账号设置）`}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800/70 text-slate-800 dark:text-slate-100"
+          >
+            <span className="font-semibold max-w-[140px] truncate">{user.name || user.email}</span>
+            {isAdmin && <span className="hidden md:inline text-[11px] font-mono text-slate-500">({user.role})</span>}
+            <Pencil className="w-3 h-3 text-slate-400" />
+          </button>
           <button
             type="button"
             onClick={handleLogout}
@@ -1082,205 +1889,17 @@ export default function App() {
         </div>
       </header>
 
-      <main className="flex-1 p-4 sm:p-6 max-w-6xl w-full mx-auto space-y-6">
-        {/* Links Management */}
+      <main className="flex-1 w-full px-4 sm:px-6 lg:px-8 py-5 sm:py-6 space-y-6">
+        {/* Links Management (Full Parity: Groups, Quotas, Advanced Fields, Health Check & Batch Actions) */}
         {activeTab === 'links' && (
-          <>
-            <form onSubmit={handleCreateLink} className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] p-5 space-y-3 text-xs">
-              <div className="font-semibold text-sm">创建短链接</div>
-              <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
-                <input
-                  type="url"
-                  required
-                  value={newTarget}
-                  onChange={(e) => setNewTarget(e.target.value)}
-                  placeholder="目标长链接 https://..."
-                  className="md:col-span-4 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent text-sm"
-                />
-                <select
-                  value={newDomain}
-                  onChange={(e) => setNewDomain(e.target.value)}
-                  aria-label="选择短链域名"
-                  className="md:col-span-2 px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent font-mono"
-                >
-                  {domains.map((d) => (
-                    <option key={d.id} value={d.host}>
-                      {d.host}
-                    </option>
-                  ))}
-                  {domains.length === 0 && <option value={window.location.host}>{window.location.host}</option>}
-                </select>
-                <input
-                  value={newSlug}
-                  onChange={(e) => setNewSlug(e.target.value)}
-                  placeholder="自定义后缀（留空自动）"
-                  className="md:col-span-2 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent font-mono"
-                />
-                <input
-                  value={newTitle}
-                  onChange={(e) => setNewTitle(e.target.value)}
-                  placeholder="标题（可选）"
-                  className="md:col-span-2 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
-                />
-                <button type="submit" className="md:col-span-2 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-medium">
-                  生成短链
-                </button>
-              </div>
-              <div className="flex flex-wrap items-center gap-3 pt-1">
-                {isAdmin ? (
-                  <>
-                    <select
-                      value={newCode}
-                      onChange={(e) => setNewCode(Number(e.target.value) as 301 | 302 | 307)}
-                      className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
-                    >
-                      <option value={302}>HTTP 302 (实时回源统计)</option>
-                      <option value={301}>HTTP 301 + Cache TTL (定时回源)</option>
-                      <option value={307}>HTTP 307 (本地中间页跳转)</option>
-                    </select>
-                    {newCode === 301 && (
-                      <select
-                        value={newTtl}
-                        onChange={(e) => setNewTtl(Number(e.target.value))}
-                        className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent font-mono"
-                      >
-                        <option value={60}>回源 TTL 60s</option>
-                        <option value={300}>回源 TTL 300s (默认)</option>
-                        <option value={1800}>回源 TTL 1800s</option>
-                        <option value={3600}>回源 TTL 3600s</option>
-                        <option value={86400}>回源 TTL 86400s</option>
-                      </select>
-                    )}
-                  </>
-                ) : (
-                  <span className="text-slate-500">当前为普通用户：短链固定 HTTP 302（仅管理员可修改为 301 缓存回源或 307 中间页）</span>
-                )}
-              </div>
-              {linkMsg && <p className="text-blue-600 dark:text-blue-400">{linkMsg}</p>}
-            </form>
-
-            {isAdmin && selectedIds.length > 0 && (
-              <div className="p-3.5 rounded-[10px] bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 flex flex-wrap items-center gap-3 text-xs">
-                <span className="font-semibold">已选 {selectedIds.length} 条</span>
-                <select value={batchCode} onChange={(e) => setBatchCode(Number(e.target.value) as 301 | 302 | 307)} className="px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900">
-                  <option value={301}>批量改为 301 (定时回源 TTL)</option>
-                  <option value={302}>批量改为 302</option>
-                  <option value={307}>批量改为 307 (本地中间页)</option>
-                </select>
-                {batchCode === 301 && (
-                  <select value={batchTtl} onChange={(e) => setBatchTtl(Number(e.target.value))} className="px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono">
-                    <option value={60}>TTL 60s</option>
-                    <option value={300}>TTL 300s</option>
-                    <option value={1800}>TTL 1800s</option>
-                    <option value={3600}>TTL 3600s</option>
-                    <option value={86400}>TTL 86400s</option>
-                  </select>
-                )}
-                <button type="button" disabled={batchBusy} onClick={handleBatchRedirect} className="px-3 py-1 rounded bg-blue-600 text-white font-medium disabled:opacity-60">
-                  {batchBusy ? '应用中...' : '批量应用跳转策略'}
-                </button>
-              </div>
-            )}
-
-            <section className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/50 text-slate-500">
-                    <th className="py-3 px-4 w-8"></th>
-                    <th className="py-3 px-3">短链接</th>
-                    <th className="py-3 px-3">目标地址与跳转策略</th>
-                    <th className="py-3 px-3 text-right">点击 / UV</th>
-                    <th className="py-3 px-4 text-right">操作</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                  {links.map((l) => (
-                    <tr key={l.id}>
-                      <td className="py-3 px-4">
-                        <input
-                          type="checkbox"
-                          checked={selectedIds.includes(l.id)}
-                          onChange={() =>
-                            setSelectedIds((prev) => (prev.includes(l.id) ? prev.filter((x) => x !== l.id) : [...prev, l.id]))
-                          }
-                        />
-                      </td>
-                      <td className="py-3 px-3 font-mono font-semibold text-blue-600 dark:text-blue-400 whitespace-nowrap">
-                        <div className="flex items-center gap-1.5">
-                          <a href={`/${l.slug}`} target="_blank" rel="noopener noreferrer" className="hover:underline">
-                            {l.domain}/{l.slug}
-                          </a>
-                          {l.isSystemProtected && (
-                            <span title="已锁定防删除" className="inline-flex items-center text-amber-600 dark:text-amber-400">
-                              <Lock className="w-3 h-3" />
-                            </span>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              navigator.clipboard?.writeText(`https://${l.domain}/${l.slug}`).catch(() => {});
-                              setCopiedId(l.id);
-                              setTimeout(() => setCopiedId(null), 1500);
-                            }}
-                            className="text-slate-400 hover:text-slate-700"
-                          >
-                            {copiedId === l.id ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                          </button>
-                        </div>
-                      </td>
-                      <td className="py-3 px-3 max-w-md">
-                        <div className="font-mono truncate">{l.targetUrl}</div>
-                        <div className="text-[11px] text-slate-500 mt-0.5">
-                          HTTP {l.redirectCode}
-                          {l.redirectCode === 301 ? ` · TTL ${l.cacheTtlSeconds || 300}s` : l.redirectCode === 307 ? ' · 本地中间页' : ' · 实时回源'}
-                        </div>
-                      </td>
-                      <td className="py-3 px-3 text-right font-mono whitespace-nowrap">
-                        <button type="button" onClick={() => openStats(l)} className="text-right hover:text-blue-600">
-                          <div className="font-semibold">{l.clicks}</div>
-                          <div className="text-[11px] text-slate-400">{l.uniqueClicks} UV</div>
-                        </button>
-                      </td>
-                      <td className="py-3 px-4 text-right whitespace-nowrap">
-                        <button type="button" onClick={() => openStats(l)} title="来源网站统计" className="p-1.5 text-slate-500 hover:text-blue-600">
-                          <BarChart2 className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busyLinkId === l.id}
-                          onClick={() => handleToggleLockLink(l)}
-                          title={l.isSystemProtected ? '已锁定防删除，点击解锁' : '点击锁定防删除'}
-                          aria-label={l.isSystemProtected ? `解锁 ${l.slug}` : `锁定 ${l.slug}`}
-                          className={`p-1.5 rounded-md disabled:opacity-50 ${
-                            l.isSystemProtected
-                              ? 'text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/40'
-                              : 'text-slate-400 hover:text-amber-600'
-                          }`}
-                        >
-                          {busyLinkId === l.id ? (
-                            <Loader2 className="w-4 h-4 animate-spin" />
-                          ) : l.isSystemProtected ? (
-                            <Lock className="w-4 h-4" />
-                          ) : (
-                            <Unlock className="w-4 h-4" />
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={l.isSystemProtected || busyLinkId === l.id}
-                          onClick={() => handleDeleteLink(l)}
-                          title={l.isSystemProtected ? '已锁定防删除，请先解锁' : '删除短链'}
-                          className="p-1.5 text-slate-500 hover:text-red-600 disabled:opacity-30 disabled:cursor-not-allowed"
-                        >
-                          {busyLinkId === l.id ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4" />}
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </section>
-          </>
+          <LinksPanel
+            links={links}
+            groups={groups}
+            domains={domains}
+            currentUserQuota={currentUserQuota}
+            isAdmin={isAdmin}
+            onRefresh={loadWorkspace}
+          />
         )}
 
         {/* Analytics & Referring Websites */}
@@ -1353,8 +1972,8 @@ export default function App() {
           </div>
         )}
 
-        {/* Multi-Domain Management & SEO */}
-        {activeTab === 'domains' && (
+        {/* Multi-Domain Management & SEO (Admin-Only) */}
+        {activeTab === 'domains' && isAdmin && (
           <DomainsPanel
             domains={domains}
             seoIndexNowKey={settings?.seoIndexNowKey || ''}
@@ -1363,26 +1982,28 @@ export default function App() {
           />
         )}
 
-        {/* Users, RBAC & Quota Tiers */}
+        {/* Users, RBAC & Quota Tiers (Admin-Only) */}
         {activeTab === 'users' && isAdmin && (
           <UsersPanel
             users={usersList}
+            tierPolicies={tierPolicies}
             allowRegistration={Boolean(settings?.allowRegistration)}
             currentUserId={user.id}
             onRefresh={loadWorkspace}
           />
         )}
 
-        {/* REST API Keys & MCP Server */}
-        {activeTab === 'api_mcp' && (
+        {/* REST API Keys & MCP Server (Tier / Per-User Gated) */}
+        {activeTab === 'api_mcp' && canUseApiMcp && (
           <ApiMcpPanel
             apiKeys={apiKeys}
             issuerUrl={settings?.issuerUrl || window.location.origin}
+            isAdmin={isAdmin}
             onRefresh={loadWorkspace}
           />
         )}
 
-        {/* Audit Logs & Scheduled Database Backups */}
+        {/* Audit Logs & Scheduled Database Backups (Admin-Only) */}
         {activeTab === 'audit_cron' && isAdmin && (
           <AuditBackupPanel
             auditLogs={auditData.auditLogs}
@@ -1395,94 +2016,291 @@ export default function App() {
           />
         )}
 
-        {/* 307 Local Interstitial Online Template Editor */}
-        {activeTab === 'interstitial' && interstitial && (
+        {/* Dual-Mode Interstitial Online Template Editor (Admin-Only) */}
+        {activeTab === 'interstitial' && isAdmin && (interstitial || invalidInterstitial) && (
           <div className="space-y-5">
-            <div className="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
-              {PRESETS.map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  disabled={!isAdmin}
-                  onClick={() => setInterstitial((prev) => (prev ? { ...prev, preset: p.id, ...p.defaults } : prev))}
-                  className={`text-left p-3.5 rounded-[10px] border bg-white dark:bg-[#111827] space-y-1 ${
-                    interstitial.preset === p.id ? 'border-blue-600' : 'border-slate-200 dark:border-slate-800'
-                  }`}
-                >
-                  <div className="font-semibold">{p.label}</div>
-                  <div className="text-[11px] text-slate-500">{p.desc}</div>
-                </button>
-              ))}
-            </div>
-
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-              <form onSubmit={handleSaveInterstitial} className="lg:col-span-6 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] p-5 space-y-3 text-xs">
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold text-sm">307 中间页模板配置</span>
-                  {isAdmin && (
-                    <button type="submit" className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-blue-600 text-white font-medium">
-                      <Save className="w-3.5 h-3.5" />
-                      保存模板
-                    </button>
-                  )}
-                </div>
-                <div className="grid grid-cols-3 gap-2">
-                  <label className="space-y-1">
-                    <span>倒计时(秒)</span>
-                    <input type="number" min={0} max={15} disabled={!isAdmin} value={interstitial.countdown_seconds} onChange={(e) => setInterstitial({ ...interstitial, countdown_seconds: Number(e.target.value) })} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent font-mono" />
-                  </label>
-                  <label className="space-y-1">
-                    <span>品牌名称</span>
-                    <input disabled={!isAdmin} value={interstitial.brand_name} onChange={(e) => setInterstitial({ ...interstitial, brand_name: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
-                  </label>
-                  <label className="space-y-1">
-                    <span>主色调</span>
-                    <input disabled={!isAdmin} value={interstitial.primary_color} onChange={(e) => setInterstitial({ ...interstitial, primary_color: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent font-mono" />
-                  </label>
-                </div>
-                <label className="block space-y-1">
-                  <span>主标题</span>
-                  <input disabled={!isAdmin} value={interstitial.headline} onChange={(e) => setInterstitial({ ...interstitial, headline: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
-                </label>
-                <label className="block space-y-1">
-                  <span>副标题</span>
-                  <input disabled={!isAdmin} value={interstitial.subtitle} onChange={(e) => setInterstitial({ ...interstitial, subtitle: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
-                </label>
-                <label className="block space-y-1">
-                  <span>安全提示 / 公告</span>
-                  <input disabled={!isAdmin} value={interstitial.safety_tip} onChange={(e) => setInterstitial({ ...interstitial, safety_tip: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
-                </label>
-                <label className="inline-flex items-center gap-2 pt-1">
-                  <input type="checkbox" disabled={!isAdmin} checked={interstitial.use_custom_html} onChange={(e) => setInterstitial({ ...interstitial, use_custom_html: e.target.checked })} />
-                  <Code2 className="w-3.5 h-3.5 text-blue-600" />
-                  <span>启用自定义 HTML 模板源码</span>
-                </label>
-                {interstitial.use_custom_html && (
-                  <textarea
-                    rows={10}
-                    disabled={!isAdmin}
-                    value={interstitial.custom_html}
-                    onChange={(e) => setInterstitial({ ...interstitial, custom_html: e.target.value })}
-                    placeholder="支持 {{BRAND_NAME}}, {{HEADLINE}}, {{SUBTITLE}}, {{TARGET_URL}}, {{TARGET_HOST}}, {{CTA_TEXT}}, {{COUNTDOWN}}"
-                    className="w-full p-3 font-mono text-[11px] rounded-lg bg-slate-950 text-slate-100 border border-slate-700"
-                  />
+            {/* Mode Switcher */}
+            <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 dark:border-slate-800 pb-3 text-xs">
+              <button
+                type="button"
+                onClick={() => setInterstitialMode('307')}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg font-medium border ${
+                  interstitialMode === '307'
+                    ? 'border-blue-600 bg-blue-600 text-white'
+                    : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                <FileCode2 className="w-3.5 h-3.5" />
+                307 安全过渡中间页模板
+              </button>
+              <button
+                type="button"
+                onClick={() => setInterstitialMode('invalid')}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg font-medium border ${
+                  interstitialMode === 'invalid'
+                    ? 'border-amber-600 bg-amber-600 text-white'
+                    : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                <AlertTriangle className="w-3.5 h-3.5" />
+                失效网址自动提示中间页（待恢复模板）
+                {invalidInterstitial && (
+                  <span
+                    className={`ml-1 px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                      interstitialMode === 'invalid'
+                        ? 'bg-white/20 text-white'
+                        : invalidInterstitial.enabled
+                          ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300'
+                          : 'bg-slate-100 text-slate-500 dark:bg-slate-800'
+                    }`}
+                  >
+                    {invalidInterstitial.enabled ? '已启用' : '已关闭'}
+                  </span>
                 )}
-                {interstitialMsg && <p className="text-emerald-600">{interstitialMsg}</p>}
-              </form>
-
-              <section className="lg:col-span-6 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] overflow-hidden">
-                <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 text-xs font-semibold flex items-center gap-2">
-                  <Eye className="w-4 h-4 text-blue-600" />
-                  实时沙箱预览
-                </div>
-                <iframe title="307 Preview" sandbox="allow-scripts" srcDoc={previewHtml} className="w-full h-[460px] bg-white" />
-              </section>
+              </button>
             </div>
+
+            {interstitialMode === '307' && interstitial && (
+              <>
+                <div className="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
+                  {PRESETS.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      disabled={!isAdmin}
+                      onClick={() => setInterstitial((prev) => (prev ? { ...prev, preset: p.id, ...p.defaults } : prev))}
+                      className={`text-left p-3.5 rounded-[10px] border bg-white dark:bg-[#111827] space-y-1 ${
+                        interstitial.preset === p.id ? 'border-blue-600' : 'border-slate-200 dark:border-slate-800'
+                      }`}
+                    >
+                      <div className="font-semibold">{p.label}</div>
+                      <div className="text-[11px] text-slate-500">{p.desc}</div>
+                    </button>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                  <form onSubmit={handleSaveInterstitial} className="lg:col-span-6 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] p-5 space-y-3 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-sm">307 中间页模板配置</span>
+                      {isAdmin && (
+                        <button type="submit" className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-blue-600 text-white font-medium">
+                          <Save className="w-3.5 h-3.5" />
+                          保存模板
+                        </button>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-3 gap-2">
+                      <label className="space-y-1">
+                        <span>倒计时(秒)</span>
+                        <input type="number" min={0} max={15} disabled={!isAdmin} value={interstitial.countdown_seconds} onChange={(e) => setInterstitial({ ...interstitial, countdown_seconds: Number(e.target.value) })} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent font-mono" />
+                      </label>
+                      <label className="space-y-1">
+                        <span>品牌名称</span>
+                        <input disabled={!isAdmin} value={interstitial.brand_name} onChange={(e) => setInterstitial({ ...interstitial, brand_name: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+                      </label>
+                      <label className="space-y-1">
+                        <span>主色调</span>
+                        <input disabled={!isAdmin} value={interstitial.primary_color} onChange={(e) => setInterstitial({ ...interstitial, primary_color: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent font-mono" />
+                      </label>
+                    </div>
+                    <label className="block space-y-1">
+                      <span>主标题</span>
+                      <input disabled={!isAdmin} value={interstitial.headline} onChange={(e) => setInterstitial({ ...interstitial, headline: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+                    </label>
+                    <label className="block space-y-1">
+                      <span>副标题</span>
+                      <input disabled={!isAdmin} value={interstitial.subtitle} onChange={(e) => setInterstitial({ ...interstitial, subtitle: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+                    </label>
+                    <label className="block space-y-1">
+                      <span>安全提示 / 公告</span>
+                      <input disabled={!isAdmin} value={interstitial.safety_tip} onChange={(e) => setInterstitial({ ...interstitial, safety_tip: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+                    </label>
+                    <label className="inline-flex items-center gap-2 pt-1">
+                      <input type="checkbox" disabled={!isAdmin} checked={interstitial.use_custom_html} onChange={(e) => setInterstitial({ ...interstitial, use_custom_html: e.target.checked })} />
+                      <Code2 className="w-3.5 h-3.5 text-blue-600" />
+                      <span>启用自定义 HTML 模板源码</span>
+                    </label>
+                    {interstitial.use_custom_html && (
+                      <textarea
+                        rows={10}
+                        disabled={!isAdmin}
+                        value={interstitial.custom_html}
+                        onChange={(e) => setInterstitial({ ...interstitial, custom_html: e.target.value })}
+                        placeholder="支持 {{BRAND_NAME}}, {{HEADLINE}}, {{SUBTITLE}}, {{TARGET_URL}}, {{TARGET_HOST}}, {{CTA_TEXT}}, {{COUNTDOWN}}"
+                        className="w-full p-3 font-mono text-[11px] rounded-lg bg-slate-950 text-slate-100 border border-slate-700"
+                      />
+                    )}
+                    {interstitialMsg && <p className="text-emerald-600">{interstitialMsg}</p>}
+                  </form>
+
+                  <section className="lg:col-span-6 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] overflow-hidden">
+                    <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 text-xs font-semibold flex items-center gap-2">
+                      <Eye className="w-4 h-4 text-blue-600" />
+                      307 中间页实时沙箱预览
+                    </div>
+                    <iframe title="307 Preview" sandbox="allow-scripts" srcDoc={previewHtml} className="w-full h-[460px] bg-white" />
+                  </section>
+                </div>
+              </>
+            )}
+
+            {interstitialMode === 'invalid' && invalidInterstitial && (
+              <>
+                <div className="rounded-[10px] border border-amber-200 dark:border-amber-900/60 bg-amber-50/60 dark:bg-amber-950/20 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <label className="flex items-start gap-2.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      disabled={!isAdmin}
+                      checked={invalidInterstitial.enabled}
+                      onChange={(e) => setInvalidInterstitial({ ...invalidInterstitial, enabled: e.target.checked })}
+                      className="mt-0.5"
+                    />
+                    <span>
+                      <strong className="block text-slate-900 dark:text-slate-100">
+                        检测到失效短链时，自动转向此「待恢复」本地提示中间页（HTTP 503）
+                      </strong>
+                      <span className="block text-slate-600 dark:text-slate-400 mt-0.5">
+                        开启后，任何被标记为「无效网址」的短链都会秒开本页提示目标站点访问异常待恢复，避免访客浏览器长时间卡顿超时；访客仍可点击重试或（如允许）直接访问原网址（?force=1）。
+                      </span>
+                    </span>
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
+                  {INVALID_PRESETS.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      disabled={!isAdmin}
+                      onClick={() =>
+                        setInvalidInterstitial((prev) =>
+                          prev ? { ...prev, preset: p.id, use_custom_html: false, ...p.defaults } : prev,
+                        )
+                      }
+                      className={`text-left p-3.5 rounded-[10px] border bg-white dark:bg-[#111827] space-y-1 ${
+                        invalidInterstitial.preset === p.id ? 'border-amber-600' : 'border-slate-200 dark:border-slate-800'
+                      }`}
+                    >
+                      <div className="font-semibold">{p.label}</div>
+                      <div className="text-[11px] text-slate-500">{p.desc}</div>
+                    </button>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                  <form onSubmit={handleSaveInvalidInterstitial} className="lg:col-span-6 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] p-5 space-y-3 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-sm">失效网址提示中间页配置</span>
+                      <div className="flex items-center gap-2">
+                        {isAdmin && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const preset = INVALID_PRESETS.find((x) => x.id === invalidInterstitial.preset) || INVALID_PRESETS[0];
+                              setInvalidInterstitial((prev) =>
+                                prev ? { ...prev, ...preset.defaults, use_custom_html: false } : prev,
+                              );
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            恢复预设
+                          </button>
+                        )}
+                        {isAdmin && (
+                          <button type="submit" className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-medium">
+                            <Save className="w-3.5 h-3.5" />
+                            保存失效页模板
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="space-y-1">
+                        <span>品牌名称</span>
+                        <input disabled={!isAdmin} value={invalidInterstitial.brand_name} onChange={(e) => setInvalidInterstitial({ ...invalidInterstitial, brand_name: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+                      </label>
+                      <label className="space-y-1">
+                        <span>主色调</span>
+                        <input disabled={!isAdmin} value={invalidInterstitial.primary_color} onChange={(e) => setInvalidInterstitial({ ...invalidInterstitial, primary_color: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent font-mono" />
+                      </label>
+                    </div>
+                    <label className="block space-y-1">
+                      <span>主标题（提示目标网址异常）</span>
+                      <input disabled={!isAdmin} value={invalidInterstitial.headline} onChange={(e) => setInvalidInterstitial({ ...invalidInterstitial, headline: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+                    </label>
+                    <label className="block space-y-1">
+                      <span>详细说明文案</span>
+                      <textarea rows={2} disabled={!isAdmin} value={invalidInterstitial.subtitle} onChange={(e) => setInvalidInterstitial({ ...invalidInterstitial, subtitle: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+                    </label>
+                    <label className="block space-y-1">
+                      <span>待恢复状态提示栏</span>
+                      <input disabled={!isAdmin} value={invalidInterstitial.status_note} onChange={(e) => setInvalidInterstitial({ ...invalidInterstitial, status_note: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+                    </label>
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="space-y-1">
+                        <span>重试按钮文案</span>
+                        <input disabled={!isAdmin} value={invalidInterstitial.retry_text} onChange={(e) => setInvalidInterstitial({ ...invalidInterstitial, retry_text: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+                      </label>
+                      <label className="space-y-1">
+                        <span>底部联系 / 客服提示</span>
+                        <input disabled={!isAdmin} value={invalidInterstitial.support_contact} onChange={(e) => setInvalidInterstitial({ ...invalidInterstitial, support_contact: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent" />
+                      </label>
+                    </div>
+
+                    <div className="flex flex-wrap gap-4 pt-1">
+                      <label className="inline-flex items-center gap-1.5">
+                        <input type="checkbox" disabled={!isAdmin} checked={invalidInterstitial.show_error_reason} onChange={(e) => setInvalidInterstitial({ ...invalidInterstitial, show_error_reason: e.target.checked })} />
+                        <span>展示诊断原因与检测时间</span>
+                      </label>
+                      <label className="inline-flex items-center gap-1.5">
+                        <input type="checkbox" disabled={!isAdmin} checked={invalidInterstitial.show_target_url} onChange={(e) => setInvalidInterstitial({ ...invalidInterstitial, show_target_url: e.target.checked })} />
+                        <span>展示目标网址</span>
+                      </label>
+                      <label className="inline-flex items-center gap-1.5">
+                        <input type="checkbox" disabled={!isAdmin} checked={invalidInterstitial.show_direct_link} onChange={(e) => setInvalidInterstitial({ ...invalidInterstitial, show_direct_link: e.target.checked })} />
+                        <span>允许访客点击“仍直接打开原网址”</span>
+                      </label>
+                    </div>
+
+                    <label className="inline-flex items-center gap-2 pt-1">
+                      <input type="checkbox" disabled={!isAdmin} checked={invalidInterstitial.use_custom_html} onChange={(e) => setInvalidInterstitial({ ...invalidInterstitial, use_custom_html: e.target.checked })} />
+                      <Code2 className="w-3.5 h-3.5 text-amber-600" />
+                      <span>启用自定义 HTML 模板源码</span>
+                    </label>
+                    {invalidInterstitial.use_custom_html && (
+                      <textarea
+                        rows={10}
+                        disabled={!isAdmin}
+                        value={invalidInterstitial.custom_html}
+                        onChange={(e) => setInvalidInterstitial({ ...invalidInterstitial, custom_html: e.target.value })}
+                        placeholder="支持 {{BRAND_NAME}}, {{HEADLINE}}, {{SUBTITLE}}, {{STATUS_NOTE}}, {{RETRY_TEXT}}, {{SUPPORT_CONTACT}}, {{TARGET_URL}}, {{TARGET_HOST}}, {{ERROR_REASON}}, {{CHECKED_AT}}"
+                        className="w-full p-3 font-mono text-[11px] rounded-lg bg-slate-950 text-slate-100 border border-slate-700"
+                      />
+                    )}
+                    {invalidMsg && <p className="text-emerald-600">{invalidMsg}</p>}
+                  </form>
+
+                  <section className="lg:col-span-6 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] overflow-hidden">
+                    <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 text-xs font-semibold flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-2">
+                        <Eye className="w-4 h-4 text-amber-600" />
+                        失效网址提示页实时沙箱预览
+                      </span>
+                      <span className="font-mono text-[11px] text-slate-400">HTTP 503 · noindex</span>
+                    </div>
+                    <iframe title="Invalid Link Interstitial Preview" sandbox="allow-scripts" srcDoc={invalidPreviewHtml} className="w-full h-[500px] bg-white" />
+                  </section>
+                </div>
+              </>
+            )}
           </div>
         )}
 
-        {/* Settings: Reorganized into 3 Clean Sections */}
-        {activeTab === 'settings' && settings && (
+        {/* Settings: Reorganized into Clean Sections (Admin-Only) */}
+        {activeTab === 'settings' && isAdmin && settings && (
           <form onSubmit={handleSaveSettings} className="space-y-6 text-xs">
             {/* Unified Top Action Bar */}
             <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] px-5 py-4 flex flex-wrap items-center justify-between gap-4">
@@ -1837,40 +2655,470 @@ export default function App() {
                 </label>
               </div>
             </section>
+
+            {/* Section 4: Automatic URL Health Check (Anti-Stall & Invalid Marking) */}
+            <section className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] p-5 space-y-4">
+              <div className="flex items-center gap-2 border-b border-slate-200 dark:border-slate-800 pb-3">
+                <Activity className="w-4 h-4 text-amber-600 shrink-0" />
+                <div>
+                  <h3 className="text-sm font-semibold">自动失效网址检测（防卡顿 / 自动标记）</h3>
+                  <p className="text-slate-500">
+                    使用 SSRF 安全探测 + 快速超时自动巡检目标网址，发现死链、DNS 解析失败或超时站点后标记为「无效网址」，并自动转向待恢复中间页。
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-start">
+                <label className="flex items-start gap-2.5 p-3 rounded-lg border border-slate-200 dark:border-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    disabled={!isAdmin}
+                    checked={settings.autoHealthCheckEnabled ?? true}
+                    onChange={(e) => setSettings({ ...settings, autoHealthCheckEnabled: e.target.checked })}
+                    className="mt-0.5"
+                  />
+                  <span>
+                    <strong className="block text-slate-900 dark:text-slate-100">启用定时巡检任务</strong>
+                    <span className="block text-slate-500 mt-0.5">配合 Cron 定时巡检所有短链有效性</span>
+                  </span>
+                </label>
+
+                <label className="flex items-start gap-2.5 p-3 rounded-lg border border-slate-200 dark:border-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    disabled={!isAdmin}
+                    checked={settings.autoCheckOnCreate ?? true}
+                    onChange={(e) => setSettings({ ...settings, autoCheckOnCreate: e.target.checked })}
+                    className="mt-0.5"
+                  />
+                  <span>
+                    <strong className="block text-slate-900 dark:text-slate-100">创建 / 修改时自动检测</strong>
+                    <span className="block text-slate-500 mt-0.5">新增或更新目标网址后后台异步探测</span>
+                  </span>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-slate-600 dark:text-slate-400">单次探测超时时间 (秒, 2-15)</span>
+                  <input
+                    type="number"
+                    min={2}
+                    max={15}
+                    disabled={!isAdmin}
+                    value={settings.healthCheckTimeoutSec ?? 5}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        healthCheckTimeoutSec: Math.min(15, Math.max(2, Number(e.target.value) || 5)),
+                      })
+                    }
+                    className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                  />
+                </label>
+              </div>
+            </section>
+
+            {/* Section 5: User Registration & Email Verification (SMTP) */}
+            <section className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 pb-3">
+                <div className="flex items-center gap-2">
+                  <Mail className="w-4 h-4 text-blue-600 shrink-0" />
+                  <div>
+                    <h3 className="text-sm font-semibold">SMTP 邮件发信服务</h3>
+                    <p className="text-slate-500">用于发送注册与修改邮箱的 6 位一次性验证码，支持常见邮箱服务商一键填充与在线连通性测试。</p>
+                  </div>
+                </div>
+                <span className={`font-mono ${settings.smtpConfigured ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-500'}`}>
+                  SMTP: {settings.smtpConfigured ? '已配置' : '未配置'}
+                </span>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-slate-500">常见服务商快速模板：</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {SMTP_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      disabled={!isAdmin}
+                      onClick={() => {
+                        setSettings({
+                          ...settings,
+                          smtpHost: preset.host,
+                          smtpPort: preset.port,
+                          smtpEncryption: preset.encryption,
+                        });
+                        setSmtpPresetHint(preset.hint);
+                      }}
+                      className={`px-2.5 py-1 rounded-md border text-xs transition-colors ${
+                        settings.smtpHost === preset.host
+                          ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 font-medium'
+                          : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+                {smtpPresetHint && <p className="text-[11px] text-blue-600 dark:text-blue-400">{smtpPresetHint}</p>}
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                <label className="space-y-1">
+                  <span className="text-slate-600 dark:text-slate-400">SMTP 服务器地址</span>
+                  <input
+                    disabled={!isAdmin}
+                    value={settings.smtpHost || ''}
+                    onChange={(e) => setSettings({ ...settings, smtpHost: e.target.value })}
+                    placeholder="smtp.qq.com / smtp.resend.com"
+                    className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-slate-600 dark:text-slate-400">加密方式</span>
+                  <select
+                    disabled={!isAdmin}
+                    value={settings.smtpEncryption || 'starttls'}
+                    onChange={(e) => {
+                      const enc = e.target.value as 'starttls' | 'ssl' | 'none';
+                      const defaultPort = enc === 'ssl' ? 465 : enc === 'none' ? 25 : 587;
+                      setSettings({ ...settings, smtpEncryption: enc, smtpPort: defaultPort });
+                    }}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                  >
+                    <option value="starttls">STARTTLS（推荐 587）</option>
+                    <option value="ssl">SSL / TLS（推荐 465）</option>
+                    <option value="none">无加密（内网中继 25）</option>
+                  </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="text-slate-600 dark:text-slate-400">端口</span>
+                  <input
+                    type="number"
+                    disabled={!isAdmin}
+                    value={settings.smtpPort ?? 587}
+                    onChange={(e) => setSettings({ ...settings, smtpPort: Number(e.target.value) || 587 })}
+                    className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-slate-600 dark:text-slate-400">SMTP 账号</span>
+                  <input
+                    disabled={!isAdmin}
+                    value={settings.smtpUsername || ''}
+                    onChange={(e) => setSettings({ ...settings, smtpUsername: e.target.value })}
+                    placeholder="noreply@wimotek.com"
+                    className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                  />
+                </label>
+                <div className="space-y-1">
+                  <label htmlFor="prod-smtp-pass" className="text-slate-600 dark:text-slate-400 block">SMTP 授权码 / 密码</label>
+                  <div className="relative">
+                    <input
+                      id="prod-smtp-pass"
+                      type={showSmtpPassword ? 'text' : 'password'}
+                      autoComplete="new-password"
+                      disabled={!isAdmin}
+                      value={smtpPassword}
+                      onChange={(e) => setSmtpPassword(e.target.value)}
+                      placeholder={settings.smtpPasswordConfigured || settings.smtpConfigured ? '已配置，留空保持不变' : '输入发信密码或授权码'}
+                      className="w-full px-3 py-2 pr-8 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowSmtpPassword((v) => !v)}
+                      aria-label="切换显示 SMTP 密码"
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                    >
+                      {showSmtpPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
+                </div>
+                <label className="space-y-1">
+                  <span className="text-slate-600 dark:text-slate-400">发件人名称 (From Name)</span>
+                  <input
+                    disabled={!isAdmin}
+                    value={settings.smtpFromName || 'wimotek/url'}
+                    onChange={(e) => setSettings({ ...settings, smtpFromName: e.target.value })}
+                    placeholder="wimotek/url"
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                  />
+                </label>
+                <label className="space-y-1 md:col-span-2 lg:col-span-3">
+                  <span className="text-slate-600 dark:text-slate-400">发件人邮箱地址 (From)</span>
+                  <input
+                    disabled={!isAdmin}
+                    value={settings.smtpFrom || ''}
+                    onChange={(e) => setSettings({ ...settings, smtpFrom: e.target.value })}
+                    placeholder="noreply@wimotek.com（留空则默认使用 SMTP 账号）"
+                    className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                  />
+                </label>
+              </div>
+
+              <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center gap-2.5">
+                <span className="text-slate-500">连通性测试：</span>
+                <input
+                  type="email"
+                  disabled={!isAdmin}
+                  value={smtpTestEmail}
+                  onChange={(e) => setSmtpTestEmail(e.target.value)}
+                  placeholder={`测试收件邮箱（默认 ${user.email}）`}
+                  className="flex-1 min-w-[220px] px-3 py-1.5 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                />
+                <button
+                  type="button"
+                  disabled={!isAdmin || smtpTesting}
+                  onClick={handleSendTestSmtp}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border border-blue-600 text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/30 font-medium disabled:opacity-50"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  {smtpTesting ? '发送中...' : '发送测试邮件'}
+                </button>
+              </div>
+              {smtpTestMsg && <p className="text-emerald-600 dark:text-emerald-400 font-medium">{smtpTestMsg}</p>}
+              {smtpTestErr && <p className="text-red-600 dark:text-red-400 font-medium">{smtpTestErr}</p>}
+            </section>
           </form>
         )}
       </main>
 
-      {/* Per-Link Referrer Websites Modal */}
-      {statsModal && (
-        <div className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
-          <div className="w-full max-w-lg bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] p-6 space-y-4 max-h-[85vh] overflow-y-auto text-xs">
-            <div className="flex items-center justify-between">
+      {/* Personal Account Settings Modal (Nickname + Email Change with Verification + Password Change) */}
+      {editNicknameOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <div className="w-full max-w-lg bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] p-5 space-y-4 shadow-xl text-xs">
+            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
               <div>
-                <h3 className="text-sm font-semibold">单条短链统计与来源网站</h3>
-                <div className="font-mono text-blue-600">{statsModal.link.domain}/{statsModal.link.slug}</div>
+                <h3 className="text-sm font-semibold">个人账号设置</h3>
+                <p className="font-mono text-slate-500 mt-0.5">{user.email}</p>
               </div>
-              <button type="button" onClick={() => setStatsModal(null)} className="p-1 text-slate-400 hover:text-slate-700">
+              <button type="button" onClick={() => setEditNicknameOpen(false)} aria-label="关闭弹窗" className="text-slate-400 hover:text-slate-700">
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-900">总点击: <strong className="font-mono">{statsModal.totalClicks}</strong></div>
-              <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-900">独立访客: <strong className="font-mono">{statsModal.uniqueVisitors}</strong></div>
+
+            <div className="grid grid-cols-3 gap-1.5 p-1 rounded-lg bg-slate-100 dark:bg-slate-800/80">
+              <button
+                type="button"
+                onClick={() => setProfileTab('profile')}
+                className={`py-2 rounded-md font-medium transition-colors ${
+                  profileTab === 'profile'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                基本资料
+              </button>
+              <button
+                type="button"
+                onClick={() => setProfileTab('email')}
+                className={`py-2 rounded-md font-medium transition-colors ${
+                  profileTab === 'email'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                修改邮箱
+              </button>
+              <button
+                type="button"
+                onClick={() => setProfileTab('password')}
+                className={`py-2 rounded-md font-medium transition-colors ${
+                  profileTab === 'password'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                修改密码
+              </button>
             </div>
-            <div className="space-y-2">
-              <div className="font-semibold">来源网站 Top 统计</div>
-              {statsModal.referrerSites.length === 0 ? (
-                <p className="text-slate-500">暂无来源网站记录。</p>
-              ) : (
-                statsModal.referrerSites.map((s) => (
-                  <div key={s.host} className="flex justify-between py-1 border-b border-slate-100 dark:border-slate-800">
-                    <span className="font-mono">{s.host} ({s.channel})</span>
-                    <span className="font-mono">{s.clicks} ({s.share}%)</span>
+
+            {profileTab === 'profile' && (
+              <form onSubmit={handleSaveMyNickname} className="space-y-4">
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500">当前邮箱</span>
+                    <span className="font-mono font-medium text-slate-800 dark:text-slate-100">
+                      {user.email}{' '}
+                      {(user.emailVerified || user.email_verified) && (
+                        <span className="text-emerald-600 dark:text-emerald-400">· 已验证</span>
+                      )}
+                    </span>
                   </div>
-                ))
-              )}
-            </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500">wimotek/Oauth 绑定</span>
+                    <span className={user.oauthBound ? 'text-blue-600 dark:text-blue-400 font-medium' : 'text-slate-500'}>
+                      {user.oauthBound ? '已绑定（基于唯一 Sub ID）' : '未绑定'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500">API / MCP 权限</span>
+                    <span className={canUseApiMcp ? 'text-emerald-600 dark:text-emerald-400 font-medium' : 'text-slate-500'}>
+                      {canUseApiMcp ? '已开通（仅限访问本人资源）' : '未开通（当前等级默认关闭）'}
+                    </span>
+                  </div>
+                </div>
+
+                <label className="block space-y-1">
+                  <span className="text-slate-600 dark:text-slate-400">用户昵称（1-40 字符，显示于右上角）</span>
+                  <input
+                    type="text"
+                    required
+                    maxLength={40}
+                    value={myNickname}
+                    onChange={(e) => setMyNickname(e.target.value)}
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                  />
+                </label>
+                {myNicknameError && <p className="text-red-600 font-medium">{myNicknameError}</p>}
+                {myNicknameSuccess && <p className="text-emerald-600 font-medium">{myNicknameSuccess}</p>}
+                <div className="flex justify-end gap-2 pt-1">
+                  <button type="button" onClick={() => setEditNicknameOpen(false)} className="px-3.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700">
+                    关闭
+                  </button>
+                  <button type="submit" disabled={myNicknameSaving} className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-medium disabled:opacity-60">
+                    {myNicknameSaving ? '保存中...' : '保存昵称'}
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {profileTab === 'email' && (
+              <form onSubmit={handleChangeEmail} className="space-y-3.5">
+                <div className="p-3 rounded-lg bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900/60 text-blue-800 dark:text-blue-200 leading-relaxed">
+                  <strong>安全说明：</strong>
+                  修改邮箱必须通过新邮箱 6 位验证码校验。wimotek/Oauth 绑定基于不可变唯一 Sub ID，修改本地邮箱后原有 OAuth 登录、短链与统计数据均保持完整不变。
+                </div>
+
+                <label className="block space-y-1">
+                  <span className="text-slate-600 dark:text-slate-400">新邮箱地址</span>
+                  <input
+                    type="email"
+                    required
+                    value={newEmailInput}
+                    onChange={(e) => setNewEmailInput(e.target.value)}
+                    placeholder="new-email@company.com"
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                  />
+                </label>
+
+                {user.hasLocalPassword !== false && (
+                  <label className="block space-y-1">
+                    <span className="text-slate-600 dark:text-slate-400">当前本地密码（确认本人操作）</span>
+                    <input
+                      type="password"
+                      required
+                      value={currentPasswordInput}
+                      onChange={(e) => setCurrentPasswordInput(e.target.value)}
+                      placeholder="输入当前账号本地密码"
+                      className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                    />
+                  </label>
+                )}
+
+                <div className="space-y-1">
+                  <span className="text-slate-600 dark:text-slate-400">新邮箱验证码（6 位数字，必填）</span>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      required
+                      maxLength={6}
+                      value={changeEmailCode}
+                      onChange={(e) => setChangeEmailCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                      placeholder="输入 6 位验证码"
+                      className="flex-1 px-3 py-2 text-sm font-mono tracking-widest rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                    />
+                    <button
+                      type="button"
+                      disabled={changeEmailCodeSending || changeEmailCooldown > 0}
+                      onClick={handleSendEmailChangeCode}
+                      className="px-3 py-2 rounded-lg border border-blue-600 text-blue-600 dark:text-blue-400 font-medium whitespace-nowrap disabled:opacity-50"
+                    >
+                      {changeEmailCooldown > 0 ? `${changeEmailCooldown}s 后重发` : changeEmailCodeSending ? '发送中...' : '发送验证码'}
+                    </button>
+                  </div>
+                  {changeEmailHint && <p className="text-emerald-600 dark:text-emerald-400">{changeEmailHint}</p>}
+                </div>
+
+                {changeEmailError && <p className="text-red-600 font-medium">{changeEmailError}</p>}
+                {changeEmailSuccess && <p className="text-emerald-600 font-medium">{changeEmailSuccess}</p>}
+
+                <div className="flex justify-end gap-2 pt-1">
+                  <button type="button" onClick={() => setEditNicknameOpen(false)} className="px-3.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700">
+                    取消
+                  </button>
+                  <button type="submit" disabled={changeEmailSaving} className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-medium disabled:opacity-60">
+                    {changeEmailSaving ? '提交中...' : '验证并修改邮箱'}
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {profileTab === 'password' && (
+              <form onSubmit={handleChangePassword} className="space-y-3.5">
+                {user.hasLocalPassword === false && (
+                  <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300">
+                    当前账号尚未设置本地密码，设置后可使用邮箱 + 密码直接登录，原有 OAuth 登录保持可用。
+                  </div>
+                )}
+
+                {user.hasLocalPassword !== false && (
+                  <label className="block space-y-1">
+                    <span className="text-slate-600 dark:text-slate-400">当前密码</span>
+                    <input
+                      type="password"
+                      required
+                      autoComplete="current-password"
+                      value={pwdCurrentInput}
+                      onChange={(e) => setPwdCurrentInput(e.target.value)}
+                      placeholder="输入当前登录密码"
+                      className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                    />
+                  </label>
+                )}
+
+                <label className="block space-y-1">
+                  <span className="text-slate-600 dark:text-slate-400">新密码（至少 8 位）</span>
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    maxLength={128}
+                    autoComplete="new-password"
+                    value={pwdNewInput}
+                    onChange={(e) => setPwdNewInput(e.target.value)}
+                    placeholder="输入 8 位以上新密码"
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                  />
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-slate-600 dark:text-slate-400">确认新密码</span>
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    maxLength={128}
+                    autoComplete="new-password"
+                    value={pwdConfirmInput}
+                    onChange={(e) => setPwdConfirmInput(e.target.value)}
+                    placeholder="再次输入新密码"
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                  />
+                </label>
+
+                {pwdError && <p className="text-red-600 font-medium">{pwdError}</p>}
+                {pwdSuccess && <p className="text-emerald-600 font-medium">{pwdSuccess}</p>}
+
+                <div className="flex justify-end gap-2 pt-1">
+                  <button type="button" onClick={() => setEditNicknameOpen(false)} className="px-3.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700">
+                    取消
+                  </button>
+                  <button type="submit" disabled={pwdSaving} className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-medium disabled:opacity-60">
+                    {pwdSaving ? '更新中...' : user.hasLocalPassword === false ? '设置本地密码' : '确认修改密码'}
+                  </button>
+                </div>
+              </form>
+            )}
           </div>
         </div>
       )}

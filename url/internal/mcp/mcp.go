@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -13,13 +14,34 @@ import (
 
 	"github.com/wimotek/url/internal/audit"
 	"github.com/wimotek/url/internal/cache"
+	"github.com/wimotek/url/internal/config"
 	"github.com/wimotek/url/internal/db"
 )
+
+// Principal represents the authenticated owner behind an MCP request (API Key or dashboard session).
+type Principal struct {
+	UserID    string
+	Email     string
+	Role      string
+	Tier      string
+	Actor     string
+	IsAdmin   bool
+	ViaApiKey bool
+	Scopes    map[string]bool
+}
+
+func (p *Principal) HasScope(scope string) bool {
+	if !p.ViaApiKey {
+		return true
+	}
+	return p.Scopes[scope]
+}
 
 type Server struct {
 	store *db.Store
 	cache cache.Store
 	audit *audit.Logger
+	cfg   *config.Manager
 }
 
 type rpcRequest struct {
@@ -36,69 +58,97 @@ type rpcResponse struct {
 	Error   any    `json:"error,omitempty"`
 }
 
-func NewServer(store *db.Store, cacheLayer cache.Store, auditLogger *audit.Logger) *Server {
-	return &Server{store: store, cache: cacheLayer, audit: auditLogger}
+func NewServer(store *db.Store, cacheLayer cache.Store, auditLogger *audit.Logger, cfgManager *config.Manager) *Server {
+	return &Server{store: store, cache: cacheLayer, audit: auditLogger, cfg: cfgManager}
 }
 
-func (s *Server) authenticateRequest(r *http.Request) (actor string, ok bool) {
+func (s *Server) authenticateRequest(r *http.Request) (*Principal, int, string) {
 	conn := s.store.DB()
 	if conn == nil {
-		return "", false
+		return nil, http.StatusServiceUnavailable, "Database not initialized"
 	}
 	authz := strings.TrimSpace(r.Header.Get("Authorization"))
-	if strings.HasPrefix(strings.ToLower(authz), "bearer ") {
-		rawKey := strings.TrimSpace(authz[7:])
-		if rawKey != "" {
-			sum := sha256.Sum256([]byte(rawKey))
-			keyHash := hex.EncodeToString(sum[:])
-			var keyID, keyName, scopesCSV string
-			var expiresAt sql.NullTime
-			err := conn.QueryRow(
-				`SELECT id, name, scopes, expires_at FROM api_keys WHERE key_hash = ? AND revoked = FALSE LIMIT 1`,
-				keyHash,
-			).Scan(&keyID, &keyName, &scopesCSV, &expiresAt)
-			if err == nil {
-				if expiresAt.Valid && time.Now().UTC().After(expiresAt.Time.UTC()) {
-					return "", false
-				}
-				hasMCP := false
-				for _, sc := range strings.Split(scopesCSV, ",") {
-					if strings.TrimSpace(sc) == "mcp:invoke" {
-						hasMCP = true
-						break
-					}
-				}
-				if !hasMCP {
-					return "", false
-				}
-				go func(id string) {
-					_ = s.store.WithWriteLock(func(c *sql.DB) error {
-						_, e := c.Exec(`UPDATE api_keys SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?`, id)
-						return e
-					})
-				}(keyID)
-				return "api_key:" + keyName, true
-			}
+	if !strings.HasPrefix(strings.ToLower(authz), "bearer ") {
+		return nil, http.StatusUnauthorized, "Valid Bearer API Key (wmk_live_...) is required"
+	}
+	rawKey := strings.TrimSpace(authz[7:])
+	if rawKey == "" {
+		return nil, http.StatusUnauthorized, "Valid Bearer API Key (wmk_live_...) is required"
+	}
+
+	sum := sha256.Sum256([]byte(rawKey))
+	keyHash := hex.EncodeToString(sum[:])
+
+	var keyID, keyName, scopesCSV string
+	var userID, email, role, tier, status, apiMcpAccess string
+	var expiresAt sql.NullTime
+	err := conn.QueryRow(`
+		SELECT k.id, k.name, k.scopes, k.expires_at,
+		       u.id, u.email, u.role, u.tier, u.status, COALESCE(u.api_mcp_access, 'inherit')
+		FROM api_keys k
+		JOIN users u ON u.id = k.user_id
+		WHERE k.key_hash = ? AND k.revoked = FALSE
+		LIMIT 1`,
+		keyHash,
+	).Scan(&keyID, &keyName, &scopesCSV, &expiresAt, &userID, &email, &role, &tier, &status, &apiMcpAccess)
+	if err != nil {
+		return nil, http.StatusUnauthorized, "Invalid or revoked Bearer API Key"
+	}
+	if expiresAt.Valid && time.Now().UTC().After(expiresAt.Time.UTC()) {
+		return nil, http.StatusUnauthorized, "API Key has expired"
+	}
+	if status != "active" {
+		return nil, http.StatusForbidden, "Account disabled"
+	}
+	if s.cfg != nil && !s.cfg.Get().CanUserUseApiMcp(role, tier, apiMcpAccess) {
+		return nil, http.StatusForbidden, "当前账号或会员等级未启用 API 与 MCP 功能，请联系管理员开通或升级套餐"
+	}
+
+	scopes := make(map[string]bool)
+	for _, sc := range strings.Split(scopesCSV, ",") {
+		if trimmed := strings.TrimSpace(sc); trimmed != "" {
+			scopes[trimmed] = true
 		}
 	}
-	return "", false
+	if !scopes["mcp:invoke"] {
+		return nil, http.StatusForbidden, "API Key lacks required scope: mcp:invoke"
+	}
+
+	go func(id string) {
+		_ = s.store.WithWriteLock(func(c *sql.DB) error {
+			_, e := c.Exec(`UPDATE api_keys SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?`, id)
+			return e
+		})
+	}(keyID)
+
+	return &Principal{
+		UserID:    userID,
+		Email:     email,
+		Role:      role,
+		Tier:      tier,
+		Actor:     "api_key:" + keyName + " (" + email + ")",
+		IsAdmin:   role == "super_admin" || role == "admin",
+		ViaApiKey: true,
+		Scopes:    scopes,
+	}, http.StatusOK, ""
 }
 
-// ServeWithActor allows authenticated dashboard sessions to invoke MCP test calls directly.
-func (s *Server) ServeWithActor(w http.ResponseWriter, r *http.Request, preAuthActor string) {
+// ServeWithPrincipal serves MCP JSON-RPC with an optional pre-authenticated dashboard user principal.
+func (s *Server) ServeWithPrincipal(w http.ResponseWriter, r *http.Request, preAuth *Principal) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "MCP endpoint expects JSON-RPC POST", http.StatusMethodNotAllowed)
 		return
 	}
 
-	actor := preAuthActor
-	if actor == "" {
-		var ok bool
-		actor, ok = s.authenticateRequest(r)
-		if !ok {
-			writeJSON(w, http.StatusUnauthorized, rpcResponse{
+	principal := preAuth
+	if principal == nil {
+		var status int
+		var errMsg string
+		principal, status, errMsg = s.authenticateRequest(r)
+		if principal == nil {
+			writeJSON(w, status, rpcResponse{
 				JSONRPC: "2.0",
-				Error:   map[string]any{"code": -32001, "message": "Valid Bearer API Key (wmk_live_...) is required"},
+				Error:   map[string]any{"code": -32001, "message": errMsg},
 			})
 			return
 		}
@@ -120,7 +170,7 @@ func (s *Server) ServeWithActor(w http.ResponseWriter, r *http.Request, preAuthA
 			ID:      req.ID,
 			Result: map[string]any{
 				"protocolVersion": "2024-11-05",
-				"serverInfo":      map[string]string{"name": "wimotek-url-mcp", "version": "1.1.0"},
+				"serverInfo":      map[string]string{"name": "wimotek-url-mcp", "version": "1.2.0"},
 				"capabilities":    map[string]any{"tools": map[string]any{}},
 			},
 		})
@@ -132,7 +182,7 @@ func (s *Server) ServeWithActor(w http.ResponseWriter, r *http.Request, preAuthA
 				"tools": []map[string]any{
 					{
 						"name":        "create_short_url",
-						"description": "Create a new short link with optional custom slug, domain, and SEO title",
+						"description": "Create a new short link owned by the authenticated user",
 						"inputSchema": map[string]any{
 							"type": "object",
 							"properties": map[string]any{
@@ -146,12 +196,12 @@ func (s *Server) ServeWithActor(w http.ResponseWriter, r *http.Request, preAuthA
 					},
 					{
 						"name":        "list_urls",
-						"description": "List active short links with click counters",
+						"description": "List short links strictly scoped to the authenticated user (admins see all)",
 						"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
 					},
 					{
 						"name":        "get_url_stats",
-						"description": "Fetch click analytics for a given slug",
+						"description": "Fetch click analytics for a slug owned by the authenticated user",
 						"inputSchema": map[string]any{
 							"type":       "object",
 							"properties": map[string]any{"slug": map[string]string{"type": "string"}},
@@ -162,7 +212,7 @@ func (s *Server) ServeWithActor(w http.ResponseWriter, r *http.Request, preAuthA
 			},
 		})
 	case "tools/call":
-		s.handleToolCall(w, r, req, actor)
+		s.handleToolCall(w, r, req, principal)
 	default:
 		writeJSON(w, http.StatusOK, rpcResponse{
 			JSONRPC: "2.0",
@@ -173,10 +223,28 @@ func (s *Server) ServeWithActor(w http.ResponseWriter, r *http.Request, preAuthA
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	s.ServeWithActor(w, r, "")
+	s.ServeWithPrincipal(w, r, nil)
 }
 
-func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req rpcRequest, actor string) {
+func (s *Server) checkUserQuota(conn *sql.DB, p *Principal) error {
+	if p.IsAdmin || p.Tier == "unlimited" {
+		return nil
+	}
+	var used int
+	_ = conn.QueryRow(`SELECT COUNT(1) FROM short_links WHERE owner_id = ? AND is_system_protected = FALSE`, p.UserID).Scan(&used)
+	policies := config.DefaultTierPolicies()
+	if s.cfg != nil && len(s.cfg.Get().TierPolicies) > 0 {
+		policies = s.cfg.Get().TierPolicies
+	}
+	for _, pol := range policies {
+		if pol.Tier == p.Tier && pol.MaxLinks != nil && used >= *pol.MaxLinks {
+			return fmt.Errorf("当前级别 (%s) 短链配额已达上限 (%d/%d)", pol.Label, used, *pol.MaxLinks)
+		}
+	}
+	return nil
+}
+
+func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req rpcRequest, principal *Principal) {
 	var call struct {
 		Name      string         `json:"name"`
 		Arguments map[string]any `json:"arguments"`
@@ -202,6 +270,22 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req rpcR
 
 	switch call.Name {
 	case "create_short_url":
+		if !principal.HasScope("links:write") {
+			writeJSON(w, http.StatusOK, rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   map[string]any{"code": -32003, "message": "API Key lacks required scope: links:write"},
+			})
+			return
+		}
+		if err := s.checkUserQuota(conn, principal); err != nil {
+			writeJSON(w, http.StatusOK, rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   map[string]any{"code": -32003, "message": err.Error()},
+			})
+			return
+		}
 		target, _ := call.Arguments["target_url"].(string)
 		u, err := url.Parse(strings.TrimSpace(target))
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -227,6 +311,28 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req rpcR
 		if dom == "" {
 			dom = r.Host
 		}
+		// Enforce domain tier restrictions for non-admin users
+		if !principal.IsAdmin {
+			var allowedTiers string
+			if err := conn.QueryRow(`SELECT COALESCE(allowed_tiers,'') FROM domains WHERE host = ? LIMIT 1`, dom).Scan(&allowedTiers); err == nil && strings.TrimSpace(allowedTiers) != "" {
+				permitted := false
+				for _, t := range strings.Split(allowedTiers, ",") {
+					if strings.TrimSpace(t) == principal.Tier {
+						permitted = true
+						break
+					}
+				}
+				if !permitted {
+					writeJSON(w, http.StatusOK, rpcResponse{
+						JSONRPC: "2.0",
+						ID:      req.ID,
+						Error:   map[string]any{"code": -32003, "message": "当前账号级别无权使用该短链域名"},
+					})
+					return
+				}
+			}
+		}
+
 		title, _ := call.Arguments["title"].(string)
 		idBytes := make([]byte, 8)
 		_, _ = rand.Read(idBytes)
@@ -234,8 +340,8 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req rpcR
 
 		err = s.store.WithWriteLock(func(c *sql.DB) error {
 			_, err := c.Exec(
-				`INSERT INTO short_links (id, slug, domain, target_url, title, seo_description, redirect_code, owner_id) VALUES (?, ?, ?, ?, ?, '', 302, 'usr_super_admin')`,
-				id, slug, dom, u.String(), title,
+				`INSERT INTO short_links (id, slug, domain, target_url, title, seo_description, redirect_code, owner_id) VALUES (?, ?, ?, ?, ?, '', 302, ?)`,
+				id, slug, dom, u.String(), title, principal.UserID,
 			)
 			return err
 		})
@@ -247,9 +353,10 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req rpcR
 			})
 			return
 		}
-		s.audit.Record(actor, "mcp.create_short_url", "/"+slug, r.RemoteAddr, "API", "success", u.String())
+		s.audit.Record(principal.Actor, "mcp.create_short_url", "/"+slug, r.RemoteAddr, "API", "success", u.String())
 		resJSON, _ := json.Marshal(map[string]any{
 			"id":         id,
+			"owner_id":   principal.UserID,
 			"domain":     dom,
 			"slug":       slug,
 			"short_url":  "https://" + dom + "/" + slug,
@@ -264,7 +371,21 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req rpcR
 		})
 
 	case "list_urls":
-		rows, err := conn.Query(`SELECT id, slug, domain, target_url, title, redirect_code, clicks, unique_clicks, enabled FROM short_links ORDER BY created_at DESC LIMIT 50`)
+		if !principal.HasScope("links:read") {
+			writeJSON(w, http.StatusOK, rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   map[string]any{"code": -32003, "message": "API Key lacks required scope: links:read"},
+			})
+			return
+		}
+		var rows *sql.Rows
+		var err error
+		if principal.IsAdmin {
+			rows, err = conn.Query(`SELECT id, slug, domain, target_url, title, redirect_code, clicks, unique_clicks, enabled FROM short_links ORDER BY created_at DESC LIMIT 50`)
+		} else {
+			rows, err = conn.Query(`SELECT id, slug, domain, target_url, title, redirect_code, clicks, unique_clicks, enabled FROM short_links WHERE owner_id = ? ORDER BY created_at DESC LIMIT 50`, principal.UserID)
+		}
 		if err != nil {
 			writeJSON(w, http.StatusOK, rpcResponse{
 				JSONRPC: "2.0",
@@ -294,7 +415,7 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req rpcR
 				})
 			}
 		}
-		resJSON, _ := json.Marshal(map[string]any{"count": len(items), "links": items})
+		resJSON, _ := json.Marshal(map[string]any{"count": len(items), "scope": map[string]any{"owner_id": principal.UserID, "admin_all": principal.IsAdmin}, "links": items})
 		writeJSON(w, http.StatusOK, rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
@@ -304,6 +425,14 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req rpcR
 		})
 
 	case "get_url_stats":
+		if !principal.HasScope("analytics:read") && !principal.HasScope("links:read") {
+			writeJSON(w, http.StatusOK, rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   map[string]any{"code": -32003, "message": "API Key lacks required scope: analytics:read"},
+			})
+			return
+		}
 		slug, _ := call.Arguments["slug"].(string)
 		slug = strings.Trim(strings.TrimSpace(slug), "/")
 		if slug == "" {
@@ -317,15 +446,23 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, req rpcR
 		var id, dom, target, title string
 		var redir int
 		var clicks, uv int64
-		err := conn.QueryRow(
-			`SELECT id, domain, target_url, title, redirect_code, clicks, unique_clicks FROM short_links WHERE slug = ? LIMIT 1`,
-			slug,
-		).Scan(&id, &dom, &target, &title, &redir, &clicks, &uv)
+		var err error
+		if principal.IsAdmin {
+			err = conn.QueryRow(
+				`SELECT id, domain, target_url, title, redirect_code, clicks, unique_clicks FROM short_links WHERE slug = ? LIMIT 1`,
+				slug,
+			).Scan(&id, &dom, &target, &title, &redir, &clicks, &uv)
+		} else {
+			err = conn.QueryRow(
+				`SELECT id, domain, target_url, title, redirect_code, clicks, unique_clicks FROM short_links WHERE slug = ? AND owner_id = ? LIMIT 1`,
+				slug, principal.UserID,
+			).Scan(&id, &dom, &target, &title, &redir, &clicks, &uv)
+		}
 		if err != nil {
 			writeJSON(w, http.StatusOK, rpcResponse{
 				JSONRPC: "2.0",
 				ID:      req.ID,
-				Error:   map[string]any{"code": -32004, "message": "short link not found"},
+				Error:   map[string]any{"code": -32004, "message": "short link not found or not owned by key owner"},
 			})
 			return
 		}

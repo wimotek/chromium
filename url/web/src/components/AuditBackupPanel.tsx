@@ -80,6 +80,24 @@ export function AuditBackupPanel({
     }
   }
 
+  async function handleRunTask(taskKey: string) {
+    setBusy(true);
+    setMsg('');
+    try {
+      const res = await fetch('/api/audit-cron/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ key: taskKey }),
+      });
+      const b = await res.json().catch(() => ({}));
+      setMsg(res.ok ? b.message || '计划任务执行完成。' : b.error || '执行失败');
+      await onRefresh();
+    } finally {
+      setBusy(false);
+    }
+  }
+
   function startInlineEdit(task: ProductionCronTask) {
     setEditingKey(task.key);
     setEditName(task.name);
@@ -294,16 +312,14 @@ export function AuditBackupPanel({
                             >
                               <Pencil className="w-3 h-3" /> 编辑
                             </button>
-                            {(task.key === 'db_backup' || task.key === 'audit_rotate') && (
-                              <button
-                                type="button"
-                                disabled={busy}
-                                onClick={task.key === 'db_backup' ? handleRunBackup : handleRotateAudit}
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
-                              >
-                                <Play className="w-3 h-3" /> 立即运行
-                              </button>
-                            )}
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleRunTask(task.key)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                            >
+                              <Play className="w-3 h-3" /> 立即运行
+                            </button>
                           </>
                         )}
                       </div>
