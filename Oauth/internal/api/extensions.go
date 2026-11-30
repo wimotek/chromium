@@ -15,7 +15,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wimotek/oauth/internal/auth"
 	"github.com/wimotek/oauth/internal/providers"
+	"github.com/wimotek/oauth/internal/risk"
 )
 
 type userAuthMethods struct {
@@ -330,6 +332,17 @@ type socialOAuthState struct {
 	CreatedAt   int64  `json:"createdAt"`
 }
 
+type pendingSocialLogin struct {
+	Provider      string `json:"provider"`
+	ProviderLabel string `json:"providerLabel"`
+	ProviderSub   string `json:"providerSub"`
+	Email         string `json:"email"`
+	EmailVerified bool   `json:"emailVerified"`
+	DisplayName   string `json:"displayName"`
+	RedirectTo    string `json:"redirectTo"`
+	CreatedAt     int64  `json:"createdAt"`
+}
+
 func (s *appServer) findConnectorBySlugLocked(slug string) (*storedConnector, int) {
 	norm := strings.ToLower(strings.TrimSpace(slug))
 	for i := range s.connectors {
@@ -571,39 +584,262 @@ func (s *appServer) handleSocialCallback(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	target := st.RedirectTo
+	if target == "" || !strings.HasPrefix(target, "/") || strings.HasPrefix(target, "//") {
+		target = "/"
+	}
+
 	s.mu.Lock()
-	// Check if an existing user disabled Social Login in their personal security factors
 	normEmail := strings.ToLower(strings.TrimSpace(profile.Email))
-	for _, existing := range s.users {
-		if strings.ToLower(existing.Email) == normEmail {
-			if existing.Status != "active" {
-				s.mu.Unlock()
-				http.Redirect(w, r, "/?auth_error="+url.QueryEscape("This account has been suspended by an administrator."), http.StatusFound)
-				return
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+
+	// 1. Check for exact existing social identity (provider + providerSub)
+	matchedIdx := -1
+	for i := range s.users {
+		for _, ident := range s.users[i].Identities {
+			if ident.Provider == connCopy.Provider && ident.ProviderSub == profile.ProviderID {
+				matchedIdx = i
+				break
 			}
-			eff := s.effectiveUserMethodsLocked(existing)
-			if !eff.Social {
-				s.mu.Unlock()
-				http.Redirect(w, r, "/?auth_error="+url.QueryEscape("Social login has been disabled for this account's security factors."), http.StatusFound)
-				return
-			}
+		}
+		if matchedIdx >= 0 {
 			break
 		}
 	}
 
-	_, usr := s.resolveOrLinkIdentityLocked(
-		connCopy.Provider,
-		connCopy.DisplayName,
-		profile.ProviderID,
-		profile.Email,
-		profile.Name,
-		profile.EmailVerified,
-	)
-	if usr.Status != "active" {
+	// 2. If not bound yet, optionally auto-link when JIT verified-email auto-link is enabled
+	autoLinked := false
+	if matchedIdx < 0 && s.policy.JitVerifiedEmailAutoLink && profile.EmailVerified && normEmail != "" {
+		for i := range s.users {
+			if strings.ToLower(s.users[i].Email) == normEmail && s.users[i].EmailVerified {
+				matchedIdx = i
+				autoLinked = true
+				break
+			}
+		}
+	}
+
+	// 3. If matched existing user (by provider+sub or verified-email auto-link), sign them in directly
+	if matchedIdx >= 0 {
+		usr := &s.users[matchedIdx]
+		if usr.Status != "active" {
+			s.mu.Unlock()
+			http.Redirect(w, r, "/?auth_error="+url.QueryEscape("This account has been suspended by an administrator."), http.StatusFound)
+			return
+		}
+		eff := s.effectiveUserMethodsLocked(*usr)
+		if !eff.Social {
+			s.mu.Unlock()
+			http.Redirect(w, r, "/?auth_error="+url.QueryEscape("Social login has been disabled for this account's security factors."), http.StatusFound)
+			return
+		}
+		if autoLinked {
+			newIdent := userIdentityLink{
+				ID:            "ident_" + randomHex(4),
+				Provider:      connCopy.Provider,
+				ProviderLabel: connCopy.DisplayName,
+				ProviderSub:   profile.ProviderID,
+				Email:         normEmail,
+				LinkedAt:      nowISO,
+			}
+			usr.Identities = append(usr.Identities, newIdent)
+			s.persistIdentityLocked(usr.ID, newIdent)
+		}
+		usr.LastLoginAt = nowISO
+		s.persistUserLocked(*usr)
+
+		role := usr.Role
+		if role != "super_admin" {
+			role = "member"
+		}
+		sessUser := authUser{
+			Sub:      usr.ID,
+			Email:    usr.Email,
+			Name:     defaultStr(usr.DisplayName, usr.Email),
+			Role:     role,
+			Provider: connCopy.Provider,
+		}
+		tok := "wm_sess_" + randomHex(18)
+		s.persistSessionLocked(tok, sessUser)
 		s.mu.Unlock()
-		http.Redirect(w, r, "/?auth_error="+url.QueryEscape("This account has been suspended by an administrator."), http.StatusFound)
+
+		s.setSessionCookie(w, r, tok)
+		http.Redirect(w, r, target, http.StatusFound)
 		return
 	}
+
+	// 4. First-time social user (no existing link and not auto-linked):
+	// Store server-side pending social profile (10m TTL) and prompt user to bind existing local account or register new account.
+	pendingTok := "wm_sp_" + randomHex(18)
+	pendingPayload, _ := json.Marshal(pendingSocialLogin{
+		Provider:      connCopy.Provider,
+		ProviderLabel: connCopy.DisplayName,
+		ProviderSub:   profile.ProviderID,
+		Email:         normEmail,
+		EmailVerified: profile.EmailVerified,
+		DisplayName:   strings.TrimSpace(profile.Name),
+		RedirectTo:    target,
+		CreatedAt:     time.Now().UTC().Unix(),
+	})
+	s.cacheSetLocked("social_pending:"+pendingTok, string(pendingPayload), 10*time.Minute)
+	s.mu.Unlock()
+
+	http.Redirect(w, r, "/?social_pending="+url.QueryEscape(pendingTok), http.StatusFound)
+}
+
+func (s *appServer) handleSocialPending(w http.ResponseWriter, r *http.Request) {
+	tok := strings.TrimSpace(r.URL.Query().Get("token"))
+	if tok == "" || !strings.HasPrefix(tok, "wm_sp_") {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_token", "message": "Invalid or missing social onboarding token."})
+		return
+	}
+
+	s.mu.Lock()
+	raw, ok := s.cacheGetLocked("social_pending:" + tok)
+	if !ok {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "expired_token", "message": "Social login session expired or already used. Please sign in again."})
+		return
+	}
+	var p pendingSocialLogin
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_state", "message": "Corrupted social onboarding state."})
+		return
+	}
+	hasExistingEmailMatch := false
+	if p.Email != "" {
+		for _, u := range s.users {
+			if strings.EqualFold(u.Email, p.Email) {
+				hasExistingEmailMatch = true
+				break
+			}
+		}
+	}
+	s.mu.Unlock()
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"pending": map[string]any{
+			"provider":              p.Provider,
+			"providerLabel":         p.ProviderLabel,
+			"displayName":           p.DisplayName,
+			"email":                 p.Email,
+			"emailVerified":         p.EmailVerified,
+			"hasExistingEmailMatch": hasExistingEmailMatch,
+		},
+	})
+}
+
+func (s *appServer) handleSocialBind(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Token    string `json:"token"`
+		Email    string `json:"email"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json", "message": "Invalid JSON payload"})
+		return
+	}
+	tok := strings.TrimSpace(body.Token)
+	normEmail := strings.ToLower(strings.TrimSpace(body.Email))
+	if tok == "" || !strings.HasPrefix(tok, "wm_sp_") || normEmail == "" || body.Password == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing_fields", "message": "Token, email, and local password are required."})
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if until, locked := s.lockUntil[normEmail]; locked && time.Now().Before(until) {
+		retry := int(time.Until(until).Seconds()) + 1
+		writeJSON(w, http.StatusLocked, map[string]any{"error": "account_locked", "message": fmt.Sprintf("Account locked due to repeated failures. Retry in %ds.", retry)})
+		return
+	}
+
+	raw, ok := s.cacheGetLocked("social_pending:" + tok)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "expired_token", "message": "Social login session expired or already used. Please sign in again."})
+		return
+	}
+	var p pendingSocialLogin
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_state", "message": "Corrupted social onboarding state."})
+		return
+	}
+
+	// Ensure this social identity isn't already linked to another user
+	for _, u := range s.users {
+		for _, ident := range u.Identities {
+			if ident.Provider == p.Provider && ident.ProviderSub == p.ProviderSub {
+				writeJSON(w, http.StatusConflict, map[string]any{"error": "identity_already_linked", "message": "This social identity is already linked to another account."})
+				return
+			}
+		}
+	}
+
+	matchedIdx := -1
+	for i := range s.users {
+		if strings.EqualFold(s.users[i].Email, normEmail) {
+			matchedIdx = i
+			break
+		}
+	}
+	if matchedIdx < 0 {
+		s.loginFails[normEmail]++
+		if dur := risk.BackoffDuration(s.loginFails[normEmail]); dur > 0 {
+			s.lockUntil[normEmail] = time.Now().Add(dur)
+		}
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid_credentials", "message": "Invalid local email or password."})
+		return
+	}
+
+	usr := &s.users[matchedIdx]
+	if usr.Status != "active" {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "account_banned", "message": "This account has been suspended by an administrator."})
+		return
+	}
+	eff := s.effectiveUserMethodsLocked(*usr)
+	if !eff.Social {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "factor_disabled_for_user", "message": "Social login has been disabled for this account's security factors."})
+		return
+	}
+
+	cfg := s.cfgMgr.Get()
+	verified := false
+	if usr.PasswordHash != "" {
+		verified, _ = auth.VerifyPasswordArgon2id(body.Password, usr.PasswordHash)
+	} else if strings.EqualFold(normEmail, cfg.AdminEmail) && cfg.AdminPasswordHash != "" {
+		verified, _ = auth.VerifyPasswordArgon2id(body.Password, cfg.AdminPasswordHash)
+	}
+	if !verified {
+		s.loginFails[normEmail]++
+		if dur := risk.BackoffDuration(s.loginFails[normEmail]); dur > 0 {
+			s.lockUntil[normEmail] = time.Now().Add(dur)
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid_credentials", "message": fmt.Sprintf("Invalid credentials. Exponential backoff active (%ds).", int(dur.Seconds()))})
+			return
+		}
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid_credentials", "message": "Invalid local email or password."})
+		return
+	}
+
+	delete(s.loginFails, normEmail)
+	delete(s.lockUntil, normEmail)
+	s.cacheDeleteLocked("social_pending:" + tok)
+
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+	newIdent := userIdentityLink{
+		ID:            "ident_" + randomHex(4),
+		Provider:      p.Provider,
+		ProviderLabel: p.ProviderLabel,
+		ProviderSub:   p.ProviderSub,
+		Email:         defaultStr(p.Email, usr.Email),
+		LinkedAt:      nowISO,
+	}
+	usr.Identities = append(usr.Identities, newIdent)
+	usr.LastLoginAt = nowISO
+	s.persistUserLocked(*usr)
+	s.persistIdentityLocked(usr.ID, newIdent)
+
 	role := usr.Role
 	if role != "super_admin" {
 		role = "member"
@@ -613,18 +849,146 @@ func (s *appServer) handleSocialCallback(w http.ResponseWriter, r *http.Request)
 		Email:    usr.Email,
 		Name:     defaultStr(usr.DisplayName, usr.Email),
 		Role:     role,
-		Provider: connCopy.Provider,
+		Provider: p.Provider,
 	}
-	tok := "wm_sess_" + randomHex(18)
-	s.persistSessionLocked(tok, sessUser)
-	s.mu.Unlock()
+	sessTok := "wm_sess_" + randomHex(18)
+	s.persistSessionLocked(sessTok, sessUser)
+	s.setSessionCookie(w, r, sessTok)
 
-	s.setSessionCookie(w, r, tok)
-	target := st.RedirectTo
-	if target == "" || !strings.HasPrefix(target, "/") || strings.HasPrefix(target, "//") {
-		target = "/"
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"action":       "bound_existing_account",
+		"user":         sessUser,
+		"sessionToken": sessTok,
+		"redirectTo":   p.RedirectTo,
+	})
+}
+
+func (s *appServer) handleSocialRegister(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Token       string `json:"token"`
+		Email       string `json:"email"`
+		DisplayName string `json:"displayName"`
+		Password    string `json:"password"`
 	}
-	http.Redirect(w, r, target, http.StatusFound)
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json", "message": "Invalid JSON payload"})
+		return
+	}
+	tok := strings.TrimSpace(body.Token)
+	normEmail := strings.ToLower(strings.TrimSpace(body.Email))
+	if tok == "" || !strings.HasPrefix(tok, "wm_sp_") {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_token", "message": "Invalid or missing social onboarding token."})
+		return
+	}
+	if normEmail == "" || !strings.Contains(normEmail, "@") || len(normEmail) > 254 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_email", "message": "Please enter a valid email address."})
+		return
+	}
+	if body.Password != "" && len(body.Password) < 8 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "weak_password", "message": "Local password must be at least 8 characters."})
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	raw, ok := s.cacheGetLocked("social_pending:" + tok)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "expired_token", "message": "Social login session expired or already used. Please sign in again."})
+		return
+	}
+	var p pendingSocialLogin
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_state", "message": "Corrupted social onboarding state."})
+		return
+	}
+
+	// Reject if this social identity is already linked
+	for _, u := range s.users {
+		for _, ident := range u.Identities {
+			if ident.Provider == p.Provider && ident.ProviderSub == p.ProviderSub {
+				writeJSON(w, http.StatusConflict, map[string]any{"error": "identity_already_linked", "message": "This social identity is already linked to an existing account."})
+				return
+			}
+		}
+		if strings.EqualFold(u.Email, normEmail) {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":   "email_exists",
+				"message": "An account with this email already exists. Please switch to 'Bind Existing Local Account' and verify your password.",
+			})
+			return
+		}
+	}
+
+	pwAlgo := "none"
+	pwHash := ""
+	if body.Password != "" {
+		h, err := auth.HashPasswordArgon2id(body.Password)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "hash_failed", "message": "Failed to secure password."})
+			return
+		}
+		pwAlgo = "argon2id"
+		pwHash = h
+	}
+
+	s.cacheDeleteLocked("social_pending:" + tok)
+
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+	displayName := strings.TrimSpace(body.DisplayName)
+	if displayName == "" {
+		displayName = defaultStr(p.DisplayName, strings.Split(normEmail, "@")[0])
+	}
+	emailVerified := p.EmailVerified && strings.EqualFold(p.Email, normEmail)
+	newIdent := userIdentityLink{
+		ID:            "ident_" + randomHex(4),
+		Provider:      p.Provider,
+		ProviderLabel: p.ProviderLabel,
+		ProviderSub:   p.ProviderSub,
+		Email:         defaultStr(p.Email, normEmail),
+		LinkedAt:      nowISO,
+	}
+	methods := defaultUserAuthMethods()
+	newUser := identityUser{
+		ID:             "usr_" + randomHex(4),
+		Email:          normEmail,
+		EmailVerified:  emailVerified,
+		DisplayName:    displayName,
+		Role:           "member",
+		Status:         "active",
+		PasswordAlgo:   pwAlgo,
+		PasswordHash:   pwHash,
+		TotpEnabled:    false,
+		PasskeyCount:   0,
+		AllowedMethods: &methods,
+		Identities:     []userIdentityLink{newIdent},
+		CreatedAt:      nowISO,
+		LastLoginAt:    nowISO,
+	}
+	s.users = append([]identityUser{newUser}, s.users...)
+	s.persistUserLocked(newUser)
+	s.persistIdentityLocked(newUser.ID, newIdent)
+	s.persistUserAllowedMethodsLocked()
+
+	sessUser := authUser{
+		Sub:      newUser.ID,
+		Email:    newUser.Email,
+		Name:     newUser.DisplayName,
+		Role:     "member",
+		Provider: p.Provider,
+	}
+	sessTok := "wm_sess_" + randomHex(18)
+	s.persistSessionLocked(sessTok, sessUser)
+	s.setSessionCookie(w, r, sessTok)
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"ok":           true,
+		"action":       "registered_new_account",
+		"user":         sessUser,
+		"sessionToken": sessTok,
+		"redirectTo":   p.RedirectTo,
+	})
 }
 
 // ============================================================================

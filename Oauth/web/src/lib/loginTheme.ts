@@ -322,32 +322,53 @@ export function buildAiThemeSyncPrompt(opts: {
   appName: string;
   currentTheme: LoginThemeConfig;
   locale: Locale;
+  oneTimeSubmitUrl?: string;
+  oneTimeExpiresMinutes?: number;
 }): string {
   const issuer = resolveEffectiveIssuerUrl(opts.issuerUrl);
   const isZh = opts.locale === 'zh-CN' || opts.locale === 'zh-TW';
+  const ttlMin = opts.oneTimeExpiresMinutes || 30;
 
   if (isZh) {
-    return `请分析我当前网站项目的视觉设计系统（包括 Tailwind 配置 / CSS 变量 / 主色调 / 背景色 / 圆角 / 字体 / Logo / 排版风格），并自动把 wimotek/Oauth 托管登录页的样式同步成与当前网站完全一致的风格。
+    const authSection = opts.oneTimeSubmitUrl
+      ? `- **一次性样式提交接口（用后即焚 · 推荐）**：\`POST ${opts.oneTimeSubmitUrl}\`
+  - 权限范围：**仅限修改 \`${opts.clientId}\` 对应站点的登录页样式（即使该应用已上锁也可修改）**，无法读取或修改其他应用与用户数据。
+  - 生命周期：**${ttlMin} 分钟内有效；样式提交成功（HTTP 200）后密钥立即自动销毁，不可再次使用**。
+  - 无需额外 \`Authorization\` 请求头，直接 \`Content-Type: application/json\` 提交主题 JSON 即可。`
+      : `- **样式更新接口 (PUT)**：\`PUT ${issuer}/api/applications/${opts.clientId}/theme\`
+- **公开读取接口 (GET)**：\`GET ${issuer}/api/public/theme?client_id=${opts.clientId}\`
+- **MCP Server 端点 (JSON-RPC 2.0)**：\`POST ${issuer}/api/mcp\`（支持 \`list_applications\` / \`get_login_theme\` / \`update_login_theme\`）
+- **认证方式**：\`Authorization: Bearer $WIMOTEK_ADMIN_TOKEN\`（或使用控制台生成的「用后即焚一次性样式同步链接」）`;
 
-### 1. 目标 OAuth 应用信息
-- **Issuer 地址**: ${issuer}
-- **应用名称**: ${opts.appName}
-- **Client ID**: ${opts.clientId}
-- **样式配置接口 (PUT)**: \`PUT ${issuer}/api/applications/${opts.clientId}/theme\`
-- **公开读取接口 (GET)**: \`GET ${issuer}/api/public/theme?client_id=${opts.clientId}\`
-- **MCP Server 端点 (JSON-RPC 2.0)**: \`POST ${issuer}/api/mcp\`（支持 \`list_applications\` / \`get_login_theme\` / \`update_login_theme\` 等工具）
-- **认证请求头**: \`Authorization: Bearer $WIMOTEK_ADMIN_TOKEN\`（可在控制台「安全策略 → Admin API Tokens」或本页点击“生成 Admin Token”签发 \`wmk_pat_...\` 令牌）
+    const submitCmd = opts.oneTimeSubmitUrl
+      ? `curl -X POST "${opts.oneTimeSubmitUrl}" \\
+  -H "Content-Type: application/json" \\
+  -d '<你生成的主题 JSON>'`
+      : `curl -X PUT "${issuer}/api/applications/${opts.clientId}/theme" \\
+  -H "Authorization: Bearer $WIMOTEK_ADMIN_TOKEN" \\
+  -H "Content-Type: application/json" \\
+  -d '<你生成的主题 JSON>'`;
 
-### 2. 请求体 JSON Schema（所有字段均支持按需修改）
+    return `# 任务 1：自动提取当前站点视觉风格并同步 wimotek/Oauth 托管登录页样式
+
+你是一名资深前端设计工程师。请扫描我当前网站项目的视觉设计系统，生成与本站高度统一的登录页主题 JSON，并直接提交到 wimotek/Oauth 生效。
+
+## 1. 目标应用与提交接口
+- **Issuer 地址**：\`${issuer}\`
+- **应用名称**：${opts.appName}
+- **Client ID**：\`${opts.clientId}\`
+${authSection}
+
+## 2. 主题 JSON Schema（所有颜色必须为 \`#RRGGBB\` 十六进制）
 \`\`\`json
 {
   "layout": "centered | split_left | split_right | minimal",
   "surfaceMode": "auto | light | dark",
-  "brandTitle": "你的网站品牌名",
-  "brandSubtitle": "登录副标题（可留空使用默认国际化文案）",
+  "brandTitle": "站点品牌名（≤80字）",
+  "brandSubtitle": "登录页副标题（留空则自动跟随多语言默认文案）",
   "heroTitle": "左右分栏模式下侧边品牌区主标题",
-  "heroSubtitle": "左右分栏模式下侧边品牌区介绍文案",
-  "logoUrl": "https://你的网站域名/logo.svg",
+  "heroSubtitle": "左右分栏模式下侧边品牌区说明文案",
+  "logoUrl": "https://你的网站域名/logo.svg（留空使用默认图标）",
   "primaryColor": "#4F46E5",
   "backgroundColor": "#F8FAFC",
   "cardColor": "#FFFFFF",
@@ -355,40 +376,62 @@ export function buildAiThemeSyncPrompt(opts: {
   "borderRadius": "sharp | rounded | pill",
   "fontFamily": "sans | serif | mono",
   "socialLayout": "stack | grid",
-  "footerText": "你的网站版权或品牌名",
+  "footerText": "底部品牌或版权标识",
   "customCss": "[data-wimotek-login-card] { box-shadow: 0 20px 50px rgba(0,0,0,0.08); }"
 }
 \`\`\`
 
-### 3. 你需要做的事
-1. 扫描我当前项目的 \`tailwind.config.*\`、全局 CSS、Logo 文件和首页排版风格，提取最贴合的配色（HEX）、圆角、字体与排版模式（如后台管理系统优先 \`split_left\`，极简工具优先 \`centered\` 或 \`minimal\`）。
-2. 生成一份贴合我网站风格的完整主题 JSON（如有精细微调，可将规则写在 \`customCss\` 中并限定在 \`[data-wimotek-login-root]\` 或 \`[data-wimotek-login-card]\` 选择器下）。
-3. 给出可直接执行的 \`curl -X PUT\` 命令（或封装成一个 \`scripts/sync-oauth-theme.sh\` 脚本），调用 \`PUT ${issuer}/api/applications/${opts.clientId}/theme\` 完成样式同步。
+## 3. 执行步骤（请按顺序完成）
+1. **提取设计 Token**：读取当前项目的 \`tailwind.config.*\`、全局 CSS 变量、首页组件配色、字体族、圆角与 Logo 路径。
+2. **匹配排版策略**：后台/企业 SaaS 优先 \`split_left\`，工具/极简产品优先 \`centered\` 或 \`minimal\`，暗黑开发站将 \`surfaceMode\` 设为 \`dark\`。
+3. **精细微调（可选）**：如需微调阴影、边框或背景纹理，将 CSS 写在 \`customCss\` 中并严格限定在 \`[data-wimotek-login-root]\` 或 \`[data-wimotek-login-card]\` 选择器下（禁止 \`@import\` 与内联脚本）。
+4. **提交并验证**：构造完整 JSON 并执行下方命令提交（若当前环境支持终端执行，请直接执行并回报返回结果）：
+\`\`\`bash
+${submitCmd}
+\`\`\`
 
-### 当前已保存的主题快照
+## 4. 当前已保存的主题快照（参考）
 \`\`\`json
 ${JSON.stringify(opts.currentTheme, null, 2)}
 \`\`\``;
   }
 
-  return `Inspect my current website's design system (Tailwind config, CSS variables, brand colors, surfaces, border radius, typography, logo, and layout style), and synchronize our wimotek/Oauth hosted login page to match my website seamlessly.
-
-### 1. Target OAuth Application
-- **Issuer URL**: ${issuer}
-- **Application**: ${opts.appName}
-- **Client ID**: ${opts.clientId}
-- **Update Theme API**: \`PUT ${issuer}/api/applications/${opts.clientId}/theme\`
+  const authSectionEn = opts.oneTimeSubmitUrl
+    ? `- **One-Time Style Submit Endpoint (Burn-After-Use · Recommended)**: \`POST ${opts.oneTimeSubmitUrl}\`
+  - Scope: **Restricted strictly to updating the login theme of \`${opts.clientId}\` only (works even when the application is locked)**.
+  - Lifecycle: **Expires in ${ttlMin} minutes and is permanently burned immediately after a successful HTTP 200 update**.
+  - No extra \`Authorization\` header required; submit JSON directly with \`Content-Type: application/json\`.`
+    : `- **Update Theme API**: \`PUT ${issuer}/api/applications/${opts.clientId}/theme\`
 - **Public Read API**: \`GET ${issuer}/api/public/theme?client_id=${opts.clientId}\`
-- **MCP Server Endpoint (JSON-RPC 2.0)**: \`POST ${issuer}/api/mcp\` (exposes \`list_applications\`, \`get_login_theme\`, \`update_login_theme\`, etc.)
-- **Auth Header**: \`Authorization: Bearer $WIMOTEK_ADMIN_TOKEN\` (mint a \`wmk_pat_...\` token in Console -> Security Policy -> Admin API Tokens or via "Generate / Manage Token" here)
+- **MCP Server Endpoint (JSON-RPC 2.0)**: \`POST ${issuer}/api/mcp\` (\`list_applications\`, \`get_login_theme\`, \`update_login_theme\`)
+- **Auth Header**: \`Authorization: Bearer $WIMOTEK_ADMIN_TOKEN\` (or use a one-time burn-after-use link generated in the console)`;
 
-### 2. Theme JSON Schema
+  const submitCmdEn = opts.oneTimeSubmitUrl
+    ? `curl -X POST "${opts.oneTimeSubmitUrl}" \\
+  -H "Content-Type: application/json" \\
+  -d '<GENERATED_THEME_JSON>'`
+    : `curl -X PUT "${issuer}/api/applications/${opts.clientId}/theme" \\
+  -H "Authorization: Bearer $WIMOTEK_ADMIN_TOKEN" \\
+  -H "Content-Type: application/json" \\
+  -d '<GENERATED_THEME_JSON>'`;
+
+  return `# Task 1: Synchronize wimotek/Oauth Hosted Login Theme to Match This Website
+
+Inspect this repository's visual design system (Tailwind config, CSS variables, brand colors, typography, radius, and logo), produce a matching theme JSON, and submit it to wimotek/Oauth.
+
+## 1. Target Application & Endpoint
+- **Issuer URL**: \`${issuer}\`
+- **Application**: ${opts.appName}
+- **Client ID**: \`${opts.clientId}\`
+${authSectionEn}
+
+## 2. Theme JSON Schema (all colors must be \`#RRGGBB\`)
 \`\`\`json
 {
   "layout": "centered | split_left | split_right | minimal",
   "surfaceMode": "auto | light | dark",
   "brandTitle": "Your Brand Name",
-  "brandSubtitle": "Optional custom sign-in subtitle",
+  "brandSubtitle": "Optional subtitle (leave blank for locale default)",
   "heroTitle": "Split-layout brand headline",
   "heroSubtitle": "Split-layout supporting copy",
   "logoUrl": "https://your-site.com/logo.svg",
@@ -404,10 +447,19 @@ ${JSON.stringify(opts.currentTheme, null, 2)}
 }
 \`\`\`
 
-### 3. Tasks
-1. Inspect this repository's CSS/Tailwind tokens, typography, and brand logo.
-2. Produce a matching JSON theme payload (optional fine-grained CSS scoped to \`[data-wimotek-login-root]\` or \`[data-wimotek-login-card]\`).
-3. Generate a ready-to-run \`curl -X PUT\` command (or \`scripts/sync-oauth-theme.sh\`) targeting \`${issuer}/api/applications/${opts.clientId}/theme\`.`;
+## 3. Execution Steps
+1. Extract brand colors, surface palette, border radius, typography, and logo URL from this codebase.
+2. Choose the closest \`layout\` (\`split_left\` for SaaS/admin dashboards, \`centered\` or \`minimal\` for lightweight tools).
+3. Scope any optional \`customCss\` under \`[data-wimotek-login-root]\` or \`[data-wimotek-login-card]\`.
+4. Submit the JSON payload directly (run the command if your environment permits):
+\`\`\`bash
+${submitCmdEn}
+\`\`\`
+
+## 4. Current Theme Snapshot
+\`\`\`json
+${JSON.stringify(opts.currentTheme, null, 2)}
+\`\`\``;
 }
 
 export function buildAiIntegrationPrompt(opts: {
@@ -423,89 +475,189 @@ export function buildAiIntegrationPrompt(opts: {
   const entryMode: AiLoginEntryMode = opts.loginEntryMode || 'direct_redirect';
 
   if (isZh) {
-    const entryRequirement =
+    const defaultModeLabel =
       entryMode === 'direct_redirect'
-        ? `**【当前指定：方式 A —— 未登录直接自动跳转至登录页（默认）】**
-1. **禁止额外生成一个只有单个「点击登录」按钮的中间引导页！**
-2. 当未登录用户访问首页（\`/\`）或任意受保护页面时，必须通过服务端认证中间件 / 路由守卫（HTTP \`302\` 重定向或前端 \`window.location.replace('/login')\`）直接发起 OIDC 授权并跳转到 \`${issuer}/oauth/authorize?client_id=${opts.clientId}&...\` 托管登录页。
-3. 自动跳转前将用户原本访问的站内相对路径保存到 \`returnTo\`（严格校验以 \`/\` 开头且非 \`//\`，防止开放重定向），\`/callback\` 换票成功后自动跳回原页面。
-4. **防止重定向死循环**：用户主动点击退出登录后跳转到静态 \`/logged-out\` 页面（或在 \`/callback\` 校验失败时停留在错误提示页），此时不触发自动跳转，仅展示简洁的「重新登录」链接。`
-        : `**【当前指定：方式 B —— 页面按钮触发登录（保留公开访客页）】**
-1. 保持站点公开页面（如官网首页、公开文档、商品浏览页）可被未登录访客直接访问，不要在首页强制重定向。
-2. 在页面导航栏或登录入口处提供清晰的「登录」按钮，用户点击后跳转至 \`/login\` → \`${issuer}/oauth/authorize?client_id=${opts.clientId}&...\` 完成统一认证。
-3. 当未登录用户访问需要权限的私有页面或受保护操作时，再跳转 \`/login\` 并携带站内相对路径 \`returnTo\`，登录成功后自动返回。`;
+        ? '方式 A · 直接跳转统一登录页（`direct_redirect`）'
+        : '方式 B · 在原本地登录页增加统一登录入口（`local_button`）';
 
-    return `请为我当前项目集成 **wimotek/Oauth**（标准 OIDC 1.0 + OAuth 2.0 PKCE S256 统一登录认证中心）。
+    return `# 任务 2：为当前项目完整集成 wimotek/Oauth 统一登录（OIDC 1.0 + PKCE S256）
 
-### 1. 认证中心参数（已自动代入）
-- **OIDC Issuer**: \`${issuer}\`
-- **OIDC Auto-Discovery**: \`${issuer}/.well-known/openid-configuration\`
-- **JWKS 公钥地址 (RS256)**: \`${issuer}/.well-known/jwks.json\`
-- **授权端点**: \`${issuer}/oauth/authorize\`
-- **换票端点**: \`${issuer}/oauth/token\`
-- **用户信息端点**: \`${issuer}/oauth/userinfo\`
-- **退出端点**: \`${issuer}/oauth/logout\`
-- **Client ID**: \`${opts.clientId}\`
-- **Client Secret**: 从环境变量 \`OAUTH_SECRET\` 读取（严禁硬编码到代码仓库）
-- **Redirect URI**: \`${opts.redirectUri}\`
+你是一名资深全栈安全工程师。请先识别当前项目的技术栈（Next.js / React / Vue / Express / Go / Python / Java / PHP 等），再严格按以下规范落地 **wimotek/Oauth** 统一身份认证、后台配置、入口模式切换以及新用户绑定/注册与解绑功能。
 
-### 2. 登录入口交互方式（必须严格按当前指定方式实现）
-${entryRequirement}
+## 1. 业务系统后台需配置的参数（仅需 5 项，其余全部自动获取）
+请在业务系统后台「认证设置 / OAuth 配置」与 \`.env.example\` 中**只暴露以下 5 个配置项**，不要让管理员手动填写其他 OIDC 端点：
 
-> **两种登录入口方式区别说明（可按业务场景自由选择）**：
-> - **方式 A · 直接跳转登录页（默认）**：未登录打开站点即自动 302 / 守卫直达 wimotek/Oauth 托管登录页，无需多点一次按钮；适合后台管理系统、企业内部工具、私有应用与纯 SaaS 工作台。
-> - **方式 B · 页面按钮触发登录**：未登录时先展示业务站首页或公开内容，用户点击「登录」按钮后再跳往托管登录页；适合官网、博客、文档站、社区或电商等含公开访客内容的网站。
+| # | 环境变量 / 后台配置项 | 当前参考值 | 说明 |
+| :- | :--- | :--- | :--- |
+| 1 | \`OAUTH_ISSUER\`（认证中心地址） | \`${issuer}\` | **唯一需要填写的认证中心地址** |
+| 2 | \`OAUTH_CLIENT_ID\`（应用 ID） | \`${opts.clientId}\` | 当前业务站对应的 Client ID（决定托管登录页主题） |
+| 3 | \`OAUTH_CLIENT_SECRET\`（应用密钥） | 后台密文或环境变量读取 | **严禁硬编码到代码仓库或暴露给前端浏览器** |
+| 4 | \`OAUTH_REDIRECT_URI\`（回调地址） | \`${opts.redirectUri}\` | 默认按当前站点域名拼接 \`/auth/callback\`，支持后台修改 |
+| 5 | \`OAUTH_LOGIN_MODE\`（登录入口方式） | \`${entryMode === 'direct_redirect' ? 'direct_redirect' : 'local_button'}\` | 业务后台创建切换设置：**方式 A（直接跳转）** / **方式 B（原本地登录页加入口）** |
 
-### 3. 安全与架构要求
-1. 必须使用 **Authorization Code + PKCE (\`S256\`)** 流程，并校验随机 \`state\` 防 CSRF。
-2. 将 \`state\` 与 \`code_verifier\` 存入 \`HttpOnly\` Cookie 或服务端 Session（5 分钟 TTL），回调换票成功后立即销毁。
-3. 跳转到 \`${issuer}/oauth/authorize?client_id=${opts.clientId}&...\` 时，wimotek/Oauth 会根据 \`client_id\` 自动加载我们在后台为 **${opts.appName}** 定制的专属登录页主题与排版。
-4. 登录后使用返回的 \`sub\`（用户唯一稳定 ID）与 \`email\`（当 \`email_verified=true\` 时）平滑绑定或自动创建本地用户账号。
-5. （可选）如果项目需要即时封禁踢人，新增 \`POST /webhooks/oauth-events\` 接口，用 \`X-Wimotek-Signature-256\`（HMAC-SHA256）验签并在收到 \`user.banned\` 时清除该用户本地会话。
+> **自动发现规则（必须实现）**：
+> 后端根据 \`OAUTH_ISSUER\` 自动请求 \`\${OAUTH_ISSUER}/.well-known/openid-configuration\`（例如 \`${issuer}/.well-known/openid-configuration\`）并缓存（如 1 小时），自动获取 \`authorization_endpoint\`、\`token_endpoint\`、\`userinfo_endpoint\`、\`jwks_uri\`、\`end_session_endpoint\`；RS256 验签公钥从 \`jwks_uri\` 自动拉取并按 \`kid\` 缓存；\`scope\` 默认 \`openid profile email\`、\`code_challenge_method=S256\`，均无需人工配置。
 
-### 4. 交付要求
-- 先识别我当前项目使用的语言和框架（Next.js / React / Vue / Go / Python / Java / PHP 等），使用最轻量、零冗余依赖的方式实现 \`/login\`、\`/callback\`、\`/logout\`、认证守卫/入口逻辑与当前用户信息读取。
-- 在 \`.env.example\` 中补充 \`OAUTH_ISSUER\`、\`OAUTH_CLIENT_ID\`、\`OAUTH_SECRET\`、\`OAUTH_REDIRECT_URI\`。`;
+## 2. 为被集成网站后台创建两种登录入口方式（方式 A / 方式 B 切换设置）
+请在被集成的业务系统后台「认证设置」中**创建「登录入口方式」切换设置**（初始默认可设为 **${defaultModeLabel}**，由业务站管理员在后台自由选择并实时生效），两种方式均需完整实现：
+
+- **方式 A · 直接跳转统一登录页（\`direct_redirect\`）**：
+  1. **禁止生成多余的「点击登录」空白中间页**。未登录访问首页（\`/\`）或任意受保护页面时，服务端中间件 / 路由守卫直接 \`302\`（或前端 \`window.location.replace('/login')\`）发起 OIDC 授权并跳转至 \`\${authorization_endpoint}?client_id=${opts.clientId}&...\`。
+  2. 自动跳转前保存原站内相对路径 \`returnTo\`（严格校验以 \`/\` 开头且非 \`//\`，防止开放重定向），回调成功后自动回跳。
+  3. **防止重定向死循环**：用户主动点击退出登录后停留在静态 \`/logged-out\` 页（或 \`/callback\` 出错时停留在错误提示页），此时不自动跳转，仅提供「重新登录」链接。
+
+- **方式 B · 在原本地登录页增加统一登录链接或按钮（\`local_button\`）**：
+  1. **保留业务系统原有的本地登录页与账号密码登录表单**，不在首页强制跳转。
+  2. 在**原本地登录页**（以及按需在导航栏登录入口）增加一个清晰的「使用统一认证登录 / SSO 登录」按钮或链接，用户点击后跳转 \`/login\` → \`\${authorization_endpoint}?client_id=${opts.clientId}&...\`；原本地账号仍可照常使用本地表单登录。
+  3. 未登录访问受保护页面时跳转至原本地登录页（携带安全相对路径 \`returnTo\`），由用户自主选择本地登录或点击统一认证登录。
+
+## 3. 新用户首次登录：绑定已有本地账号 / 注册新账号 & 后台解绑
+请为本地用户建立第三方身份关联表（如 \`user_oauth_identities(id, user_id, provider, provider_sub, email, linked_at)\`，对 \`(provider, provider_sub)\` 建唯一索引），并在 \`/callback\` 验签拿到 \`sub\`、\`email\`、\`email_verified\`、\`name\` 后严格执行以下流程：
+
+1. **已绑定老用户**：按 \`(provider, sub)\` 查到绑定记录 → 校验本地账号状态为 \`active\` → 直接签发本地会话并跳转 \`returnTo\`。
+2. **首次登录新用户（未找到 \`sub\` 绑定）**：
+   - 将已校验的 OIDC 身份摘要存入**服务端一次性临时缓存**（如 \`oauth_pending:<random_token>\`，10 分钟 TTL，严禁信任前端提交的 \`sub\` 或 \`email_verified\`），跳转至「账号绑定 / 注册引导页」，提供两个选项：
+     - **绑定已有本地账号**：用户输入原有本地邮箱/用户名与本地密码，后端校验密码与账号状态通过后，写入 \`user_oauth_identities\` 关联、销毁临时凭证并签发本地会话（若 OIDC 邮箱已验证且命中本地已有邮箱，可默认选中「绑定已有账号」页签）。
+     - **注册新本地账号**：自动预填 OIDC 返回的 \`name\` 与 \`email\`（可选允许设置本地备用密码）；若邮箱已被占用必须返回 \`409\` 并引导切换至「绑定已有本地账号」；新注册用户固定为普通角色（严禁提权为管理员），创建后写入 \`user_oauth_identities\`、销毁临时凭证并签发本地会话。
+3. **后台解绑与用户管理**：
+   - 在业务系统后台「用户管理」列表/详情中展示每个用户已绑定的 OIDC 账号（来源、\`provider_sub\`、邮箱、绑定时间），并提供**「解除绑定」**接口（如 \`DELETE /api/admin/users/:id/oauth-identities/:linkId\`）与操作按钮。
+   - **防锁死校验**：解绑前后端必须检查该用户是否仍保留至少 1 种其他登录方式（本地密码、其他第三方绑定、Passkey 或邮箱验证码等）；若这是唯一登录入口则拒绝解绑（返回 \`400\` 提示先设置本地密码）。解绑后该用户再次通过 OIDC 登录将重新提示绑定或注册。
+
+## 4. 安全与实现硬性要求
+1. **PKCE S256 + CSRF 防护**：每次 \`/login\` 生成高熵随机 \`state\`、\`nonce\`、\`code_verifier\`，将三者存入 \`HttpOnly; SameSite=Lax\` Cookie 或服务端 Session（5 分钟 TTL），\`/callback\` 校验通过后立即消费销毁。
+2. **ID Token 校验**：使用从 \`jwks_uri\` 获取的 RS256 公钥校验 \`id_token\` 签名、\`iss\`、\`aud === OAUTH_CLIENT_ID\`、\`exp\` 与 \`nonce\`，再调用 \`userinfo_endpoint\` 获取最新资料。
+3. **登出联动**：实现 \`/logout\` 清除本地会话并按需跳转 \`end_session_endpoint\`。
+4. **（可选）即时封禁 Webhook**：若业务需要即时踢下线，新增 \`POST /webhooks/oauth-events\`，使用 \`X-Wimotek-Signature-256\`（HMAC-SHA256 恒定时间比对）验签并在收到 \`user.banned\` 时清理该用户本地会话。
+
+## 5. 执行交付清单（AI 完成前逐项自检）
+- [ ] 已在后台设置与 \`.env.example\` 中提供上述 **5 个配置项**，其余 OIDC 端点与 JWKS 均通过 \`/.well-known/openid-configuration\` 自动拉取缓存。
+- [ ] 已实现 \`/login\`、\`/callback\`、\`/logout\`、\`/logged-out\` 与 PKCE S256 校验。
+- [ ] 后台设置可实时切换 **方式 A（直接跳转）** 与 **方式 B（原本地登录页增加统一登录按钮/链接）**。
+- [ ] 首次 OIDC 登录的新用户可选择 **绑定已有本地账号** 或 **注册新账号**，且后台用户管理支持安全 **解绑**。
+- [ ] 全程零硬编码密钥、所有重定向校验站内相对路径、新改动通过构建/类型检查。`;
   }
 
-  const entryRequirementEn =
+  const defaultModeLabelEn =
     entryMode === 'direct_redirect'
-      ? `**[Selected Mode A — Direct Auto-Redirect to Login Page (Default)]**
-1. **Do NOT build an unnecessary intermediate splash page containing only a single "Sign in" button.**
-2. When an unauthenticated visitor hits \`/\` or any protected route, immediately redirect via server middleware / route guard (HTTP \`302\` or \`window.location.replace('/login')\`) directly to \`/login\` -> \`${issuer}/oauth/authorize?client_id=${opts.clientId}&...\`.
-3. Preserve the original relative \`returnTo\` path (strictly validated to start with \`/\` and not \`//\` to prevent open redirects) and restore it after \`/callback\` succeeds.
-4. **Prevent redirect loops**: after explicit \`/logout\` or on callback error, render a static \`/logged-out\` or error view with a "Sign in again" link instead of auto-redirecting.`
-      : `**[Selected Mode B — Button-Triggered Login Entry (Public Guest Pages)]**
-1. Keep public pages (landing page, docs, catalog) accessible to unauthenticated guests without forcing an immediate redirect.
-2. Place a clear "Sign in" button in the navbar or entry view that navigates to \`/login\` -> \`${issuer}/oauth/authorize?client_id=${opts.clientId}&...\`.
-3. Only redirect unauthenticated users when they access protected routes/actions, preserving a safe relative \`returnTo\` path.`;
+      ? 'Mode A · Direct Auto-Redirect (`direct_redirect`)'
+      : 'Mode B · Add SSO Button/Link on Existing Local Login Page (`local_button`)';
 
-  return `Integrate **wimotek/Oauth** (standard OIDC 1.0 + OAuth 2.0 with PKCE S256) authentication into my current project.
+  return `# Task 2: Integrate wimotek/Oauth Unified SSO (OIDC 1.0 + PKCE S256)
 
-### 1. OIDC Provider Parameters
-- **Issuer**: \`${issuer}\`
-- **Discovery**: \`${issuer}/.well-known/openid-configuration\`
-- **JWKS (RS256)**: \`${issuer}/.well-known/jwks.json\`
-- **Authorize**: \`${issuer}/oauth/authorize\`
-- **Token**: \`${issuer}/oauth/token\`
-- **UserInfo**: \`${issuer}/oauth/userinfo\`
-- **Logout**: \`${issuer}/oauth/logout\`
-- **Client ID**: \`${opts.clientId}\`
-- **Client Secret**: Read from \`OAUTH_SECRET\` environment variable (never hardcode)
-- **Redirect URI**: \`${opts.redirectUri}\`
+You are a senior full-stack security engineer. Detect this repository's stack (Next.js / React / Vue / Express / Go / Python / Java / PHP) and implement **wimotek/Oauth** authentication, admin settings, login-mode switching, and new-user bind/register + admin unlink cleanly.
 
-### 2. Login Entry Flow (Follow Selected Mode Strictly)
-${entryRequirementEn}
+## 1. Backend Admin Settings (Exactly 5 Configurable Parameters — Auto-Discover Everything Else)
+Expose **only these 5 configuration parameters** in the app's admin settings and \`.env.example\`:
 
-> **Comparison of the Two Login Entry Modes**:
-> - **Mode A · Direct Auto-Redirect (Default)**: Unauthenticated visitors are sent straight to the wimotek/Oauth hosted login page with zero extra click; ideal for admin panels, internal tools, private apps, and login-gated SaaS workspaces.
-> - **Mode B · Button-Triggered Entry**: Guests can browse public pages first and click a "Sign in" button when ready; ideal for marketing sites, docs, blogs, communities, and storefronts.
+| # | Env / Admin Setting | Reference Value | Notes |
+| :- | :--- | :--- | :--- |
+| 1 | \`OAUTH_ISSUER\` | \`${issuer}\` | **The only OIDC URL admins need to enter** |
+| 2 | \`OAUTH_CLIENT_ID\` | \`${opts.clientId}\` | OAuth Client ID (also selects the hosted login theme) |
+| 3 | \`OAUTH_CLIENT_SECRET\` | Server env / encrypted DB | **Never hardcode in git or expose to browsers** |
+| 4 | \`OAUTH_REDIRECT_URI\` | \`${opts.redirectUri}\` | Defaults to \`<origin>/auth/callback\`, editable in admin |
+| 5 | \`OAUTH_LOGIN_MODE\` | \`${entryMode === 'direct_redirect' ? 'direct_redirect' : 'local_button'}\` | Admin toggle between **Mode A** and **Mode B** |
 
-### 3. Security & Delivery Requirements
-1. Use **Authorization Code + PKCE (S256)** with random CSRF \`state\` stored in an \`HttpOnly\` cookie/session.
-2. Redirecting with \`client_id=${opts.clientId}\` automatically renders the custom hosted login theme configured for **${opts.appName}**.
-3. Map authenticated users via \`sub\` (and link legacy accounts via \`email\` when \`email_verified === true\`).
-4. Implement \`/login\`, \`/callback\`, \`/logout\`, the auth guard/entry flow above, and update \`.env.example\`.`;
+> **Mandatory OIDC Auto-Discovery**:
+> Automatically fetch and cache \`\${OAUTH_ISSUER}/.well-known/openid-configuration\` (e.g., \`${issuer}/.well-known/openid-configuration\`) to resolve \`authorization_endpoint\`, \`token_endpoint\`, \`userinfo_endpoint\`, \`jwks_uri\`, and \`end_session_endpoint\`. Fetch RS256 public keys dynamically from \`jwks_uri\` by \`kid\`. Default \`scope\` to \`openid profile email\` and \`code_challenge_method=S256\`. Do **not** ask admins to manually configure individual endpoints.
+
+## 2. Create Two Login Entry Modes in the Integrated Website's Admin Settings
+Build a live **Login Entry Mode** selector in the integrated application's Admin Settings so site admins can freely switch between **Mode A** and **Mode B** at runtime (initial default: **${defaultModeLabelEn}**):
+
+- **Mode A · Direct Auto-Redirect (\`direct_redirect\`)**:
+  1. **Do NOT create an unnecessary blank splash page with only a single "Sign in" button.**
+  2. When an unauthenticated visitor opens \`/\` or any protected route, immediately redirect (\`302\` or \`window.location.replace('/login')\`) to \`\${authorization_endpoint}?client_id=${opts.clientId}&...\`.
+  3. Preserve a validated relative \`returnTo\` path (must start with \`/\` and not \`//\`) and restore it after \`/callback\`.
+  4. Prevent redirect loops: after explicit \`/logout\` or on callback error, render a static \`/logged-out\` or error screen with a "Sign in again" link.
+
+- **Mode B · Add SSO Button / Link on Existing Local Login Page (\`local_button\`)**:
+  1. **Preserve the application's existing local login page and username/password form** without forcing an auto-redirect.
+  2. Add a clear **"Sign in with SSO / ${opts.appName}"** button or link directly on the **existing local login page** (and optionally in the header) pointing to \`/login\` -> \`\${authorization_endpoint}?client_id=${opts.clientId}&...\`, allowing existing local-password users and SSO users to coexist seamlessly.
+  3. Unauthenticated visits to protected routes redirect to the local login page with a validated relative \`returnTo\` path.
+
+## 3. First-Time OIDC Users: Bind Existing Local Account / Register New Account & Admin Unlink
+Create an identity link table \`user_oauth_identities(id, user_id, provider, provider_sub, email, linked_at)\` with a unique index on \`(provider, provider_sub)\`. After \`/callback\` verifies the ID token and fetches \`sub\`, \`email\`, \`email_verified\`, \`name\`:
+
+1. **Returning bound user**: Match \`(provider, sub)\` -> verify user status is \`active\` -> issue local session and redirect to \`returnTo\`.
+2. **First-time OIDC user (no \`sub\` match)**:
+   - Store the verified OIDC profile in a **server-side single-use cache entry** (\`oauth_pending:<random_token>\`, 10-minute TTL; never trust client-supplied \`sub\` or \`email_verified\`) and render an onboarding screen with two choices:
+     - **Bind Existing Local Account**: Verify local email/username + local password -> insert \`user_oauth_identities\` link -> consume pending token -> issue local session (default to this tab if \`email_verified === true\` matches an existing local user).
+     - **Register New Account**: Pre-fill \`name\` & \`email\` (optional local password); return \`409\` and switch to Bind if the email already exists; always create as standard non-admin role -> insert \`user_oauth_identities\` -> consume pending token -> issue local session.
+3. **Admin Unlinking**:
+   - Display each user's bound OIDC identities in Admin User Management with an **Unlink** action (\`DELETE /api/admin/users/:id/oauth-identities/:linkId\`).
+   - **Lockout safeguard**: Refuse unlinking (HTTP \`400\`) if it would remove the user's sole remaining login method (must retain a local password, another identity, passkey, or email OTP). After unlinking, the next OIDC login prompts bind/register again.
+
+## 4. Security & Verification Checklist
+- [ ] Exactly **5 admin config parameters** exposed; all OIDC endpoints & JWKS auto-discovered from \`/.well-known/openid-configuration\`.
+- [ ] Authorization Code + **PKCE (\`S256\`)** + random \`state\` & \`nonce\` stored in \`HttpOnly\` cookie/session (5m TTL, single-use).
+- [ ] RS256 ID Token signature, \`iss\`, \`aud\`, \`exp\`, and \`nonce\` verified server-side.
+- [ ] Admin settings switch seamlessly between **Mode A** and **Mode B** (existing local login page + SSO link/button).
+- [ ] First-time OIDC bind/register flow and safe admin unlink implemented with zero hardcoded secrets.`;
+}
+
+export function buildAiCombinedHandoffMarkdown(opts: {
+  issuerUrl: string;
+  clientId: string;
+  appName: string;
+  redirectUri: string;
+  currentTheme: LoginThemeConfig;
+  locale: Locale;
+  loginEntryMode?: AiLoginEntryMode;
+  oneTimeSubmitUrl: string;
+  expiresAtIso: string;
+  expiresInMinutes?: number;
+}): string {
+  const isZh = opts.locale === 'zh-CN' || opts.locale === 'zh-TW';
+  const prompt1 = buildAiThemeSyncPrompt({
+    issuerUrl: opts.issuerUrl,
+    clientId: opts.clientId,
+    appName: opts.appName,
+    currentTheme: opts.currentTheme,
+    locale: opts.locale,
+    oneTimeSubmitUrl: opts.oneTimeSubmitUrl,
+    oneTimeExpiresMinutes: opts.expiresInMinutes || 30,
+  });
+  const prompt2 = buildAiIntegrationPrompt({
+    issuerUrl: opts.issuerUrl,
+    clientId: opts.clientId,
+    appName: opts.appName,
+    redirectUri: opts.redirectUri,
+    locale: opts.locale,
+    loginEntryMode: opts.loginEntryMode,
+  });
+
+  if (isZh) {
+    return `# wimotek/Oauth AI 一键对接与样式同步指令包（用后即焚）
+
+> **目标应用**：\`${opts.appName}\` (\`client_id: ${opts.clientId}\`)
+> **临时权限范围**：仅允许修改 \`${opts.clientId}\` 对应的托管登录页样式（无法访问其他站点、密钥或用户数据）
+> **有效期至**：\`${opts.expiresAtIso}\`
+> **用后即焚说明**：读取本链接不会消耗密钥；当你调用下方 \`POST ${opts.oneTimeSubmitUrl}\` 成功提交样式（HTTP 200）后，该临时密钥将**立即永久销毁**。
+
+---
+
+${prompt2}
+
+---
+
+${prompt1}
+`;
+  }
+
+  return `# wimotek/Oauth AI Integration & Burn-After-Use Theme Sync Pack
+
+> **Target Application**: \`${opts.appName}\` (\`client_id: ${opts.clientId}\`)
+> **Scoped Permission**: Strictly limited to updating the hosted login theme for \`${opts.clientId}\` only
+> **Expires At**: \`${opts.expiresAtIso}\`
+> **Burn-After-Use**: Reading this document does NOT consume the token. As soon as you successfully submit the theme via \`POST ${opts.oneTimeSubmitUrl}\` (HTTP 200), the temporary token is **permanently burned**.
+
+---
+
+${prompt2}
+
+---
+
+${prompt1}
+`;
 }
 
 const KNOWN_THEME_KEYS: ReadonlyArray<keyof LoginThemeConfig> = [

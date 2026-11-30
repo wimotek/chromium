@@ -1210,8 +1210,20 @@ func (s *appServer) handleDeleteUserIdentity(w http.ResponseWriter, r *http.Requ
 	defer s.mu.Unlock()
 	for i := range s.users {
 		if s.users[i].ID == userID {
+			eff := s.effectiveUserMethodsLocked(s.users[i])
+			hasOtherMethod := len(s.users[i].Identities) > 1 ||
+				(s.users[i].PasswordAlgo != "" && s.users[i].PasswordAlgo != "none") ||
+				s.users[i].PasskeyCount > 0 ||
+				eff.EmailOtp
 			for j, ident := range s.users[i].Identities {
 				if ident.ID == identID {
+					if !hasOtherMethod {
+						writeJSON(w, http.StatusBadRequest, map[string]any{
+							"error":   "last_login_method",
+							"message": "Cannot unlink the only remaining sign-in method. Set a local password or enable Email OTP / Passkey first.",
+						})
+						return
+					}
 					s.users[i].Identities = append(s.users[i].Identities[:j], s.users[i].Identities[j+1:]...)
 					s.persistDeleteIdentityLocked(identID)
 					writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "user": s.users[i], "users": s.users})

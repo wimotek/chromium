@@ -13,13 +13,15 @@ import {
   Copy,
   Check,
   Globe,
-  KeyRound,
-  Cpu,
   Upload,
   Download,
   FileJson,
   X,
   AlertCircle,
+  Flame,
+  Link2,
+  RefreshCw,
+  Trash2,
 } from 'lucide-react';
 import type {
   AuthPolicyConfig,
@@ -39,14 +41,11 @@ import {
   LOGIN_THEME_PRESETS,
   buildAiIntegrationPrompt,
   buildAiThemeSyncPrompt,
-  getIssuerMismatchInfo,
-  isNonLocalHttpUrl,
   normalizeLoginTheme,
   parseImportedLoginThemeJson,
   resolveEffectiveIssuerUrl,
 } from '../lib/loginTheme';
 import { HostedLoginCard } from './HostedLoginCard';
-import { AdminTokenManagerModal, buildMcpClientConfigJson } from './AdminApiTokensSection';
 import { CollapsibleCodeBlock } from './CollapsibleCodeBlock';
 
 type LabRightTab = 'theme' | 'ai_api' | 'trace';
@@ -73,8 +72,6 @@ interface LoginLabViewProps {
 export function LoginLabView({
   locale,
   issuerUrl,
-  rawServerIssuerUrl,
-  issuerLocked,
   sessionToken = '',
   connectors,
   applications,
@@ -82,7 +79,6 @@ export function LoginLabView({
   selectedClientId,
   onSelectClientId,
   onSaveTheme,
-  onUpdateIssuerUrl,
   onPasswordSignIn,
   onSocialSignIn,
   onAuthCompleted,
@@ -109,17 +105,26 @@ export function LoginLabView({
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [tokenModalOpen, setTokenModalOpen] = useState(false);
-  const [mintedTokenInMem, setMintedTokenInMem] = useState<string | null>(null);
-  const [fillMintedToken, setFillMintedToken] = useState(true);
   const [jsonModalOpen, setJsonModalOpen] = useState(false);
   const [jsonInputText, setJsonInputText] = useState('');
   const [jsonImportError, setJsonImportError] = useState<string | null>(null);
   const [importingSave, setImportingSave] = useState(false);
-  const [editingIssuer, setEditingIssuer] = useState(false);
-  const [draftIssuerUrl, setDraftIssuerUrl] = useState('');
-  const [savingIssuer, setSavingIssuer] = useState(false);
-  const [issuerNotice, setIssuerNotice] = useState<{ text: string; isError?: boolean } | null>(null);
+  const [handoffData, setHandoffData] = useState<{
+    id: string;
+    prefix: string;
+    clientId: string;
+    handoffUrl: string;
+    submitUrl: string;
+    aiInstruction: string;
+    expiresAt: string;
+    expiresInMinutes: number;
+    burned: boolean;
+    burnedAt?: string;
+  } | null>(null);
+  const [creatingHandoff, setCreatingHandoff] = useState(false);
+  const [checkingHandoff, setCheckingHandoff] = useState(false);
+  const [handoffError, setHandoffError] = useState<string | null>(null);
+  const [handoffNotice, setHandoffNotice] = useState<string | null>(null);
   const jsonFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const prevClientIdRef = useRef<string | undefined>(selectedApp?.clientId);
@@ -129,6 +134,9 @@ export function LoginLabView({
       prevClientIdRef.current = selectedApp?.clientId;
       setSaveNotice(null);
       setSaveError(null);
+      setHandoffData(null);
+      setHandoffError(null);
+      setHandoffNotice(null);
     }
   }, [selectedApp?.clientId, selectedApp?.loginTheme]);
 
@@ -136,48 +144,112 @@ export function LoginLabView({
   const activeAppName = selectedApp?.name || 'wimotek/Oauth';
   const activeRedirectUri = selectedApp?.redirectUris?.[0] || 'https://app.example.com/auth/callback';
   const cleanIssuer = resolveEffectiveIssuerUrl(issuerUrl);
-  const issuerMismatch = getIssuerMismatchInfo(rawServerIssuerUrl || issuerUrl);
-  const effectiveIsNonLocalHttp = isNonLocalHttpUrl(cleanIssuer);
-  const serverNeedsHttpsSync = Boolean(
-    !issuerMismatch.hostMismatch &&
-      rawServerIssuerUrl &&
-      isNonLocalHttpUrl(rawServerIssuerUrl) &&
-      cleanIssuer.startsWith('https://')
-  );
-  const suggestedHttpsIssuer =
-    issuerMismatch.recommendedIssuer || cleanIssuer.replace(/^http:\/\//i, 'https://').replace(/\/+$/, '');
 
-  useEffect(() => {
-    setDraftIssuerUrl(cleanIssuer);
-  }, [cleanIssuer]);
+  function buildAdminRequestHeaders(withJson = false): Record<string, string> {
+    const h: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
+    if (withJson) h['Content-Type'] = 'application/json';
+    if (sessionToken && sessionToken !== 'cookie_session') {
+      h['Authorization'] = `Bearer ${sessionToken}`;
+    }
+    return h;
+  }
 
-  async function handleSubmitIssuerUrl(nextUrl: string, autoDetect = false) {
-    if (!onUpdateIssuerUrl) return;
-    const trimmed = nextUrl.trim().replace(/\/+$/, '');
-    if (!autoDetect && !trimmed) return;
-    setSavingIssuer(true);
-    setIssuerNotice(null);
+  async function handleGenerateOneTimeHandoff() {
+    setCreatingHandoff(true);
+    setHandoffError(null);
+    setHandoffNotice(null);
     try {
-      await onUpdateIssuerUrl(trimmed, autoDetect);
-      setEditingIssuer(false);
-      setIssuerNotice({
-        text: autoDetect
-          ? isZh
-            ? '已恢复自动跟随当前反代域名模式，AI 提示词、MCP 与 OIDC Discovery 将自动匹配当前访问地址。'
-            : 'Switched back to automatic reverse-proxy domain detection.'
-          : isZh
-            ? `对外 Issuer 地址已保存为 ${trimmed}，所有 AI 提示词、MCP 与 OIDC Discovery 已同步生效。`
-            : `Public Issuer URL saved as ${trimmed}. AI prompts, MCP, and OIDC Discovery are now in sync.`,
+      const res = await fetch(`/api/applications/${encodeURIComponent(activeClientId)}/ai-handoff-token`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: buildAdminRequestHeaders(true),
+        body: JSON.stringify({
+          locale,
+          ttlMinutes: 30,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.message || data.error || 'Failed to create temporary AI handoff link');
+      }
+      setHandoffData({
+        id: data.id,
+        prefix: data.prefix,
+        clientId: data.clientId,
+        handoffUrl: data.handoffUrl,
+        submitUrl: data.submitUrl,
+        aiInstruction: data.aiInstruction,
+        expiresAt: data.expiresAt,
+        expiresInMinutes: data.expiresInMinutes || 30,
+        burned: false,
       });
     } catch (err) {
-      setIssuerNotice({
-        text: err instanceof Error ? err.message : 'Failed to update Issuer URL',
-        isError: true,
-      });
+      setHandoffError(err instanceof Error ? err.message : 'Failed to create one-time AI link');
     } finally {
-      setSavingIssuer(false);
+      setCreatingHandoff(false);
     }
   }
+
+  async function handleRefreshHandoffStatus() {
+    if (!handoffData) return;
+    setCheckingHandoff(true);
+    setHandoffError(null);
+    try {
+      const res = await fetch(`/api/applications/${encodeURIComponent(activeClientId)}/ai-handoff-tokens`, {
+        credentials: 'same-origin',
+        headers: buildAdminRequestHeaders(false),
+      });
+      const data = await res.json();
+      if (res.ok && Array.isArray(data.tokens)) {
+        const found = data.tokens.find((t: any) => t.id === handoffData.id);
+        if (found && found.burned) {
+          setHandoffData((prev) => (prev ? { ...prev, burned: true, burnedAt: found.burnedAt } : prev));
+          const themeRes = await fetch(`/api/public/theme?client_id=${encodeURIComponent(activeClientId)}`, {
+            credentials: 'same-origin',
+          });
+          if (themeRes.ok) {
+            const themeJson = await themeRes.json();
+            if (themeJson?.theme) {
+              setDraftTheme(normalizeLoginTheme(themeJson.theme));
+            }
+          }
+          setHandoffNotice(
+            isZh
+              ? 'AI 已提交新样式并自动销毁该临时密钥，左侧实时预览已同步为最新主题。'
+              : 'AI submitted the new theme and burned this temporary token. The live preview has been updated.'
+          );
+        } else if (found && found.expired) {
+          setHandoffData((prev) => (prev ? { ...prev, burned: true } : prev));
+        }
+      }
+    } catch {
+      // ignore transient poll failures
+    } finally {
+      setCheckingHandoff(false);
+    }
+  }
+
+  async function handleRevokeHandoff() {
+    if (!handoffData) return;
+    setHandoffError(null);
+    try {
+      await fetch(
+        `/api/applications/${encodeURIComponent(activeClientId)}/ai-handoff-token/${encodeURIComponent(handoffData.id)}`,
+        {
+          method: 'DELETE',
+          credentials: 'same-origin',
+          headers: buildAdminRequestHeaders(false),
+        }
+      );
+      setHandoffData((prev) => (prev ? { ...prev, burned: true, burnedAt: new Date().toISOString() } : prev));
+      setHandoffNotice(isZh ? '临时链接已手动销毁，不可再读取或提交样式。' : 'Temporary link manually burned.');
+    } catch (err) {
+      setHandoffError(err instanceof Error ? err.message : 'Failed to revoke token');
+    }
+  }
+
+  const activeOneTimeSubmitUrl =
+    handoffData && handoffData.clientId === activeClientId && !handoffData.burned ? handoffData.submitUrl : undefined;
 
   const aiThemePrompt = useMemo(
     () =>
@@ -187,8 +259,10 @@ export function LoginLabView({
         appName: activeAppName,
         currentTheme: draftTheme,
         locale,
+        oneTimeSubmitUrl: activeOneTimeSubmitUrl,
+        oneTimeExpiresMinutes: handoffData?.expiresInMinutes || 30,
       }),
-    [cleanIssuer, activeClientId, activeAppName, draftTheme, locale]
+    [cleanIssuer, activeClientId, activeAppName, draftTheme, locale, activeOneTimeSubmitUrl, handoffData?.expiresInMinutes]
   );
 
   const aiIntegrationPrompt = useMemo(
@@ -201,22 +275,6 @@ export function LoginLabView({
         locale,
       }),
     [cleanIssuer, activeClientId, activeAppName, activeRedirectUri, locale]
-  );
-
-  const activeTokenDisplay = mintedTokenInMem && fillMintedToken ? mintedTokenInMem : '$WIMOTEK_ADMIN_TOKEN';
-
-  const curlSyncCommand = useMemo(
-    () =>
-      `curl -X PUT "${cleanIssuer}/api/applications/${activeClientId}/theme" \\\n` +
-      `  -H "Authorization: Bearer ${activeTokenDisplay}" \\\n` +
-      `  -H "Content-Type: application/json" \\\n` +
-      `  -d '${JSON.stringify(draftTheme, null, 2)}'`,
-    [cleanIssuer, activeClientId, draftTheme, activeTokenDisplay]
-  );
-
-  const mcpClientConfig = useMemo(
-    () => buildMcpClientConfigJson(`${cleanIssuer}/api/mcp`, activeTokenDisplay),
-    [cleanIssuer, activeTokenDisplay]
   );
 
   const hasCustomCanvasBg =
@@ -820,267 +878,164 @@ export function LoginLabView({
 
             {rightTab === 'ai_api' && (
               <div className="space-y-4 text-xs">
-                <div className="p-3.5 rounded-lg bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200/80 dark:border-indigo-900/60 space-y-1.5">
-                  <div className="font-semibold text-indigo-900 dark:text-indigo-200">
-                    {isZh ? '多网站独立样式适配原理（按 client_id 自动切换）' : 'How Per-Website Adaptation Works'}
-                  </div>
-                  <p className="text-indigo-800/90 dark:text-indigo-300/90 leading-relaxed">
-                    {isZh
-                      ? '每个业务网站对应一个独立 OAuth Client。用户从网站 A 跳转到 /oauth/authorize?client_id=site_a 时，wimotek/Oauth 自动渲染网站 A 的专属配色、Logo 与排版；调用方 AI 工具可直接调用下方 Theme API 自动同步样式。'
-                      : 'Each calling site gets its own client_id. When users hit /oauth/authorize?client_id=..., wimotek/Oauth loads that app’s saved theme automatically. AI coding agents can sync themes via the REST API below.'}
-                  </p>
-                </div>
-
-                {/* Public Issuer URL & Reverse Proxy HTTPS Calibration */}
-                <div className="border border-slate-200 dark:border-slate-800 rounded-lg p-3 space-y-2.5 bg-slate-50/70 dark:bg-[#0D1321]">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                        {isZh ? '当前提示词 / MCP / API 使用的对外地址 (Issuer)' : 'Public Issuer URL used in Prompts / MCP / API'}
-                        <span className="ml-1.5 text-[10.5px] font-normal">
-                          {issuerLocked
-                            ? isZh
-                              ? '· 手动锁定'
-                              : '· Pinned'
-                            : isZh
-                              ? '· 自动跟随反代域名'
-                              : '· Auto-detect'}
-                        </span>
-                      </div>
-                      <div className="font-mono text-[11.5px] font-semibold text-slate-900 dark:text-slate-100 break-all mt-0.5">
-                        {cleanIssuer}
-                      </div>
-                    </div>
-                    {onUpdateIssuerUrl && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setDraftIssuerUrl(cleanIssuer);
-                          setEditingIssuer((v) => !v);
-                        }}
-                        className="px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 shrink-0"
-                      >
-                        <Globe className="w-3 h-3" />
-                        <span>{isZh ? '修改对外域名' : 'Edit Issuer'}</span>
-                      </button>
-                    )}
-                  </div>
-
-                  {issuerMismatch.hostMismatch && onUpdateIssuerUrl && issuerMismatch.recommendedIssuer && (
-                    <div className="p-2.5 rounded-md bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px]">
-                      <div className="flex items-start gap-1.5 text-amber-900 dark:text-amber-200 leading-relaxed">
-                        <AlertCircle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-                        <span>
-                          {isZh
-                            ? `检测到服务端保存的域名 (${rawServerIssuerUrl || cleanIssuer}) 与当前浏览器访问域名 (${issuerMismatch.browserOrigin}) 不一致，常见于历史 config.json 旧域名或反代未透传 Host。点击右侧一键同步为当前访问地址。`
-                            : `Server Issuer (${rawServerIssuerUrl || cleanIssuer}) differs from your current browser origin (${issuerMismatch.browserOrigin}). Click to sync immediately.`}
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        disabled={savingIssuer}
-                        onClick={() => void handleSubmitIssuerUrl(issuerMismatch.recommendedIssuer)}
-                        className="px-2.5 py-1.5 rounded-md bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white font-medium whitespace-nowrap shrink-0"
-                      >
-                        {savingIssuer
-                          ? isZh
-                            ? '同步中...'
-                            : 'Syncing...'
-                          : isZh
-                            ? `同步为 ${issuerMismatch.recommendedIssuer}`
-                            : `Sync to ${issuerMismatch.recommendedIssuer}`}
-                      </button>
-                    </div>
-                  )}
-
-                  {serverNeedsHttpsSync && onUpdateIssuerUrl && (
-                    <div className="p-2.5 rounded-md bg-emerald-50/80 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/70 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px]">
-                      <div className="text-emerald-900 dark:text-emerald-200 leading-relaxed">
-                        {isZh
-                          ? `检测到通过 HTTPS 反代访问，下方提示词与接口已自动修正为 ${cleanIssuer}。建议同步写入服务端，使 /.well-known/openid-configuration 也返回 HTTPS。`
-                          : `HTTPS reverse proxy detected — prompts and endpoints below are auto-upgraded to ${cleanIssuer}. Persist this to the server so OIDC Discovery also returns HTTPS.`}
-                      </div>
-                      <button
-                        type="button"
-                        disabled={savingIssuer}
-                        onClick={() => void handleSubmitIssuerUrl(cleanIssuer)}
-                        className="px-2.5 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-medium whitespace-nowrap shrink-0"
-                      >
-                        {savingIssuer ? (isZh ? '同步中...' : 'Saving...') : isZh ? '同步写入服务端 HTTPS' : 'Save HTTPS to Server'}
-                      </button>
-                    </div>
-                  )}
-
-                  {!issuerMismatch.hostMismatch && effectiveIsNonLocalHttp && (
-                    <div className="p-2.5 rounded-md bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px]">
-                      <div className="flex items-start gap-1.5 text-amber-900 dark:text-amber-200 leading-relaxed">
-                        <AlertCircle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-                        <span>
-                          {isZh
-                            ? '当前对外地址为 HTTP（常见于反代转发到内部 HTTP 端口且未透传 X-Forwarded-Proto: https）。点击右侧一键切换为 HTTPS，避免 AI 提示词生成 http:// 地址。'
-                            : 'Public Issuer is currently HTTP (typical when a reverse proxy forwards to internal HTTP without X-Forwarded-Proto: https). Switch to HTTPS so AI prompts use https://.'}
-                        </span>
-                      </div>
-                      {onUpdateIssuerUrl && (
-                        <button
-                          type="button"
-                          disabled={savingIssuer}
-                          onClick={() => void handleSubmitIssuerUrl(suggestedHttpsIssuer)}
-                          className="px-2.5 py-1.5 rounded-md bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white font-medium whitespace-nowrap shrink-0"
-                        >
-                          {savingIssuer ? (isZh ? '切换中...' : 'Switching...') : isZh ? '一键切换为 HTTPS' : 'Switch to HTTPS'}
-                        </button>
-                      )}
-                    </div>
-                  )}
-
-                  {editingIssuer && onUpdateIssuerUrl && (
-                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-1.5 pt-1">
-                      <input
-                        type="url"
-                        value={draftIssuerUrl}
-                        onChange={(e) => setDraftIssuerUrl(e.target.value)}
-                        placeholder="https://auth.example.com"
-                        className="flex-1 min-h-[34px] px-2.5 py-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono text-[11.5px] text-slate-900 dark:text-slate-100"
-                      />
-                      <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
-                        <button
-                          type="button"
-                          disabled={savingIssuer || !draftIssuerUrl.trim()}
-                          onClick={() => void handleSubmitIssuerUrl(draftIssuerUrl)}
-                          className="min-h-[34px] px-3 py-1 rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-[11px] font-medium"
-                        >
-                          {savingIssuer ? (isZh ? '保存中...' : 'Saving...') : isZh ? '保存' : 'Save'}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={savingIssuer}
-                          onClick={() => void handleSubmitIssuerUrl('', true)}
-                          className="min-h-[34px] px-2.5 py-1 rounded-md border border-emerald-300 dark:border-emerald-700 bg-emerald-50/70 dark:bg-emerald-950/30 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 text-[11px] font-medium text-emerald-700 dark:text-emerald-300"
-                        >
-                          {isZh ? '恢复自动检测' : 'Auto-Detect'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setEditingIssuer(false)}
-                          className="min-h-[34px] px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300"
-                        >
-                          {isZh ? '取消' : 'Cancel'}
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  {issuerNotice && (
-                    <div
-                      className={`text-[11px] px-2.5 py-1.5 rounded-md border ${
-                        issuerNotice.isError
-                          ? 'bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-900/60 text-red-700 dark:text-red-400'
-                          : 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900/60 text-emerald-700 dark:text-emerald-400'
-                      }`}
-                    >
-                      {issuerNotice.text}
-                    </div>
-                  )}
-                </div>
-
-                <div className="border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
-                  <div className="px-3.5 py-2.5 bg-slate-50 dark:bg-[#0D1321] border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                <div className="border border-indigo-200/80 dark:border-indigo-900/70 rounded-lg overflow-hidden bg-indigo-50/30 dark:bg-indigo-950/15">
+                  <div className="px-3.5 py-2.5 bg-indigo-50/70 dark:bg-[#0F172A] border-b border-indigo-200/70 dark:border-indigo-900/60 flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-white">
-                      <KeyRound className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                      <Flame className="w-3.5 h-3.5 text-amber-500 shrink-0" />
                       <span>
-                        {isZh ? '$WIMOTEK_ADMIN_TOKEN & MCP 接入' : '$WIMOTEK_ADMIN_TOKEN & MCP Server'}
+                        {isZh ? '一次性 AI 对接与样式同步链接（用后即焚）' : 'One-Time AI Handoff Link (Burn-After-Use)'}
                       </span>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => setTokenModalOpen(true)}
-                      className="px-2.5 py-1 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-medium flex items-center gap-1 transition-colors"
-                    >
-                      <KeyRound className="w-3 h-3" />
-                      <span>{isZh ? '生成 / 管理 Admin Token' : 'Generate / Manage Token'}</span>
-                    </button>
+                    <span className="text-[11px] font-mono text-indigo-700 dark:text-indigo-300">
+                      {isZh ? `仅限 ${activeClientId} 样式` : `Theme-only: ${activeClientId}`}
+                    </span>
                   </div>
+
                   <div className="p-3 space-y-2.5">
                     <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
                       {isZh
-                        ? '点击右上角“生成 / 管理 Admin Token”签发长期 API 令牌（wmk_pat_...），也可随时在「安全策略 → Admin API Tokens」中管理或吊销。支持直接用于下方 curl 及 MCP 客户端。'
-                        : 'Click "Generate / Manage Token" to mint a long-lived personal admin token (wmk_pat_...), or manage/revoke tokens anytime under Security Policy. Works with both REST APIs and the built-in MCP Server.'}
+                        ? '生成单个临时链接发给 AI：AI 读取该链接即可获取全部提示词（含 5 项后台配置、在业务站后台创建方式 A/B 切换设置、新用户绑定/注册与解绑），并直接提交当前站点登录页样式（即使该站点已上锁也可修改）；提交成功后密钥立即销毁，无法访问其他应用或用户数据。'
+                        : 'Generate a single temporary link for your AI coding agent: reading it loads all prompts (5 admin settings, creating the Mode A/B switch in the integrated site’s admin backend, first-time bind/register & unlink) and lets the AI POST this site’s login theme once (even when the site is locked)—burning the key immediately on success.'}
                     </p>
-                    {mintedTokenInMem && (
-                      <label className="flex items-center gap-2 text-[11px] text-emerald-700 dark:text-emerald-400 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={fillMintedToken}
-                          onChange={(e) => setFillMintedToken(e.target.checked)}
-                          className="rounded border-slate-300 dark:border-slate-700"
-                        />
-                        <span>
-                          {isZh
-                            ? '在下方 MCP / curl 示例中自动填入本次新生成的 Token（仅存于当前页面内存）'
-                            : 'Populate newly generated token in MCP / curl snippets below (kept in memory only)'}
-                        </span>
-                      </label>
-                    )}
-                    <div className="flex items-center gap-1.5 font-mono text-[11px] text-slate-700 dark:text-slate-300 break-all pt-1">
-                      <Cpu className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
-                      <span>POST {cleanIssuer}/api/mcp</span>
-                    </div>
-                    <CollapsibleCodeBlock
-                      locale={locale}
-                      title="mcp.json"
-                      language="json"
-                      tone="dark"
-                      code={mcpClientConfig}
-                      actions={
-                        <button
-                          type="button"
-                          onClick={() => handleCopy('mcp_cfg', mcpClientConfig)}
-                          className="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-medium flex items-center gap-1 hover:bg-slate-50 dark:hover:bg-slate-800 shrink-0"
-                        >
-                          {copiedId === 'mcp_cfg' ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
-                          <span>{copiedId === 'mcp_cfg' ? (isZh ? '已复制' : 'Copied') : 'Copy mcp.json'}</span>
-                        </button>
-                      }
-                    />
-                  </div>
-                </div>
 
-                <div className="border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
-                  <div className="px-3.5 py-2.5 bg-slate-50 dark:bg-[#0D1321] border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
-                    <span className="font-semibold text-slate-900 dark:text-white">
-                      {isZh ? 'Theme REST API（供 AI / CI 自动同步）' : 'Theme REST API (AI / CI Sync)'}
-                    </span>
-                  </div>
-                  <div className="p-3 space-y-2">
-                    <div className="font-mono text-[11px] text-slate-600 dark:text-slate-300 space-y-1 break-all">
-                      <div>
-                        <span className="text-emerald-600 dark:text-emerald-400 font-semibold">GET</span>{' '}
-                        {cleanIssuer}/api/public/theme?client_id={activeClientId}
-                      </div>
-                      <div>
-                        <span className="text-indigo-600 dark:text-indigo-400 font-semibold">PUT</span>{' '}
-                        {cleanIssuer}/api/applications/{activeClientId}/theme
-                      </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={creatingHandoff}
+                        onClick={() => void handleGenerateOneTimeHandoff()}
+                        className="min-h-[34px] px-3 py-1.5 rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-[11.5px] font-medium inline-flex items-center gap-1.5 transition-colors"
+                      >
+                        <Link2 className="w-3.5 h-3.5" />
+                        <span>
+                          {creatingHandoff
+                            ? isZh
+                              ? '生成中...'
+                              : 'Generating...'
+                            : handoffData && !handoffData.burned
+                              ? isZh
+                                ? '重新生成一次性链接'
+                                : 'Regenerate One-Time Link'
+                              : isZh
+                                ? '生成用后即焚 AI 链接'
+                                : 'Generate Burn-After-Use Link'}
+                        </span>
+                      </button>
                     </div>
-                    <CollapsibleCodeBlock
-                      locale={locale}
-                      title={isZh ? 'curl 同步示例命令' : 'curl Sync Command'}
-                      language="bash"
-                      tone="dark"
-                      maxHeightClass="max-h-56 overflow-y-auto"
-                      code={curlSyncCommand}
-                      actions={
-                        <button
-                          type="button"
-                          onClick={() => handleCopy('curl', curlSyncCommand)}
-                          className="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-medium flex items-center gap-1 hover:bg-slate-50 dark:hover:bg-slate-800"
-                        >
-                          {copiedId === 'curl' ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
-                          <span>{copiedId === 'curl' ? (isZh ? '已复制' : 'Copied') : 'Copy curl'}</span>
-                        </button>
-                      }
-                    />
+
+                    {handoffError && (
+                      <div className="p-2 rounded-md bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/60 text-[11px] text-red-700 dark:text-red-400">
+                        {handoffError}
+                      </div>
+                    )}
+
+                    {handoffNotice && (
+                      <div className="p-2 rounded-md bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/60 text-[11px] text-emerald-700 dark:text-emerald-300">
+                        {handoffNotice}
+                      </div>
+                    )}
+
+                    {handoffData && handoffData.clientId === activeClientId && (
+                      <div className="p-2.5 rounded-lg bg-white dark:bg-[#0B0F19] border border-slate-200 dark:border-slate-800 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                          <span
+                            className={`font-medium inline-flex items-center gap-1 ${
+                              handoffData.burned
+                                ? 'text-slate-500 dark:text-slate-400'
+                                : 'text-emerald-700 dark:text-emerald-400'
+                            }`}
+                          >
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full ${
+                                handoffData.burned ? 'bg-slate-400' : 'bg-emerald-500'
+                              }`}
+                            />
+                            {handoffData.burned
+                              ? isZh
+                                ? '已提交样式并销毁（失效）'
+                                : 'Burned (No Longer Valid)'
+                              : isZh
+                                ? `有效中（${handoffData.expiresInMinutes} 分钟 · 提交后即焚）`
+                                : `Active (${handoffData.expiresInMinutes}m · Burns on Submit)`}
+                          </span>
+
+                          <div className="flex items-center gap-1.5">
+                            {!handoffData.burned && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={checkingHandoff}
+                                  onClick={() => void handleRefreshHandoffStatus()}
+                                  className="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] text-slate-700 dark:text-slate-300 inline-flex items-center gap-1"
+                                >
+                                  <RefreshCw className={`w-3 h-3 ${checkingHandoff ? 'animate-spin' : ''}`} />
+                                  <span>{isZh ? '刷新状态' : 'Check Status'}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleRevokeHandoff()}
+                                  className="px-2 py-1 rounded border border-red-200 dark:border-red-900/60 bg-red-50/70 dark:bg-red-950/30 hover:bg-red-100 dark:hover:bg-red-900/40 text-[11px] text-red-700 dark:text-red-400 inline-flex items-center gap-1"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                  <span>{isZh ? '立即销毁' : 'Burn Now'}</span>
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            readOnly
+                            value={handoffData.handoffUrl}
+                            className="flex-1 min-w-0 px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 font-mono text-[11px] text-slate-800 dark:text-slate-200"
+                          />
+                          <button
+                            type="button"
+                            disabled={handoffData.burned}
+                            onClick={() => handleCopy('handoff_url', handoffData.handoffUrl)}
+                            className="px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 text-[11px] font-medium inline-flex items-center gap-1 shrink-0"
+                          >
+                            {copiedId === 'handoff_url' ? (
+                              <Check className="w-3 h-3 text-emerald-600" />
+                            ) : (
+                              <Copy className="w-3 h-3" />
+                            )}
+                            <span>{copiedId === 'handoff_url' ? (isZh ? '已复制' : 'Copied') : isZh ? '复制链接' : 'Copy URL'}</span>
+                          </button>
+                        </div>
+
+                        {!handoffData.burned && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                              {isZh
+                                ? '把下方一句话指令直接粘贴给 AI 即可自动读取全部提示词并提交样式：'
+                                : 'Paste this one-line instruction to your AI agent to fetch all prompts and submit the theme:'}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleCopy('handoff_instruction', handoffData.aiInstruction)}
+                              className="px-2.5 py-1 rounded-md bg-slate-900 dark:bg-slate-100 hover:bg-slate-800 dark:hover:bg-slate-200 text-white dark:text-slate-900 text-[11px] font-medium inline-flex items-center gap-1 shrink-0"
+                            >
+                              {copiedId === 'handoff_instruction' ? (
+                                <Check className="w-3 h-3" />
+                              ) : (
+                                <Sparkles className="w-3 h-3" />
+                              )}
+                              <span>
+                                {copiedId === 'handoff_instruction'
+                                  ? isZh
+                                    ? '已复制 AI 指令'
+                                    : 'Copied Instruction'
+                                  : isZh
+                                    ? '复制发给 AI 的一句话指令'
+                                    : 'Copy AI Instruction'}
+                              </span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -1208,18 +1163,6 @@ export function LoginLabView({
           </div>
         </section>
       </div>
-
-      <AdminTokenManagerModal
-        open={tokenModalOpen}
-        onClose={() => setTokenModalOpen(false)}
-        locale={locale}
-        sessionToken={sessionToken}
-        issuerUrl={cleanIssuer}
-        onTokenCreated={(plain) => {
-          setMintedTokenInMem(plain);
-          setFillMintedToken(true);
-        }}
-      />
 
       {jsonModalOpen && (
         <div

@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"regexp"
 	"strings"
 	"sync"
@@ -231,8 +232,10 @@ type appServer struct {
 
 	policy       authPolicyConfig
 	backupCfg    backupSettings
-	adminTokens  []adminApiToken
-	apps         []oauthApplication
+	adminTokens     []adminApiToken
+	aiHandoffTokens []aiHandoffToken
+	aiHandoffRate   map[string]aiRateBucket
+	apps            []oauthApplication
 	connectors   []storedConnector
 	users        []identityUser
 	passkeys     []storedPasskey
@@ -287,8 +290,10 @@ func NewRouter(cfgMgr *config.Manager, keys *crypto.KeyManager, certSources ...s
 		deviceByUser: make(map[string]string),
 		totpPending:  make(map[string]totpRecord),
 		totpEnrolled: make(map[string]totpRecord),
-		loginFails:   make(map[string]int),
-		lockUntil:    make(map[string]time.Time),
+		loginFails:      make(map[string]int),
+		lockUntil:       make(map[string]time.Time),
+		aiHandoffTokens: make([]aiHandoffToken, 0),
+		aiHandoffRate:   make(map[string]aiRateBucket),
 	}
 	s.connectors = s.defaultBuiltinConnectorsLocked()
 
@@ -361,6 +366,9 @@ func NewRouter(cfgMgr *config.Manager, keys *crypto.KeyManager, certSources ...s
 	// Authentication & Passkey Flows
 	mux.HandleFunc("POST /api/auth/login", s.handlePasswordLogin)
 	mux.HandleFunc("POST /api/auth/logout", s.handleAdminLogout)
+	mux.HandleFunc("GET /api/auth/social/pending", s.handleSocialPending)
+	mux.HandleFunc("POST /api/auth/social/bind", s.handleSocialBind)
+	mux.HandleFunc("POST /api/auth/social/register", s.handleSocialRegister)
 	mux.HandleFunc("POST /api/auth/email-otp/send", s.handleSendEmailOTP)
 	mux.HandleFunc("POST /api/auth/email-otp/verify", s.handleVerifyEmailOTP)
 	mux.HandleFunc("POST /api/auth/passkey/challenge", s.handlePasskeyChallenge)
@@ -392,7 +400,13 @@ func NewRouter(cfgMgr *config.Manager, keys *crypto.KeyManager, certSources ...s
 	mux.HandleFunc("POST /api/applications/{id}/reset-secret", s.requireAdmin(s.handleResetAppSecret))
 	mux.HandleFunc("DELETE /api/applications/{id}", s.requireAdmin(s.handleDeleteApp))
 	mux.HandleFunc("GET /api/applications/{clientId}/theme", s.requireAdmin(s.handleGetAppTheme))
-	mux.HandleFunc("PUT /api/applications/{clientId}/theme", s.requireAdmin(s.handleUpdateAppTheme))
+	mux.HandleFunc("PUT /api/applications/{clientId}/theme", s.handleUpdateAppThemeAuth)
+	mux.HandleFunc("POST /api/applications/{clientId}/ai-handoff-token", s.requireAdmin(s.handleCreateAIHandoffToken))
+	mux.HandleFunc("GET /api/applications/{clientId}/ai-handoff-tokens", s.requireAdmin(s.handleListAIHandoffTokens))
+	mux.HandleFunc("DELETE /api/applications/{clientId}/ai-handoff-token/{id}", s.requireAdmin(s.handleRevokeAIHandoffToken))
+	mux.HandleFunc("GET /api/ai/handoff/{token}", s.handleGetAIHandoffDoc)
+	mux.HandleFunc("POST /api/ai/handoff/{token}/theme", s.handleSubmitAIHandoffTheme)
+	mux.HandleFunc("PUT /api/ai/handoff/{token}/theme", s.handleSubmitAIHandoffTheme)
 
 	// Social Connectors CRUD + Reorder + OIDC Auto-Discovery + Microsoft Graph Auto-Provisioning
 	mux.HandleFunc("GET /api/connectors/public", s.handlePublicConnectors)
@@ -436,28 +450,32 @@ func NewRouter(cfgMgr *config.Manager, keys *crypto.KeyManager, certSources ...s
 	mux.HandleFunc("GET /api/mcp", s.requireAdmin(s.handleMCPInfo))
 	mux.HandleFunc("POST /api/mcp", s.requireAdmin(s.handleMCPRequest))
 
-	// Embedded React SPA with clean index.html fallback
+	// Embedded React SPA with pre-compressed immutable assets & zero-round-trip HTML bootstrap
 	subFS, err := fs.Sub(web.DistFS, "dist")
 	if err == nil {
-		fileServer := http.FileServer(http.FS(subFS))
+		assetCache := newStaticAssetCache(subFS)
 		indexBytes, _ := fs.ReadFile(subFS, "index.html")
-		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-			clean := strings.TrimPrefix(r.URL.Path, "/")
-			if clean == "" {
-				w.Header().Set("Content-Type", "text/html; charset=utf-8")
-				_, _ = w.Write(indexBytes)
-				return
-			}
-			if _, statErr := fs.Stat(subFS, clean); statErr == nil {
-				fileServer.ServeHTTP(w, r)
-				return
-			}
+		serveBootHTML := func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			_, _ = w.Write(indexBytes)
+			w.Header().Set("Cache-Control", "no-store, private")
+			_, _ = w.Write(injectBootScript(indexBytes, s.buildPublicBootPayload(r)))
+		}
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			clean := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+			if clean == "" || clean == "." || clean == "index.html" {
+				serveBootHTML(w, r)
+				return
+			}
+			if info, statErr := fs.Stat(subFS, clean); statErr == nil && !info.IsDir() {
+				if assetCache.serve(w, r, clean) {
+					return
+				}
+			}
+			serveBootHTML(w, r)
 		})
 	}
 
-	wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	wrapped := gzipMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if rec := recover(); rec != nil {
 				log.Printf("[PANIC] %s %s: %v", r.Method, r.URL.Path, rec)
@@ -468,7 +486,7 @@ func NewRouter(cfgMgr *config.Manager, keys *crypto.KeyManager, certSources ...s
 			}
 		}()
 		mux.ServeHTTP(w, r)
-	})
+	}))
 
 	return wrapped, cleanup, nil
 }
@@ -1309,14 +1327,7 @@ func (s *appServer) handleLogout(w http.ResponseWriter, r *http.Request) {
 // ============================================================================
 
 func (s *appServer) handleSetupStatus(w http.ResponseWriter, r *http.Request) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	writeJSON(w, http.StatusOK, map[string]any{
-		"config":     s.buildConfigPayloadLocked(r),
-		"connectors": s.serializeConnectorsLocked(),
-		"authPolicy": s.policy,
-		"cacheStats": s.cacheStatsLocked(),
-	})
+	writeJSON(w, http.StatusOK, s.buildPublicBootPayload(r))
 }
 
 func (s *appServer) handleTestDB(w http.ResponseWriter, r *http.Request) {

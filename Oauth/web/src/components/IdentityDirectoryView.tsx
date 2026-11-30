@@ -1082,32 +1082,49 @@ export function IdentityDirectoryView({
                       </td>
 
                       <td className="py-3.5 px-4 align-top">
-                        <div className="space-y-1 text-slate-700 dark:text-slate-300">
-                          {u.identities.length === 0 ? (
-                            <span className="text-slate-400">—</span>
-                          ) : (
-                            u.identities.map((ident) => (
-                              <div key={ident.id} className="flex items-center gap-1.5">
-                                <span className="font-medium">{ident.providerLabel}</span>
-                                <span className="text-slate-400">·</span>
-                                <code className="font-mono text-[11px] text-slate-500 truncate max-w-[140px]">
-                                  {ident.providerSub}
-                                </code>
-                                {u.identities.length > 1 && (
-                                  <button
-                                    type="button"
-                                    title={isZh ? '解除绑定' : 'Unlink identity'}
-                                    aria-label={`Unlink ${ident.providerLabel} from ${u.email}`}
-                                    onClick={() => void handleUnlink(u, ident.id, ident.providerLabel)}
-                                    className="p-0.5 text-slate-400 hover:text-red-600 transition-colors"
-                                  >
-                                    <Unlink className="w-3 h-3" />
-                                  </button>
-                                )}
-                              </div>
-                            ))
-                          )}
-                        </div>
+                        {(() => {
+                          const canUnlink =
+                            u.identities.length > 1 ||
+                            u.passwordAlgo !== 'none' ||
+                            u.passkeyCount > 0 ||
+                            eff.emailOtp;
+                          return (
+                            <div className="space-y-1.5 text-slate-700 dark:text-slate-300">
+                              {u.identities.length === 0 ? (
+                                <span className="text-slate-400">—</span>
+                              ) : (
+                                u.identities.map((ident) => (
+                                  <div key={ident.id} className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="font-medium">{ident.providerLabel}</span>
+                                    <span className="text-slate-400">·</span>
+                                    <code className="font-mono text-[11px] text-slate-500 truncate max-w-[140px]">
+                                      {ident.providerSub}
+                                    </code>
+                                    <button
+                                      type="button"
+                                      disabled={!canUnlink}
+                                      title={
+                                        canUnlink
+                                          ? isZh
+                                            ? '解除该社交账号绑定'
+                                            : 'Unlink social identity'
+                                          : isZh
+                                            ? '无法解绑唯一登录方式，请先设置本地密码或开启 Passkey/邮箱验证码'
+                                            : 'Cannot unlink the only remaining sign-in method'
+                                      }
+                                      aria-label={`Unlink ${ident.providerLabel} from ${u.email}`}
+                                      onClick={() => void handleUnlink(u, ident.id, ident.providerLabel)}
+                                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700 text-[11px] font-medium text-slate-500 hover:border-red-300 dark:hover:border-red-800 hover:bg-red-50 dark:hover:bg-red-950/30 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                                    >
+                                      <Unlink className="w-3 h-3" />
+                                      <span>{isZh ? '解绑' : 'Unlink'}</span>
+                                    </button>
+                                  </div>
+                                ))
+                              )}
+                            </div>
+                          );
+                        })()}
                       </td>
 
                       <td className="py-3 px-4 align-top">
@@ -2081,6 +2098,72 @@ export function IdentityDirectoryView({
                         </div>
                       );
                     })}
+                  </div>
+
+                  {/* Linked Social Identities (Admin Unlink) */}
+                  <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+                    <div className="px-4 py-2.5 bg-slate-50 dark:bg-slate-900/60 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                        {isZh
+                          ? `已绑定第三方社交账号 (${factorUser.identities.length})`
+                          : `Linked Social Identities (${factorUser.identities.length})`}
+                      </span>
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {isZh ? '解绑后对方再次登录将重新提示绑定或注册' : 'Unlinked users will be prompted to bind or register again'}
+                      </span>
+                    </div>
+                    {factorUser.identities.length === 0 ? (
+                      <div className="px-4 py-3 text-xs text-slate-500 dark:text-slate-400">
+                        {isZh ? '该账号当前未绑定任何第三方社交账号。' : 'No external social identities linked to this account.'}
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {factorUser.identities.map((ident) => {
+                          const factorEff = resolveEffectiveMethods(factorUser, authPolicy, hasEnabledSocial);
+                          const canUnlinkFactor =
+                            factorUser.identities.length > 1 ||
+                            factorUser.passwordAlgo !== 'none' ||
+                            factorUser.passkeyCount > 0 ||
+                            factorEff.emailOtp;
+                          return (
+                            <div
+                              key={ident.id}
+                              className="px-4 py-3 flex items-center justify-between gap-3 text-xs bg-white dark:bg-[#111827]"
+                            >
+                              <div className="min-w-0">
+                                <div className="font-medium text-slate-900 dark:text-white flex items-center gap-2">
+                                  <span>{ident.providerLabel}</span>
+                                  <code className="font-mono text-[11px] text-slate-500 truncate">
+                                    {ident.providerSub}
+                                  </code>
+                                </div>
+                                <div className="text-[11px] text-slate-500 font-mono truncate">
+                                  {ident.email || factorUser.email}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={!canUnlinkFactor}
+                                title={
+                                  canUnlinkFactor
+                                    ? isZh
+                                      ? '解除绑定'
+                                      : 'Unlink'
+                                    : isZh
+                                      ? '无法解绑唯一登录方式，请先设置本地密码或开启邮箱验证码/Passkey'
+                                      : 'Cannot unlink the only remaining sign-in method'
+                                }
+                                onClick={() => void handleUnlink(factorUser, ident.id, ident.providerLabel)}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-red-200 dark:border-red-900/60 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-40 disabled:cursor-not-allowed font-medium whitespace-nowrap shrink-0 transition-colors"
+                              >
+                                <Unlink className="w-3.5 h-3.5" />
+                                <span>{isZh ? '解除绑定' : 'Unlink'}</span>
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex items-center justify-end gap-2 pt-2">

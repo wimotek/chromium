@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import {
   LayoutDashboard,
   AppWindow,
@@ -35,15 +35,83 @@ import { SUPPORTED_LOCALES, TRANSLATIONS, detectBrowserLocale, reorderConnectors
 import { DEFAULT_LOGIN_THEME, normalizeLoginTheme, resolveEffectiveIssuerUrl } from './lib/loginTheme';
 import { registerBrowserPasskey } from './lib/webauthn';
 import { BrandMark } from './components/ProviderIcons';
-import { SetupWizard } from './components/SetupWizard';
 import { HostedLoginCard } from './components/HostedLoginCard';
-import { OverviewView } from './components/OverviewView';
-import { ApplicationsView } from './components/ApplicationsView';
-import { ConnectorsView } from './components/ConnectorsView';
-import { IdentityDirectoryView } from './components/IdentityDirectoryView';
-import { SecurityPolicyView } from './components/SecurityPolicyView';
-import { LoginLabView } from './components/LoginLabView';
-import { SdkDocsView } from './components/SdkDocsView';
+
+const SetupWizard = lazy(() => import('./components/SetupWizard').then((m) => ({ default: m.SetupWizard })));
+const SocialOnboardingCard = lazy(() =>
+  import('./components/SocialOnboardingCard').then((m) => ({ default: m.SocialOnboardingCard }))
+);
+const OverviewView = lazy(() => import('./components/OverviewView').then((m) => ({ default: m.OverviewView })));
+const ApplicationsView = lazy(() =>
+  import('./components/ApplicationsView').then((m) => ({ default: m.ApplicationsView }))
+);
+const ConnectorsView = lazy(() =>
+  import('./components/ConnectorsView').then((m) => ({ default: m.ConnectorsView }))
+);
+const IdentityDirectoryView = lazy(() =>
+  import('./components/IdentityDirectoryView').then((m) => ({ default: m.IdentityDirectoryView }))
+);
+const SecurityPolicyView = lazy(() =>
+  import('./components/SecurityPolicyView').then((m) => ({ default: m.SecurityPolicyView }))
+);
+const LoginLabView = lazy(() => import('./components/LoginLabView').then((m) => ({ default: m.LoginLabView })));
+const SdkDocsView = lazy(() => import('./components/SdkDocsView').then((m) => ({ default: m.SdkDocsView })));
+
+interface PublicBootPayload {
+  config?: SystemConfig;
+  connectors?: SocialConnector[];
+  authPolicy?: AuthPolicyConfig;
+  cacheStats?: { mode: string; redisKeys: number; sqlFallbackKeys: number };
+  theme?: LoginThemeConfig;
+  hasSession?: boolean;
+  initialized?: boolean;
+  db_driver?: string;
+  db_dsn?: string;
+  redis_enabled?: boolean;
+  redis_addr?: string;
+  issuer_url?: string;
+  admin_email?: string;
+  tls_cert_source?: string;
+}
+
+declare global {
+  interface Window {
+    __WIMOTEK_BOOT__?: PublicBootPayload;
+  }
+}
+
+function normalizeBootConfig(data: PublicBootPayload): SystemConfig {
+  return (
+    data.config ?? {
+      initialized: Boolean(data.initialized),
+      dbDriver: data.db_driver === 'mysql' ? 'mysql' : 'sqlite3',
+      dbDsn: data.db_dsn || '/data/wimotek_oauth.db',
+      sqliteWalEnabled: true,
+      sqliteBusyTimeoutMs: 5000,
+      sqliteMaxWriteConns: 1,
+      redisEnabled: Boolean(data.redis_enabled),
+      redisAddr: data.redis_addr || '',
+      redisSimulatedDown: false,
+      activeCacheMode: data.redis_enabled ? 'redis' : 'sql_fallback',
+      issuerUrl: data.issuer_url || (typeof window !== 'undefined' ? window.location.origin : ''),
+      adminEmail: data.admin_email || '',
+      tlsSource: data.tls_cert_source || '/data/certs/selfsigned.crt',
+    }
+  );
+}
+
+function readWindowBoot(): PublicBootPayload | null {
+  if (typeof window === 'undefined') return null;
+  return window.__WIMOTEK_BOOT__ || null;
+}
+
+function ViewLoadingFallback() {
+  return (
+    <div className="min-h-[240px] flex items-center justify-center">
+      <div className="w-5 h-5 rounded-full border-2 border-indigo-600/30 border-t-indigo-600 animate-spin" />
+    </div>
+  );
+}
 
 type ConsoleTab = 'overview' | 'applications' | 'connectors' | 'users' | 'security' | 'login_lab' | 'sdks';
 
@@ -66,9 +134,15 @@ export default function App() {
   );
   const [darkMode, setDarkMode] = useState<boolean>(false);
 
-  const [bootLoading, setBootLoading] = useState(true);
+  const initialBoot = readWindowBoot();
+  const initialConfig = initialBoot ? normalizeBootConfig(initialBoot) : null;
+  const initialParams =
+    typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : new URLSearchParams();
+  const initialClientId = (initialParams.get('client_id') || '').trim();
+
+  const [bootLoading, setBootLoading] = useState(!initialBoot);
   const [bootError, setBootError] = useState<string | null>(null);
-  const [config, setConfig] = useState<SystemConfig | null>(null);
+  const [config, setConfig] = useState<SystemConfig | null>(initialConfig);
   const [sessionToken, setSessionToken] = useState<string | null>(null);
   const [user, setUser] = useState<AuthUser | null>(null);
 
@@ -76,8 +150,12 @@ export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [applications, setApplications] = useState<OAuthApplication[]>([]);
-  const [connectors, setConnectors] = useState<SocialConnector[]>([]);
-  const [authPolicy, setAuthPolicy] = useState<AuthPolicyConfig>(DEFAULT_AUTH_POLICY);
+  const [connectors, setConnectors] = useState<SocialConnector[]>(() =>
+    Array.isArray(initialBoot?.connectors) ? initialBoot.connectors : []
+  );
+  const [authPolicy, setAuthPolicy] = useState<AuthPolicyConfig>(
+    () => initialBoot?.authPolicy || DEFAULT_AUTH_POLICY
+  );
   const [identityUsers, setIdentityUsers] = useState<IdentityUser[]>([]);
   const [passkeys, setPasskeys] = useState<PasskeyCredential[]>([]);
   const [webhooks, setWebhooks] = useState<WebhookSubscription[]>([]);
@@ -85,11 +163,24 @@ export default function App() {
   const [counts, setCounts] = useState({ applications: 0, enabledConnectors: 0, totalConnectors: 0 });
   const [jwksKid, setJwksKid] = useState('');
   const [signingKeyStatus, setSigningKeyStatus] = useState<SigningKeyStatus | null>(null);
-  const [cacheStats, setCacheStats] = useState({ mode: 'redis', redisKeys: 0, sqlFallbackKeys: 0 });
-  const [selectedLabClientId, setSelectedLabClientId] = useState('wimotek_erp_portal');
-  const [portalTheme, setPortalTheme] = useState<LoginThemeConfig>(DEFAULT_LOGIN_THEME);
+  const [cacheStats, setCacheStats] = useState(
+    () =>
+      initialBoot?.cacheStats || {
+        mode: initialConfig?.activeCacheMode || 'redis',
+        redisKeys: 0,
+        sqlFallbackKeys: 0,
+      }
+  );
+  const [selectedLabClientId, setSelectedLabClientId] = useState(initialClientId || 'wimotek_erp_portal');
+  const [portalTheme, setPortalTheme] = useState<LoginThemeConfig>(() =>
+    initialBoot?.theme ? normalizeLoginTheme(initialBoot.theme) : DEFAULT_LOGIN_THEME
+  );
   const [latestTrace, setLatestTrace] = useState<OidcFlowTrace | null>(null);
-  const [authError, setAuthError] = useState<string | null>(null);
+  const [authError, setAuthError] = useState<string | null>(() => (initialParams.get('auth_error') || '').trim() || null);
+  const [socialNotice, setSocialNotice] = useState<string | null>(null);
+  const [pendingSocialToken, setPendingSocialToken] = useState<string | null>(
+    () => (initialParams.get('social_pending') || '').trim() || null
+  );
   const [busyAuthProvider, setBusyAuthProvider] = useState<string | null>(null);
 
   const t = TRANSLATIONS[locale];
@@ -200,65 +291,57 @@ export default function App() {
     }
   }, []);
 
-  // Initial boot: inspect setup status from Go backend
+  // Initial boot: use server-injected window.__WIMOTEK_BOOT__ for 0ms hosted login render,
+  // falling back to a single combined /api/setup/status?client_id=... request if needed.
   useEffect(() => {
     let mounted = true;
     async function boot() {
       try {
         setBootError(null);
-        const res = await fetch('/api/setup/status', { cache: 'no-store' });
-        if (!res.ok) {
-          throw new Error(`Setup status returned HTTP ${res.status}`);
+        const params = new URLSearchParams(window.location.search);
+        const queryClientId = (params.get('client_id') || '').trim();
+        const callbackAuthError = (params.get('auth_error') || '').trim();
+        const callbackSocialPending = (params.get('social_pending') || '').trim();
+        if (callbackAuthError || callbackSocialPending) {
+          if (callbackAuthError) setAuthError(callbackAuthError);
+          if (callbackSocialPending) setPendingSocialToken(callbackSocialPending);
+          params.delete('auth_error');
+          params.delete('social_pending');
+          const nextSearch = params.toString();
+          window.history.replaceState(
+            {},
+            '',
+            `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`
+          );
         }
-        const data = await res.json();
-        if (!mounted) return;
 
-        const normalizedConfig: SystemConfig = data.config ?? {
-          initialized: Boolean(data.initialized),
-          dbDriver: data.db_driver === 'mysql' ? 'mysql' : 'sqlite3',
-          dbDsn: data.db_dsn || '/data/wimotek_oauth.db',
-          sqliteWalEnabled: true,
-          sqliteBusyTimeoutMs: 5000,
-          sqliteMaxWriteConns: 1,
-          redisEnabled: Boolean(data.redis_enabled),
-          redisAddr: data.redis_addr || '',
-          redisSimulatedDown: false,
-          activeCacheMode: data.redis_enabled ? 'redis' : 'sql_fallback',
-          issuerUrl: data.issuer_url || window.location.origin,
-          adminEmail: data.admin_email || '',
-          tlsSource: data.tls_cert_source || '/data/certs/selfsigned.crt',
-        };
+        let data = readWindowBoot();
+        if (!data) {
+          const statusUrl = `/api/setup/status${queryClientId ? `?client_id=${encodeURIComponent(queryClientId)}` : ''}`;
+          const res = await fetch(statusUrl, { cache: 'no-store' });
+          if (!res.ok) {
+            throw new Error(`Setup status returned HTTP ${res.status}`);
+          }
+          data = (await res.json()) as PublicBootPayload;
+          if (!mounted) return;
+        }
 
+        const normalizedConfig = normalizeBootConfig(data);
         setConfig(normalizedConfig);
         setConnectors(Array.isArray(data.connectors) ? data.connectors : []);
         if (data.authPolicy) setAuthPolicy(data.authPolicy);
         setCacheStats(data.cacheStats || { mode: normalizedConfig.activeCacheMode, redisKeys: 0, sqlFallbackKeys: 0 });
-
-        const params = new URLSearchParams(window.location.search);
-        const queryClientId = (params.get('client_id') || '').trim();
         if (queryClientId) {
           setSelectedLabClientId(queryClientId);
         }
-        const callbackAuthError = (params.get('auth_error') || '').trim();
-        if (callbackAuthError) {
-          setAuthError(callbackAuthError);
-          params.delete('auth_error');
-          const nextSearch = params.toString();
-          window.history.replaceState({}, '', `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`);
+        if (data.theme) {
+          setPortalTheme(normalizeLoginTheme(data.theme));
         }
-        try {
-          const themeRes = await fetch(
-            `/api/public/theme${queryClientId ? `?client_id=${encodeURIComponent(queryClientId)}` : ''}`
-          );
-          if (themeRes.ok && mounted) {
-            const themeData = await themeRes.json();
-            if (themeData.theme) setPortalTheme(normalizeLoginTheme(themeData.theme));
-          }
-        } catch {
-          // keep default login theme if public theme lookup fails
-        }
-        if (normalizedConfig.initialized) {
-          // Restore active HttpOnly admin session across browser refreshes
+
+        // Unblock hosted login page render immediately; only check /api/auth/me when a session cookie exists.
+        if (mounted) setBootLoading(false);
+
+        if (normalizedConfig.initialized && !callbackSocialPending && data.hasSession !== false) {
           try {
             const meRes = await fetch('/api/auth/me', {
               credentials: 'include',
@@ -280,9 +363,8 @@ export default function App() {
       } catch (err) {
         if (mounted) {
           setBootError(err instanceof Error ? err.message : 'Unable to reach wimotek/Oauth backend API');
+          setBootLoading(false);
         }
-      } finally {
-        if (mounted) setBootLoading(false);
       }
     }
     boot();
@@ -349,23 +431,68 @@ export default function App() {
 
   async function handleSignOut() {
     try {
+      const headers: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
+      if (sessionToken && sessionToken !== 'cookie_session') {
+        headers.Authorization = `Bearer ${sessionToken}`;
+      }
       await fetch('/api/auth/logout', {
         method: 'POST',
         credentials: 'include',
-        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        headers,
       });
     } catch {
       // ignore logout network errors
     }
+    setMobileMenuOpen(false);
+    setPendingSocialToken(null);
+    setSocialNotice(null);
+    setAuthError(null);
     setSessionToken(null);
     setUser(null);
   }
 
   async function handleSocialSignIn(provider: string) {
     setAuthError(null);
+    setSocialNotice(null);
     setBusyAuthProvider(provider);
     const qs = selectedLabClientId ? `?client_id=${encodeURIComponent(selectedLabClientId)}` : '';
     window.location.assign(`/oauth/social/${encodeURIComponent(provider)}/start${qs}`);
+  }
+
+  async function handleSocialOnboardingCompleted(result: {
+    action: 'bound_existing_account' | 'registered_new_account';
+    user: AuthUser;
+    sessionToken: string;
+    redirectTo?: string;
+  }) {
+    setPendingSocialToken(null);
+    setAuthError(null);
+    if (
+      result.redirectTo &&
+      result.redirectTo.startsWith('/') &&
+      !result.redirectTo.startsWith('//') &&
+      result.redirectTo !== '/'
+    ) {
+      window.location.assign(result.redirectTo);
+      return;
+    }
+    if (result.user.role === 'super_admin') {
+      setSocialNotice(null);
+      setUser(result.user);
+      setSessionToken(result.sessionToken);
+      await fetchProtectedData(result.sessionToken);
+      return;
+    }
+    const isZh = locale === 'zh-CN' || locale === 'zh-TW';
+    setSocialNotice(
+      result.action === 'bound_existing_account'
+        ? isZh
+          ? `已成功将社交账号绑定到本地账号 ${result.user.email}。普通成员账号已登录应用会话（管理控制台仅限超级管理员进入，管理员可在「用户目录」中查看或解绑该社交账号）。`
+          : `Successfully bound social identity to ${result.user.email}. Member session is active (only super_admin enters the Admin Console; admins can view or unlink this identity in Users).`
+        : isZh
+          ? `已成功注册并创建新账号 ${result.user.email}（普通成员），并自动完成社交绑定。管理员登录后可在「用户目录」中查看或随时解绑。`
+          : `New member account ${result.user.email} created and linked with your social identity. Admins can inspect or unlink it in the Users directory.`
+    );
   }
 
   async function handleSimulateCacheFailover(simulatedDown: boolean) {
@@ -970,14 +1097,16 @@ export default function App() {
   // Screen 1: First-Run Setup Wizard
   if (!config.initialized) {
     return (
-      <SetupWizard
-        locale={locale}
-        onLocaleChange={setLocale}
-        darkMode={darkMode}
-        onToggleDark={() => setDarkMode((v) => !v)}
-        initialConfig={config}
-        onComplete={handleCompleteSetup}
-      />
+      <Suspense fallback={<ViewLoadingFallback />}>
+        <SetupWizard
+          locale={locale}
+          onLocaleChange={setLocale}
+          darkMode={darkMode}
+          onToggleDark={() => setDarkMode((v) => !v)}
+          initialConfig={config}
+          onComplete={handleCompleteSetup}
+        />
+      </Suspense>
     );
   }
 
@@ -1021,19 +1150,38 @@ export default function App() {
           </div>
         </header>
 
-        <main className="flex-1 flex items-center justify-center px-4 py-12">
-          <HostedLoginCard
-            locale={locale}
-            connectors={connectors}
-            authPolicy={authPolicy}
-            theme={portalTheme}
-            clientId={selectedLabClientId}
-            onPasswordSignIn={handlePasswordSignIn}
-            onSocialSignIn={handleSocialSignIn}
-            onAuthCompleted={handleAuthCompleted}
-            busyProvider={busyAuthProvider}
-            errorMessage={authError}
-          />
+        <main className="flex-1 flex flex-col items-center justify-center px-4 py-12 gap-4">
+          {socialNotice && !pendingSocialToken && (
+            <div className="w-full max-w-md rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50 dark:bg-emerald-950/30 px-4 py-3 text-xs text-emerald-800 dark:text-emerald-200 leading-relaxed">
+              {socialNotice}
+            </div>
+          )}
+          {pendingSocialToken ? (
+            <Suspense fallback={<ViewLoadingFallback />}>
+              <SocialOnboardingCard
+                locale={locale}
+                pendingToken={pendingSocialToken}
+                onCancel={() => {
+                  setPendingSocialToken(null);
+                  setAuthError(null);
+                }}
+                onCompleted={handleSocialOnboardingCompleted}
+              />
+            </Suspense>
+          ) : (
+            <HostedLoginCard
+              locale={locale}
+              connectors={connectors}
+              authPolicy={authPolicy}
+              theme={portalTheme}
+              clientId={selectedLabClientId}
+              onPasswordSignIn={handlePasswordSignIn}
+              onSocialSignIn={handleSocialSignIn}
+              onAuthCompleted={handleAuthCompleted}
+              busyProvider={busyAuthProvider}
+              errorMessage={authError}
+            />
+          )}
         </main>
       </div>
     );
@@ -1120,7 +1268,7 @@ export default function App() {
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <nav className="flex-1 p-3 space-y-1">
+            <nav className="flex-1 p-3 space-y-1 overflow-y-auto">
               {navItems.map((item) => {
                 const Icon = item.icon;
                 const active = item.id === activeTab;
@@ -1144,6 +1292,20 @@ export default function App() {
                 );
               })}
             </nav>
+            <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
+              <div className="text-xs min-w-0">
+                <div className="font-medium text-slate-900 dark:text-white truncate">{user.name}</div>
+                <div className="text-slate-500 dark:text-slate-400 truncate font-mono">{user.email}</div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleSignOut()}
+                className="w-full min-h-[40px] px-3 py-2 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50/70 dark:bg-red-950/30 text-xs font-medium text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-950/50 flex items-center justify-center gap-1.5 transition-colors"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span>{t.signOut}</span>
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -1191,135 +1353,148 @@ export default function App() {
             >
               {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
+
+            <button
+              type="button"
+              onClick={() => void handleSignOut()}
+              title={t.signOut}
+              aria-label={t.signOut}
+              className="min-h-[36px] px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-red-300 dark:hover:border-red-800 hover:bg-red-50 dark:hover:bg-red-950/30 hover:text-red-700 dark:hover:text-red-300 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap transition-colors shrink-0"
+            >
+              <LogOut className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden sm:inline">{t.signOut}</span>
+            </button>
           </div>
         </header>
 
         {/* Viewport Content */}
         <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8">
-          {(() => {
-            const effectiveIssuerUrl = resolveEffectiveIssuerUrl(config.issuerUrl);
-            const effectiveConfig: SystemConfig =
-              effectiveIssuerUrl === config.issuerUrl ? config : { ...config, issuerUrl: effectiveIssuerUrl };
-            return (
-              <>
-                {activeTab === 'overview' && (
-                  <OverviewView
-                    locale={locale}
-                    config={effectiveConfig}
-                    counts={counts}
-                    jwksKid={jwksKid}
-                    signingKeyStatus={signingKeyStatus}
-                    cacheStats={cacheStats}
-                    onSimulateCacheFailover={handleSimulateCacheFailover}
-                    onRotateSigningKey={handleRotateSigningKey}
-                    onPurgeRetiringKeys={handlePurgeRetiringKeys}
-                  />
-                )}
+          <Suspense fallback={<ViewLoadingFallback />}>
+            {(() => {
+              const effectiveIssuerUrl = resolveEffectiveIssuerUrl(config.issuerUrl);
+              const effectiveConfig: SystemConfig =
+                effectiveIssuerUrl === config.issuerUrl ? config : { ...config, issuerUrl: effectiveIssuerUrl };
+              return (
+                <>
+                  {activeTab === 'overview' && (
+                    <OverviewView
+                      locale={locale}
+                      config={effectiveConfig}
+                      counts={counts}
+                      jwksKid={jwksKid}
+                      signingKeyStatus={signingKeyStatus}
+                      cacheStats={cacheStats}
+                      onSimulateCacheFailover={handleSimulateCacheFailover}
+                      onRotateSigningKey={handleRotateSigningKey}
+                      onPurgeRetiringKeys={handlePurgeRetiringKeys}
+                    />
+                  )}
 
-                {activeTab === 'applications' && (
-                  <ApplicationsView
-                    locale={locale}
-                    applications={applications}
-                    onCreateApp={handleCreateApp}
-                    onUpdateApp={handleUpdateApp}
-                    onResetSecret={handleResetAppSecret}
-                    onDeleteApp={handleDeleteApp}
-                    onToggleLock={handleToggleAppLock}
-                    onTestAppFlow={(clientId) => {
-                      setSelectedLabClientId(clientId);
-                      setActiveTab('login_lab');
-                    }}
-                  />
-                )}
+                  {activeTab === 'applications' && (
+                    <ApplicationsView
+                      locale={locale}
+                      applications={applications}
+                      onCreateApp={handleCreateApp}
+                      onUpdateApp={handleUpdateApp}
+                      onResetSecret={handleResetAppSecret}
+                      onDeleteApp={handleDeleteApp}
+                      onToggleLock={handleToggleAppLock}
+                      onTestAppFlow={(clientId) => {
+                        setSelectedLabClientId(clientId);
+                        setActiveTab('login_lab');
+                      }}
+                    />
+                  )}
 
-                {activeTab === 'connectors' && (
-                  <ConnectorsView
-                    locale={locale}
-                    issuerUrl={effectiveIssuerUrl}
-                    rawServerIssuerUrl={config.issuerUrl}
-                    issuerLocked={config.issuerLocked}
-                    connectors={connectors}
-                    onUpdateConnector={handleUpdateConnector}
-                    onAddCustomConnector={handleAddCustomConnector}
-                    onDeleteConnector={handleDeleteConnector}
-                    onReorderConnectors={handleReorderConnectors}
-                    onDiscoverOidc={handleDiscoverOidc}
-                    onAutoProvisionMicrosoft={handleAutoProvisionMicrosoft}
-                    onUpdateIssuerUrl={handleUpdateIssuerUrl}
-                  />
-                )}
+                  {activeTab === 'connectors' && (
+                    <ConnectorsView
+                      locale={locale}
+                      issuerUrl={effectiveIssuerUrl}
+                      rawServerIssuerUrl={config.issuerUrl}
+                      issuerLocked={config.issuerLocked}
+                      connectors={connectors}
+                      onUpdateConnector={handleUpdateConnector}
+                      onAddCustomConnector={handleAddCustomConnector}
+                      onDeleteConnector={handleDeleteConnector}
+                      onReorderConnectors={handleReorderConnectors}
+                      onDiscoverOidc={handleDiscoverOidc}
+                      onAutoProvisionMicrosoft={handleAutoProvisionMicrosoft}
+                      onUpdateIssuerUrl={handleUpdateIssuerUrl}
+                    />
+                  )}
 
-                {activeTab === 'users' && (
-                  <IdentityDirectoryView
-                    locale={locale}
-                    currentUser={user}
-                    users={identityUsers}
-                    passkeys={passkeys}
-                    webhooks={webhooks}
-                    webhookLogs={webhookLogs}
-                    jitAutoLinkEnabled={authPolicy.jitVerifiedEmailAutoLink}
-                    authPolicy={authPolicy}
-                    connectors={connectors}
-                    onSimulateJit={handleSimulateJit}
-                    onCreateUser={handleCreateUser}
-                    onUpdateUser={handleUpdateUser}
-                    onUpdateUserFactors={handleUpdateUserFactors}
-                    onResetUserPassword={handleResetUserPassword}
-                    onClearUserPassword={handleClearUserPassword}
-                    onEnrollUserTotp={handleEnrollUserTotp}
-                    onVerifyUserTotp={handleVerifyUserTotp}
-                    onDisableUserTotp={handleDisableUserTotp}
-                    onDeleteUser={handleDeleteUser}
-                    onUnlinkIdentity={handleUnlinkIdentity}
-                    onToggleUserStatus={handleToggleUserStatus}
-                    onRegisterPasskey={handleRegisterPasskey}
-                    onDeletePasskey={handleDeletePasskey}
-                    onCreateWebhook={handleCreateWebhook}
-                    onDeleteWebhook={handleDeleteWebhook}
-                  />
-                )}
+                  {activeTab === 'users' && (
+                    <IdentityDirectoryView
+                      locale={locale}
+                      currentUser={user}
+                      users={identityUsers}
+                      passkeys={passkeys}
+                      webhooks={webhooks}
+                      webhookLogs={webhookLogs}
+                      jitAutoLinkEnabled={authPolicy.jitVerifiedEmailAutoLink}
+                      authPolicy={authPolicy}
+                      connectors={connectors}
+                      onSimulateJit={handleSimulateJit}
+                      onCreateUser={handleCreateUser}
+                      onUpdateUser={handleUpdateUser}
+                      onUpdateUserFactors={handleUpdateUserFactors}
+                      onResetUserPassword={handleResetUserPassword}
+                      onClearUserPassword={handleClearUserPassword}
+                      onEnrollUserTotp={handleEnrollUserTotp}
+                      onVerifyUserTotp={handleVerifyUserTotp}
+                      onDisableUserTotp={handleDisableUserTotp}
+                      onDeleteUser={handleDeleteUser}
+                      onUnlinkIdentity={handleUnlinkIdentity}
+                      onToggleUserStatus={handleToggleUserStatus}
+                      onRegisterPasskey={handleRegisterPasskey}
+                      onDeletePasskey={handleDeletePasskey}
+                      onCreateWebhook={handleCreateWebhook}
+                      onDeleteWebhook={handleDeleteWebhook}
+                    />
+                  )}
 
-                {activeTab === 'security' && (
-                  <SecurityPolicyView
-                    locale={locale}
-                    policy={authPolicy}
-                    sessionToken={sessionToken}
-                    issuerUrl={effectiveIssuerUrl}
-                    onSavePolicy={handleSavePolicy}
-                  />
-                )}
+                  {activeTab === 'security' && (
+                    <SecurityPolicyView
+                      locale={locale}
+                      policy={authPolicy}
+                      sessionToken={sessionToken}
+                      issuerUrl={effectiveIssuerUrl}
+                      onSavePolicy={handleSavePolicy}
+                    />
+                  )}
 
-                {activeTab === 'login_lab' && (
-                  <LoginLabView
-                    locale={locale}
-                    issuerUrl={effectiveIssuerUrl}
-                    rawServerIssuerUrl={config.issuerUrl}
-                    issuerLocked={config.issuerLocked}
-                    sessionToken={sessionToken}
-                    connectors={connectors}
-                    applications={applications}
-                    authPolicy={authPolicy}
-                    selectedClientId={selectedLabClientId}
-                    onSelectClientId={setSelectedLabClientId}
-                    onSaveTheme={handleSaveAppTheme}
-                    onUpdateIssuerUrl={handleUpdateIssuerUrl}
-                    onPasswordSignIn={handlePasswordSignIn}
-                    onSocialSignIn={handleSocialSignIn}
-                    onAuthCompleted={handleAuthCompleted}
-                    latestTrace={latestTrace}
-                  />
-                )}
+                  {activeTab === 'login_lab' && (
+                    <LoginLabView
+                      locale={locale}
+                      issuerUrl={effectiveIssuerUrl}
+                      rawServerIssuerUrl={config.issuerUrl}
+                      issuerLocked={config.issuerLocked}
+                      sessionToken={sessionToken}
+                      connectors={connectors}
+                      applications={applications}
+                      authPolicy={authPolicy}
+                      selectedClientId={selectedLabClientId}
+                      onSelectClientId={setSelectedLabClientId}
+                      onSaveTheme={handleSaveAppTheme}
+                      onUpdateIssuerUrl={handleUpdateIssuerUrl}
+                      onPasswordSignIn={handlePasswordSignIn}
+                      onSocialSignIn={handleSocialSignIn}
+                      onAuthCompleted={handleAuthCompleted}
+                      latestTrace={latestTrace}
+                    />
+                  )}
 
-                {activeTab === 'sdks' && (
-                  <SdkDocsView
-                    locale={locale}
-                    issuerUrl={effectiveIssuerUrl}
-                    applications={applications}
-                  />
-                )}
-              </>
-            );
-          })()}
+                  {activeTab === 'sdks' && (
+                    <SdkDocsView
+                      locale={locale}
+                      issuerUrl={effectiveIssuerUrl}
+                      applications={applications}
+                    />
+                  )}
+                </>
+              );
+            })()}
+          </Suspense>
         </main>
       </div>
     </div>
