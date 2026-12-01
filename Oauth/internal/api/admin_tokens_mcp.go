@@ -466,6 +466,7 @@ func (s *appServer) executeMCPTool(name string, rawArgs json.RawMessage) (any, b
 				"redirectUris": a.RedirectUris,
 				"scopes":       a.Scopes,
 				"locked":       a.Locked,
+				"disabled":     a.Disabled,
 				"createdAt":    a.CreatedAt,
 			})
 		}
@@ -488,7 +489,7 @@ func (s *appServer) executeMCPTool(name string, rawArgs json.RawMessage) (any, b
 				if a.LoginTheme != nil {
 					theme = normalizeLoginTheme(*a.LoginTheme, a.Name)
 				}
-				return map[string]any{"clientId": a.ClientID, "appName": a.Name, "locked": a.Locked, "theme": theme}, false
+				return map[string]any{"clientId": a.ClientID, "appName": a.Name, "locked": a.Locked, "disabled": a.Disabled, "theme": theme}, false
 			}
 		}
 		return map[string]any{"error": "application_not_found"}, true

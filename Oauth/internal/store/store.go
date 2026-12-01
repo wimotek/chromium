@@ -53,6 +53,19 @@ type PasskeyCredential struct {
 	LastUsedAt    int64  `json:"last_used_at"`
 }
 
+type PlatformUserRecord struct {
+	ID              string
+	Email           string
+	DisplayName     string
+	Role            string // "super_admin" | "developer"
+	TierID          string
+	MaxAppsOverride *int
+	PasswordHash    string
+	Status          string // "active" | "banned"
+	CreatedAt       int64
+	LastLoginAt     int64
+}
+
 type OAuthApplicationRecord struct {
 	ID               string
 	Name             string
@@ -62,6 +75,7 @@ type OAuthApplicationRecord struct {
 	RedirectUrisJSON string
 	ScopesJSON       string
 	LoginThemeJSON   string
+	OwnerID          string
 	CreatedAt        int64
 }
 
@@ -189,6 +203,18 @@ func (r *SQLRepository) Migrate(ctx context.Context) error {
 			created_at BIGINT NOT NULL,
 			last_used_at BIGINT NOT NULL DEFAULT 0
 		);`,
+		`CREATE TABLE IF NOT EXISTS platform_users (
+			id VARCHAR(64) PRIMARY KEY,
+			email VARCHAR(191) NOT NULL UNIQUE,
+			display_name VARCHAR(128) NOT NULL DEFAULT '',
+			role VARCHAR(32) NOT NULL DEFAULT 'developer',
+			tier_id VARCHAR(64) NOT NULL DEFAULT 'free',
+			max_apps_override INT NULL,
+			password_hash TEXT NOT NULL,
+			status VARCHAR(32) NOT NULL DEFAULT 'active',
+			created_at BIGINT NOT NULL,
+			last_login_at BIGINT NOT NULL DEFAULT 0
+		);`,
 		`CREATE TABLE IF NOT EXISTS oauth_applications (
 			id VARCHAR(64) PRIMARY KEY,
 			name VARCHAR(191) NOT NULL,
@@ -198,6 +224,7 @@ func (r *SQLRepository) Migrate(ctx context.Context) error {
 			redirect_uris TEXT NOT NULL,
 			scopes_json TEXT,
 			login_theme_json TEXT,
+			owner_id VARCHAR(64) NOT NULL DEFAULT '',
 			created_at BIGINT NOT NULL
 		);`,
 		`CREATE TABLE IF NOT EXISTS social_connectors (
@@ -233,6 +260,8 @@ func (r *SQLRepository) Migrate(ctx context.Context) error {
 			expires_at BIGINT NOT NULL
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_sys_caches_expires ON sys_caches (expires_at);`,
+		`CREATE INDEX IF NOT EXISTS idx_oauth_apps_owner ON oauth_applications (owner_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_platform_users_tier ON platform_users (tier_id, status);`,
 	}
 
 	for _, q := range stmts {
@@ -252,6 +281,7 @@ func (r *SQLRepository) Migrate(ctx context.Context) error {
 		`ALTER TABLE oauth_applications ADD COLUMN description TEXT`,
 		`ALTER TABLE oauth_applications ADD COLUMN scopes_json TEXT`,
 		`ALTER TABLE oauth_applications ADD COLUMN login_theme_json TEXT`,
+		`ALTER TABLE oauth_applications ADD COLUMN owner_id VARCHAR(64) NOT NULL DEFAULT ''`,
 		`ALTER TABLE social_connectors ADD COLUMN secret_masked VARCHAR(128) NOT NULL DEFAULT ''`,
 		`ALTER TABLE social_connectors ADD COLUMN updated_at BIGINT NOT NULL DEFAULT 0`,
 		`ALTER TABLE webhooks ADD COLUMN name VARCHAR(191) NOT NULL DEFAULT ''`,
@@ -310,7 +340,7 @@ func (r *SQLRepository) SetSetting(ctx context.Context, key, val string) error {
 func (r *SQLRepository) ListApplications(ctx context.Context) ([]OAuthApplicationRecord, error) {
 	rows, err := r.db.QueryContext(ctx, `
 		SELECT id, name, COALESCE(description, ''), client_id, encrypted_secret,
-		       redirect_uris, COALESCE(scopes_json, ''), COALESCE(login_theme_json, ''), created_at
+		       redirect_uris, COALESCE(scopes_json, ''), COALESCE(login_theme_json, ''), COALESCE(owner_id, ''), created_at
 		FROM oauth_applications
 		ORDER BY created_at DESC
 	`)
@@ -324,7 +354,7 @@ func (r *SQLRepository) ListApplications(ctx context.Context) ([]OAuthApplicatio
 		var rec OAuthApplicationRecord
 		if err := rows.Scan(
 			&rec.ID, &rec.Name, &rec.Description, &rec.ClientID, &rec.EncryptedSecret,
-			&rec.RedirectUrisJSON, &rec.ScopesJSON, &rec.LoginThemeJSON, &rec.CreatedAt,
+			&rec.RedirectUrisJSON, &rec.ScopesJSON, &rec.LoginThemeJSON, &rec.OwnerID, &rec.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -337,8 +367,8 @@ func (r *SQLRepository) UpsertApplication(ctx context.Context, rec OAuthApplicat
 	if r.driver == "mysql" {
 		_, err := r.db.ExecContext(ctx, `
 			INSERT INTO oauth_applications
-			(id, name, description, client_id, encrypted_secret, redirect_uris, scopes_json, login_theme_json, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			(id, name, description, client_id, encrypted_secret, redirect_uris, scopes_json, login_theme_json, owner_id, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON DUPLICATE KEY UPDATE
 				name = VALUES(name),
 				description = VALUES(description),
@@ -346,14 +376,15 @@ func (r *SQLRepository) UpsertApplication(ctx context.Context, rec OAuthApplicat
 				encrypted_secret = VALUES(encrypted_secret),
 				redirect_uris = VALUES(redirect_uris),
 				scopes_json = VALUES(scopes_json),
-				login_theme_json = VALUES(login_theme_json)
-		`, rec.ID, rec.Name, rec.Description, rec.ClientID, rec.EncryptedSecret, rec.RedirectUrisJSON, rec.ScopesJSON, rec.LoginThemeJSON, rec.CreatedAt)
+				login_theme_json = VALUES(login_theme_json),
+				owner_id = VALUES(owner_id)
+		`, rec.ID, rec.Name, rec.Description, rec.ClientID, rec.EncryptedSecret, rec.RedirectUrisJSON, rec.ScopesJSON, rec.LoginThemeJSON, rec.OwnerID, rec.CreatedAt)
 		return err
 	}
 	_, err := r.db.ExecContext(ctx, `
 		INSERT INTO oauth_applications
-		(id, name, description, client_id, encrypted_secret, redirect_uris, scopes_json, login_theme_json, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		(id, name, description, client_id, encrypted_secret, redirect_uris, scopes_json, login_theme_json, owner_id, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			description = excluded.description,
@@ -361,13 +392,107 @@ func (r *SQLRepository) UpsertApplication(ctx context.Context, rec OAuthApplicat
 			encrypted_secret = excluded.encrypted_secret,
 			redirect_uris = excluded.redirect_uris,
 			scopes_json = excluded.scopes_json,
-			login_theme_json = excluded.login_theme_json
-	`, rec.ID, rec.Name, rec.Description, rec.ClientID, rec.EncryptedSecret, rec.RedirectUrisJSON, rec.ScopesJSON, rec.LoginThemeJSON, rec.CreatedAt)
+			login_theme_json = excluded.login_theme_json,
+			owner_id = excluded.owner_id
+	`, rec.ID, rec.Name, rec.Description, rec.ClientID, rec.EncryptedSecret, rec.RedirectUrisJSON, rec.ScopesJSON, rec.LoginThemeJSON, rec.OwnerID, rec.CreatedAt)
 	return err
 }
 
 func (r *SQLRepository) DeleteApplication(ctx context.Context, id string) error {
 	_, err := r.db.ExecContext(ctx, `DELETE FROM oauth_applications WHERE id = ?`, id)
+	return err
+}
+
+// ============================================================================
+// Platform Console Users (Strictly Separated from End-User Identity Directory)
+// ============================================================================
+
+func (r *SQLRepository) ListPlatformUsers(ctx context.Context) ([]PlatformUserRecord, error) {
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT id, email, COALESCE(display_name, ''), COALESCE(role, 'developer'),
+		       COALESCE(tier_id, 'free'), max_apps_override, COALESCE(password_hash, ''),
+		       COALESCE(status, 'active'), created_at, COALESCE(last_login_at, 0)
+		FROM platform_users
+		ORDER BY created_at ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]PlatformUserRecord, 0)
+	for rows.Next() {
+		var rec PlatformUserRecord
+		var override sql.NullInt64
+		if err := rows.Scan(
+			&rec.ID, &rec.Email, &rec.DisplayName, &rec.Role,
+			&rec.TierID, &override, &rec.PasswordHash,
+			&rec.Status, &rec.CreatedAt, &rec.LastLoginAt,
+		); err != nil {
+			return nil, err
+		}
+		if override.Valid {
+			v := int(override.Int64)
+			rec.MaxAppsOverride = &v
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+func (r *SQLRepository) UpsertPlatformUser(ctx context.Context, rec PlatformUserRecord) error {
+	var override sql.NullInt64
+	if rec.MaxAppsOverride != nil {
+		override = sql.NullInt64{Int64: int64(*rec.MaxAppsOverride), Valid: true}
+	}
+	role := rec.Role
+	if role != "super_admin" {
+		role = "developer"
+	}
+	tierID := rec.TierID
+	if tierID == "" {
+		tierID = "free"
+	}
+	status := rec.Status
+	if status != "banned" {
+		status = "active"
+	}
+	if r.driver == "mysql" {
+		_, err := r.db.ExecContext(ctx, `
+			INSERT INTO platform_users
+			(id, email, display_name, role, tier_id, max_apps_override, password_hash, status, created_at, last_login_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON DUPLICATE KEY UPDATE
+				email = VALUES(email),
+				display_name = VALUES(display_name),
+				role = VALUES(role),
+				tier_id = VALUES(tier_id),
+				max_apps_override = VALUES(max_apps_override),
+				password_hash = VALUES(password_hash),
+				status = VALUES(status),
+				last_login_at = VALUES(last_login_at)
+		`, rec.ID, rec.Email, rec.DisplayName, role, tierID, override, rec.PasswordHash, status, rec.CreatedAt, rec.LastLoginAt)
+		return err
+	}
+	_, err := r.db.ExecContext(ctx, `
+		INSERT INTO platform_users
+		(id, email, display_name, role, tier_id, max_apps_override, password_hash, status, created_at, last_login_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			email = excluded.email,
+			display_name = excluded.display_name,
+			role = excluded.role,
+			tier_id = excluded.tier_id,
+			max_apps_override = excluded.max_apps_override,
+			password_hash = excluded.password_hash,
+			status = excluded.status,
+			last_login_at = excluded.last_login_at
+	`, rec.ID, rec.Email, rec.DisplayName, role, tierID, override, rec.PasswordHash, status, rec.CreatedAt, rec.LastLoginAt)
+	return err
+}
+
+func (r *SQLRepository) DeletePlatformUser(ctx context.Context, id string) error {
+	_, err := r.db.ExecContext(ctx, `DELETE FROM platform_users WHERE id = ?`, id)
 	return err
 }
 

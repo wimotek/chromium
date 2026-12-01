@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Plus,
   Copy,
@@ -13,19 +13,28 @@ import {
   CheckCircle2,
   Lock,
   Unlock,
+  Ban,
+  Power,
+  PowerOff,
+  Layers,
+  User,
 } from 'lucide-react';
-import type { Locale, OAuthApplication } from '../types';
+import type { AppQuotaStatus, AuthUser, Locale, OAuthApplication } from '../types';
 import { TRANSLATIONS } from '../lib/i18n';
 
 interface ApplicationsViewProps {
   locale: Locale;
   applications: OAuthApplication[];
+  currentUser?: AuthUser | null;
+  quota?: AppQuotaStatus | null;
+  isSuperAdmin?: boolean;
   onCreateApp: (payload: { name: string; description: string; redirectUris: string }) => Promise<void>;
   onUpdateApp: (
     id: string,
     payload: { name: string; description: string; redirectUris: string; scopes?: string[] }
   ) => Promise<void>;
   onToggleLock: (id: string, locked: boolean) => Promise<void>;
+  onToggleDisable: (id: string, disabled: boolean) => Promise<void>;
   onResetSecret: (id: string) => Promise<string | null>;
   onDeleteApp: (id: string) => Promise<void>;
   onTestAppFlow?: (clientId: string) => void;
@@ -34,14 +43,19 @@ interface ApplicationsViewProps {
 export function ApplicationsView({
   locale,
   applications,
+  currentUser,
+  quota,
+  isSuperAdmin = true,
   onCreateApp,
   onUpdateApp,
   onToggleLock,
+  onToggleDisable,
   onResetSecret,
   onDeleteApp,
 }: ApplicationsViewProps) {
   const t = TRANSLATIONS[locale];
   const isZh = locale === 'zh-CN' || locale === 'zh-TW';
+  const [ownerFilter, setOwnerFilter] = useState<string>('all');
   const [showCreate, setShowCreate] = useState(false);
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
@@ -57,6 +71,7 @@ export function ApplicationsView({
   const [editError, setEditError] = useState<string | null>(null);
 
   const [lockingId, setLockingId] = useState<string | null>(null);
+  const [disablingId, setDisablingId] = useState<string | null>(null);
   const [confirmResetApp, setConfirmResetApp] = useState<OAuthApplication | null>(null);
   const [resettingId, setResettingId] = useState<string | null>(null);
   const [confirmDeleteApp, setConfirmDeleteApp] = useState<OAuthApplication | null>(null);
@@ -143,8 +158,8 @@ export function ApplicationsView({
       setActionNotice({
         text: nextLocked
           ? isZh
-            ? `已锁定应用「${app.name}」，防误删、防修改配置及密钥。`
-            : `Locked "${app.name}". Editing, secret reset, and deletion are now blocked.`
+            ? `已锁定应用「${app.name}」，防误删、防修改配置及密钥（不影响正常 OAuth 登录）。`
+            : `Locked "${app.name}". Editing, secret reset, and deletion are blocked (OAuth sign-in stays active).`
           : isZh
             ? `已解锁应用「${app.name}」，现在可以编辑或删除。`
             : `Unlocked "${app.name}".`,
@@ -156,6 +171,31 @@ export function ApplicationsView({
       });
     } finally {
       setLockingId(null);
+    }
+  }
+
+  async function handleToggleDisable(app: OAuthApplication) {
+    const nextDisabled = !app.disabled;
+    setDisablingId(app.id);
+    setActionNotice(null);
+    try {
+      await onToggleDisable(app.id, nextDisabled);
+      setActionNotice({
+        text: nextDisabled
+          ? isZh
+            ? `已禁用应用「${app.name}」，该应用的 OAuth 登录授权与 Token 换取已暂停。`
+            : `Disabled "${app.name}". OAuth authorization and token exchange are now blocked.`
+          : isZh
+            ? `已重新启用应用「${app.name}」，现可正常发起 OAuth 登录。`
+            : `Re-enabled "${app.name}". OAuth authorization and token exchange are active again.`,
+      });
+    } catch (err) {
+      setActionNotice({
+        text: err instanceof Error ? err.message : 'Failed to toggle application status',
+        isError: true,
+      });
+    } finally {
+      setDisablingId(null);
     }
   }
 
@@ -209,6 +249,31 @@ export function ApplicationsView({
     }
   }
 
+  const distinctOwners = useMemo(() => {
+    const map = new Map<string, { id: string; label: string }>();
+    for (const app of applications) {
+      if (!app.ownerId) continue;
+      if (!map.has(app.ownerId)) {
+        const label = app.ownerEmail
+          ? `${app.ownerName || app.ownerEmail} (${app.ownerEmail})`
+          : app.ownerName || app.ownerId;
+        map.set(app.ownerId, { id: app.ownerId, label });
+      }
+    }
+    return Array.from(map.values());
+  }, [applications]);
+
+  const visibleApplications = useMemo(() => {
+    if (!isSuperAdmin || ownerFilter === 'all') return applications;
+    return applications.filter((a) => a.ownerId === ownerFilter);
+  }, [applications, isSuperAdmin, ownerFilter]);
+
+  const quotaBlocked = !isSuperAdmin && Boolean(quota && !quota.canCreate);
+  const quotaPct =
+    quota && !quota.unlimited && quota.limit > 0
+      ? Math.min(100, Math.round((quota.used / quota.limit) * 100))
+      : 0;
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
@@ -217,22 +282,118 @@ export function ApplicationsView({
             {t.appsTitle}
           </h1>
           <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-            {t.appsSubtitle}
+            {isSuperAdmin
+              ? t.appsSubtitle
+              : isZh
+                ? '租户隔离工作区：仅展示与管理您当前账号名下的 OAuth 应用客户端。'
+                : 'Isolated developer workspace: view and manage only the OAuth client applications owned by your account.'}
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => {
-            setError(null);
-            setShowCreate(true);
-          }}
-          className="min-h-[40px] px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
-        >
-          <Plus className="w-4 h-4" />
-          <span>{t.createApp}</span>
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          {isSuperAdmin && distinctOwners.length > 1 && (
+            <select
+              aria-label="Filter applications by owner"
+              value={ownerFilter}
+              onChange={(e) => setOwnerFilter(e.target.value)}
+              className="min-h-[40px] px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-700 dark:text-slate-200"
+            >
+              <option value="all">{isZh ? `全部归属者 (${applications.length})` : `All Owners (${applications.length})`}</option>
+              {distinctOwners.map((owner) => (
+                <option key={owner.id} value={owner.id}>
+                  {owner.label}
+                </option>
+              ))}
+            </select>
+          )}
+          <button
+            type="button"
+            disabled={quotaBlocked}
+            title={
+              quotaBlocked
+                ? isZh
+                  ? '已达当前等级应用创建上限，请联系管理员升级套餐'
+                  : 'Application quota reached for your tier. Contact your administrator to upgrade.'
+                : undefined
+            }
+            onClick={() => {
+              setError(null);
+              setShowCreate(true);
+            }}
+            className="min-h-[40px] px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 dark:disabled:bg-slate-800 disabled:text-slate-500 disabled:cursor-not-allowed text-white text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+          >
+            <Plus className="w-4 h-4" />
+            <span>{quotaBlocked ? (isZh ? '已达配额上限' : 'Quota Reached') : t.createApp}</span>
+          </button>
+        </div>
       </div>
+
+      {!isSuperAdmin && quota && (
+        <div
+          className={`rounded-xl border px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
+            quotaBlocked
+              ? 'bg-amber-50/80 dark:bg-amber-950/25 border-amber-200 dark:border-amber-900/60'
+              : 'bg-white dark:bg-[#111827] border-slate-200 dark:border-slate-800'
+          }`}
+        >
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="p-2 rounded-lg bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-400 shrink-0">
+              <Layers className="w-4 h-4" />
+            </div>
+            <div className="min-w-0 space-y-1">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-xs font-semibold text-slate-900 dark:text-white">
+                  {isZh
+                    ? `当前账号等级：${quota.tierNameZh}`
+                    : `Current Tier: ${quota.tierName}`}
+                </span>
+                {quota.overrideActive && (
+                  <span className="text-[11px] font-mono text-amber-700 dark:text-amber-400">
+                    ({isZh ? '管理员特批配额' : 'Custom Quota'})
+                  </span>
+                )}
+                {currentUser?.email && (
+                  <span className="text-[11px] font-mono text-slate-400">· {currentUser.email}</span>
+                )}
+              </div>
+              <p className="text-xs text-slate-600 dark:text-slate-400">
+                {quota.unlimited
+                  ? isZh
+                    ? `您当前已创建 ${quota.used} 个应用，当前等级支持不限数量创建。`
+                    : `You have created ${quota.used} application(s). Your tier includes unlimited applications.`
+                  : quotaBlocked
+                    ? isZh
+                      ? `已达到当前等级上限（${quota.used} / ${quota.limit} 个应用），无法继续新建；如需更多配额请联系管理员升级账号等级。`
+                      : `Application limit reached (${quota.used} / ${quota.limit}). Delete an unused app or ask an administrator to upgrade your tier.`
+                    : isZh
+                      ? `已使用 ${quota.used} / ${quota.limit} 个应用配额，还可新建 ${quota.remaining ?? 0} 个应用。`
+                      : `Using ${quota.used} of ${quota.limit} application slots (${quota.remaining ?? 0} remaining).`}
+              </p>
+            </div>
+          </div>
+
+          <div className="w-full sm:w-48 shrink-0">
+            <div className="flex items-center justify-between text-[11px] font-mono tabular-nums mb-1">
+              <span className="text-slate-500 dark:text-slate-400">{isZh ? '应用配额' : 'Quota'}</span>
+              <span className={quotaBlocked ? 'font-semibold text-amber-700 dark:text-amber-400' : 'font-semibold text-slate-900 dark:text-white'}>
+                {quota.unlimited ? `${quota.used} / ${isZh ? '不限' : '∞'}` : `${quota.used} / ${quota.limit}`}
+              </span>
+            </div>
+            <div className="h-2 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+              <div
+                className={`h-full transition-all ${
+                  quota.unlimited
+                    ? 'bg-emerald-500 w-full opacity-60'
+                    : quotaBlocked
+                      ? 'bg-amber-500'
+                      : 'bg-indigo-600'
+                }`}
+                style={quota.unlimited ? undefined : { width: `${quotaPct}%` }}
+              />
+            </div>
+          </div>
+        </div>
+      )}
 
       {actionNotice && (
         <div
@@ -287,20 +448,51 @@ export function ApplicationsView({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 text-xs">
-              {applications.map((app) => {
+              {visibleApplications.map((app) => {
                 const revealed = Boolean(revealedIds[app.id]);
                 const maskedSecret = `${app.clientSecret.slice(0, 8)}••••••••••••`;
                 const isLocked = Boolean(app.locked);
+                const isDisabled = Boolean(app.disabled);
 
                 return (
-                  <tr key={app.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30 transition-colors">
+                  <tr
+                    key={app.id}
+                    className={`hover:bg-slate-50/60 dark:hover:bg-slate-800/30 transition-colors ${
+                      isDisabled ? 'bg-slate-50/40 dark:bg-slate-900/30' : ''
+                    }`}
+                  >
                     <td className="py-3.5 px-4 align-top max-w-[260px]">
                       <div className="flex items-center gap-1.5 flex-wrap">
-                        <span className="font-semibold text-sm text-slate-900 dark:text-white">{app.name}</span>
+                        <span
+                          className={`font-semibold text-sm ${
+                            isDisabled
+                              ? 'text-slate-400 dark:text-slate-500 line-through'
+                              : 'text-slate-900 dark:text-white'
+                          }`}
+                        >
+                          {app.name}
+                        </span>
+                        {isDisabled && (
+                          <span
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-red-600 dark:text-red-400"
+                            title={
+                              isZh
+                                ? '应用已禁用，OAuth 登录与 Token 换取已阻断'
+                                : 'Disabled: OAuth sign-in and token exchange are blocked'
+                            }
+                          >
+                            <Ban className="w-3 h-3" />
+                            <span>{isZh ? '已禁用' : 'Disabled'}</span>
+                          </span>
+                        )}
                         {isLocked && (
                           <span
                             className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400"
-                            title={isZh ? '应用已锁定，防删防改' : 'Locked against edits and deletion'}
+                            title={
+                              isZh
+                                ? '应用已锁定，防删防改（不影响正常登录）'
+                                : 'Locked against edits and deletion (sign-in unaffected)'
+                            }
                           >
                             <Lock className="w-3 h-3" />
                             <span>{isZh ? '已锁定' : 'Locked'}</span>
@@ -309,6 +501,14 @@ export function ApplicationsView({
                       </div>
                       {app.description && (
                         <div className="mt-0.5 text-slate-500 dark:text-slate-400">{app.description}</div>
+                      )}
+                      {isSuperAdmin && (app.ownerEmail || app.ownerName) && (
+                        <div className="mt-1 inline-flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400">
+                          <User className="w-3 h-3 text-slate-400 shrink-0" />
+                          <span className="truncate max-w-[220px]" title={`${app.ownerName || ''} ${app.ownerEmail || ''}`.trim()}>
+                            {app.ownerName ? `${app.ownerName} · ` : ''}{app.ownerEmail || app.ownerId}
+                          </span>
+                        </div>
                       )}
                       <div className="mt-1 text-[11px] text-slate-400 font-mono">
                         {app.scopes.join(' · ')}
@@ -372,6 +572,28 @@ export function ApplicationsView({
                       <div className="inline-flex items-center justify-end gap-1">
                         <button
                           type="button"
+                          disabled={disablingId === app.id}
+                          onClick={() => void handleToggleDisable(app)}
+                          aria-label={isDisabled ? `Enable ${app.name}` : `Disable ${app.name}`}
+                          title={
+                            isDisabled
+                              ? isZh
+                                ? '点击启用应用（恢复 OAuth 登录）'
+                                : 'Enable application (restore OAuth sign-in)'
+                              : isZh
+                                ? '禁用应用（暂停 OAuth 登录与换取 Token）'
+                                : 'Disable application (block OAuth sign-in & tokens)'
+                          }
+                          className={`p-1.5 rounded-md transition-colors disabled:opacity-50 ${
+                            isDisabled
+                              ? 'text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/40 hover:bg-red-100 dark:hover:bg-red-900/50'
+                              : 'text-emerald-600 dark:text-emerald-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40'
+                          }`}
+                        >
+                          {isDisabled ? <PowerOff className="w-3.5 h-3.5" /> : <Power className="w-3.5 h-3.5" />}
+                        </button>
+                        <button
+                          type="button"
                           disabled={lockingId === app.id}
                           onClick={() => void handleToggleLock(app)}
                           aria-label={isLocked ? `Unlock ${app.name}` : `Lock ${app.name}`}
@@ -381,8 +603,8 @@ export function ApplicationsView({
                                 ? '点击解锁应用'
                                 : 'Unlock application'
                               : isZh
-                                ? '锁定应用（防删防改）'
-                                : 'Lock application (prevent edits & deletion)'
+                                ? '锁定应用（仅防删改，不影响正常登录）'
+                                : 'Lock application (prevent edits & deletion; login unaffected)'
                           }
                           className={`p-1.5 rounded-md transition-colors disabled:opacity-50 ${
                             isLocked
@@ -452,7 +674,7 @@ export function ApplicationsView({
                 );
               })}
 
-              {applications.length === 0 && (
+              {visibleApplications.length === 0 && (
                 <tr>
                   <td colSpan={4} className="py-12 text-center text-sm text-slate-500 dark:text-slate-400">
                     {isZh ? '暂未注册 OAuth 应用客户端。' : 'No OAuth client applications registered yet.'}

@@ -65,9 +65,53 @@ export interface OAuthApplication {
   clientSecret: string;
   redirectUris: string[];
   scopes: string[];
+  ownerId?: string;
+  ownerEmail?: string;
+  ownerName?: string;
   locked?: boolean;
+  disabled?: boolean;
   loginTheme?: LoginThemeConfig;
   createdAt: string;
+}
+
+export type PlatformRole = 'super_admin' | 'developer';
+
+export interface PlatformTierConfig {
+  id: string;
+  name: string;
+  nameZh: string;
+  description: string;
+  descriptionZh: string;
+  /** 0 means unlimited */
+  maxApps: number;
+  sortOrder: number;
+}
+
+export interface AppQuotaStatus {
+  used: number;
+  /** 0 means unlimited */
+  limit: number;
+  unlimited: boolean;
+  remaining: number | null;
+  canCreate: boolean;
+  tierId: string;
+  tierName: string;
+  tierNameZh: string;
+  overrideActive: boolean;
+}
+
+export interface PlatformUser {
+  id: string;
+  email: string;
+  displayName: string;
+  role: PlatformRole;
+  tierId: string;
+  maxAppsOverride: number | null;
+  status: 'active' | 'banned';
+  appCount: number;
+  quota?: AppQuotaStatus;
+  createdAt: string;
+  lastLoginAt: string;
 }
 
 export interface BackupSettings {
@@ -201,8 +245,11 @@ export interface AuthUser {
   sub: string;
   email: string;
   name: string;
-  role: 'super_admin' | 'member';
+  role: 'super_admin' | 'developer' | 'member';
   provider: string;
+  tierId?: string;
+  tierName?: string;
+  quota?: AppQuotaStatus;
 }
 
 export interface OidcFlowTrace {

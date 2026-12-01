@@ -26,6 +26,7 @@ import {
   Globe,
   SlidersHorizontal,
   Lock,
+  ArrowRight,
 } from 'lucide-react';
 import type {
   AuthPolicyConfig,
@@ -98,6 +99,7 @@ interface IdentityDirectoryViewProps {
   onDeletePasskey: (credentialId: string) => Promise<void>;
   onCreateWebhook: (payload: { name: string; targetUrl: string; signingSecret: string }) => Promise<void>;
   onDeleteWebhook: (id: string) => Promise<void>;
+  onOpenPlatformUsers?: () => void;
 }
 
 const WEBHOOK_PAYLOAD_EXAMPLE = `{
@@ -215,6 +217,7 @@ export function IdentityDirectoryView({
   onDeletePasskey,
   onCreateWebhook,
   onDeleteWebhook,
+  onOpenPlatformUsers,
 }: IdentityDirectoryViewProps) {
   const t = TRANSLATIONS[locale];
   const isZh = locale === 'zh-CN' || locale === 'zh-TW';
@@ -904,8 +907,30 @@ export function IdentityDirectoryView({
           className="min-h-[40px] px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors self-start sm:self-auto"
         >
           <Plus className="w-4 h-4" />
-          <span>{isZh ? '新建用户' : 'Create User'}</span>
+          <span>{isZh ? '新建终端用户' : 'Create End-User'}</span>
         </button>
+      </div>
+
+      {/* End-User vs Platform User Separation Banner */}
+      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-slate-600 dark:text-slate-400">
+        <div className="leading-relaxed">
+          <span className="font-semibold text-slate-900 dark:text-white">
+            {isZh ? '集成网站终端用户目录（独立于控制台账号）：' : 'Integrated Website End-Users (Separated from Console Tenants): '}
+          </span>
+          {isZh
+            ? '此处管理通过 OAuth / OIDC 登录各下游业务网站的终端用户账号，终端用户无法登录本管理控制台。如需管理可登录控制台创建应用的租户用户与等级配额，请前往「平台用户与等级」。'
+            : 'Accounts here sign into integrated downstream websites via OAuth/OIDC and cannot access this console. Manage console developer tenants and tier quotas in Platform Users & Tiers.'}
+        </div>
+        {onOpenPlatformUsers && (
+          <button
+            type="button"
+            onClick={onOpenPlatformUsers}
+            className="text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:text-indigo-800 dark:hover:text-indigo-200 inline-flex items-center gap-1 whitespace-nowrap shrink-0 self-start sm:self-center"
+          >
+            <span>{t.navPlatformUsers}</span>
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        )}
       </div>
 
       {/* Action Feedback Notice */}

@@ -73,6 +73,7 @@ export function moveConnectorByIndex<T>(items: T[], fromIndex: number, toIndex: 
 
 export interface TranslationSchema {
   navOverview: string;
+  navPlatformUsers: string;
   navApplications: string;
   navConnectors: string;
   navUsers: string;
@@ -83,6 +84,8 @@ export interface TranslationSchema {
   tabEmailOtp: string;
   tabPasskey: string;
   tabDeviceFlow: string;
+  platformUsersTitle: string;
+  platformUsersSubtitle: string;
   usersTitle: string;
   usersSubtitle: string;
   securityTitle: string;
@@ -146,9 +149,10 @@ export interface TranslationSchema {
 export const TRANSLATIONS: Record<Locale, TranslationSchema> = {
   'zh-CN': {
     navOverview: '系统概览',
+    navPlatformUsers: '平台用户与等级',
     navApplications: '业务应用',
     navConnectors: '社会化登录',
-    navUsers: '身份与用户库',
+    navUsers: '终端用户目录',
     navSecurity: '认证与风控策略',
     navLoginLab: '托管登录页调试',
     navSdks: '文档中心',
@@ -156,8 +160,10 @@ export const TRANSLATIONS: Record<Locale, TranslationSchema> = {
     tabEmailOtp: '邮箱免密 OTP',
     tabPasskey: 'Passkey 通行密钥',
     tabDeviceFlow: '跨端设备扫码',
-    usersTitle: '轻量级身份库与账号互通',
-    usersSubtitle: '仅存储核心账号身份（users）与多渠道绑定关系（user_identities），支持 JIT 即时同步、已验证邮箱平滑绑定老账号及封禁 Webhook 踢人。',
+    platformUsersTitle: '平台用户管理与商业等级配额',
+    platformUsersSubtitle: '独立管理登录本 OAuth 控制台的租户/开发者账号、等级配额与权限隔离；与集成网站的终端用户目录完全物理隔离。',
+    usersTitle: '集成网站终端用户目录 (Identity Directory)',
+    usersSubtitle: '仅面向通过 OAuth 登录下游业务网站的终端用户（users / user_identities），支持 JIT 账号同步、多渠道绑定与封禁 Webhook 踢人；不可登录本控制台。',
     securityTitle: '现代认证方式与隐形风控',
     securitySubtitle: '统一配置 Argon2id、邮箱 OTP/魔法链接、TOTP 2FA、Passkeys（WebAuthn）、RFC 8628 设备码及 IP 限流/指数退避/Turnstile 人机验证。',
     signOut: '退出登录',
@@ -217,9 +223,10 @@ export const TRANSLATIONS: Record<Locale, TranslationSchema> = {
   },
   'zh-TW': {
     navOverview: '系統概覽',
+    navPlatformUsers: '平台使用者與等級',
     navApplications: '業務應用',
     navConnectors: '社群登入源',
-    navUsers: '身分與帳號庫',
+    navUsers: '終端使用者目錄',
     navSecurity: '認證與風控策略',
     navLoginLab: '託管登入頁除錯',
     navSdks: '文件中心',
@@ -227,8 +234,10 @@ export const TRANSLATIONS: Record<Locale, TranslationSchema> = {
     tabEmailOtp: '信箱免密 OTP',
     tabPasskey: 'Passkey 通行金鑰',
     tabDeviceFlow: '跨端裝置掃碼',
-    usersTitle: '輕量級身分庫與帳號互通',
-    usersSubtitle: '僅存核心帳號身分（users）與多渠道映射（user_identities），支援 JIT 即時同步、已驗證信箱平滑綁定舊帳號與封禁 Webhook 踢人。',
+    platformUsersTitle: '平台使用者管理與商業等級配額',
+    platformUsersSubtitle: '獨立管理登入本 OAuth 控制台的租戶/開發者帳號、等級配額與權限隔離；與整合網站的終端使用者目錄完全隔離。',
+    usersTitle: '整合網站終端使用者目錄 (Identity Directory)',
+    usersSubtitle: '專供透過 OAuth 登入下游業務網站的終端使用者（users / user_identities），支援 JIT 同步、已驗證信箱綁定與封禁 Webhook；不可登入本控制台。',
     securityTitle: '現代認證方式與隱形風控',
     securitySubtitle: '管理 Argon2id、信箱 OTP/魔法連結、TOTP 2FA、Passkeys（WebAuthn）、RFC 8628 裝置碼與 IP 限流/指數退避/Turnstile 驗證。',
     signOut: '登出系統',
@@ -288,9 +297,10 @@ export const TRANSLATIONS: Record<Locale, TranslationSchema> = {
   },
   en: {
     navOverview: 'Overview',
+    navPlatformUsers: 'Platform Users & Tiers',
     navApplications: 'Applications',
     navConnectors: 'Social Connectors',
-    navUsers: 'Identity Directory',
+    navUsers: 'End-User Directory',
     navSecurity: 'Auth & Risk Policy',
     navLoginLab: 'Hosted Login Lab',
     navSdks: 'Docs Center',
@@ -298,8 +308,10 @@ export const TRANSLATIONS: Record<Locale, TranslationSchema> = {
     tabEmailOtp: 'Email OTP',
     tabPasskey: 'Passkey',
     tabDeviceFlow: 'Device Flow',
-    usersTitle: 'Lightweight Identity Store & Account Linking',
-    usersSubtitle: 'Core identity table (users) plus multi-channel mappings (user_identities) with JIT verified-email linking and signed account-ban webhooks.',
+    platformUsersTitle: 'Platform Users & Commercial Tier Quotas',
+    platformUsersSubtitle: 'Manage OAuth Console developer/tenant accounts, tier-based application quotas, and strict workspace isolation — completely separated from integrated website end-users.',
+    usersTitle: 'Integrated Website End-User Directory',
+    usersSubtitle: 'End-user accounts (users & user_identities) that sign into downstream websites via OAuth/OIDC with JIT verified-email linking and ban webhooks. Never granted console access.',
     securityTitle: 'Auth Methods & Invisible Risk Control',
     securitySubtitle: 'Configure Argon2id, Email OTP / Magic Link, TOTP 2FA, Passkeys (WebAuthn), RFC 8628 Device Flow, IP rate limiting, and Turnstile / hCaptcha.',
     signOut: 'Sign Out',
@@ -359,9 +371,10 @@ export const TRANSLATIONS: Record<Locale, TranslationSchema> = {
   },
   ja: {
     navOverview: 'システム概要',
+    navPlatformUsers: 'プラットフォームユーザー',
     navApplications: '業務アプリ',
     navConnectors: 'ソーシャル連携',
-    navUsers: '軽量 ID 基盤',
+    navUsers: 'エンドユーザー基盤',
     navSecurity: '認証方式とリスク制御',
     navLoginLab: 'ログイン検証',
     navSdks: 'ドキュメント',
@@ -369,8 +382,10 @@ export const TRANSLATIONS: Record<Locale, TranslationSchema> = {
     tabEmailOtp: 'メール OTP',
     tabPasskey: 'Passkey',
     tabDeviceFlow: 'デバイス認証',
-    usersTitle: '軽量 ID ディレクトリとアカウント統合',
-    usersSubtitle: '最小限の users と複数チャネル連携 user_identities で、JIT 同期・検証済メール自動紐付け・BAN Webhook 通知を実現します。',
+    platformUsersTitle: 'プラットフォームユーザーと商用プラン上限',
+    platformUsersSubtitle: '本 OAuth コンソールにログインする開発者アカウント・プラン別アプリ作成上限・権限分離を、連携サイトのエンドユーザーとは完全に分離して管理します。',
+    usersTitle: '連携サイト エンドユーザーディレクトリ',
+    usersSubtitle: 'OAuth 経由で連携サイトにログインするエンドユーザー専用（users / user_identities）。JIT 同期・BAN Webhook 通知に対応し、管理画面へのアクセス権はありません。',
     securityTitle: '認証方式とリスク制御',
     securitySubtitle: 'Argon2id、メール OTP/マジックリンク、TOTP 2FA、Passkeys、RFC 8628 デバイス認証、IP レート制限と Turnstile を一元管理。',
     signOut: 'サインアウト',
@@ -430,9 +445,10 @@ export const TRANSLATIONS: Record<Locale, TranslationSchema> = {
   },
   de: {
     navOverview: 'Systemübersicht',
+    navPlatformUsers: 'Plattformbenutzer & Tarife',
     navApplications: 'Anwendungen',
     navConnectors: 'Anmeldeanbieter',
-    navUsers: 'Identitätsverzeichnis',
+    navUsers: 'Endbenutzerverzeichnis',
     navSecurity: 'Sicherheit & Risiko',
     navLoginLab: 'Anmeldevorschau',
     navSdks: 'Dokumentation',
@@ -440,8 +456,10 @@ export const TRANSLATIONS: Record<Locale, TranslationSchema> = {
     tabEmailOtp: 'E-Mail-OTP',
     tabPasskey: 'Passkey',
     tabDeviceFlow: 'Gerätecode',
-    usersTitle: 'Leichtgewichtiges Identitätsverzeichnis',
-    usersSubtitle: 'Trennung von Kernkonten (users) und Anbieter-Zuordnungen (user_identities) mit JIT-Verknüpfung über verifizierte E-Mails und Sperr-Webhooks.',
+    platformUsersTitle: 'Plattformbenutzer & Tarif-Kontingente',
+    platformUsersSubtitle: 'Verwalten Sie Entwicklerkonten, tarifabhängige App-Kontingente und strikte Mandantenisolation getrennt vom Endbenutzerverzeichnis integrierter Websites.',
+    usersTitle: 'Endbenutzerverzeichnis integrierter Websites',
+    usersSubtitle: 'Endbenutzerkonten (users / user_identities), die sich per OAuth bei nachgelagerten Websites anmelden — strikt getrennt vom Konsolenzugang.',
     securityTitle: 'Moderne Authentifizierung & Risikokontrolle',
     securitySubtitle: 'Verwalten Sie Argon2id, E-Mail-OTP/Magic Link, TOTP 2FA, Passkeys (WebAuthn), RFC 8628 Device Flow, IP-Limits und Turnstile/hCaptcha.',
     signOut: 'Abmelden',

@@ -53,11 +53,14 @@ type apiConfigPayload struct {
 }
 
 type authUser struct {
-	Sub      string `json:"sub"`
-	Email    string `json:"email"`
-	Name     string `json:"name"`
-	Role     string `json:"role"`
-	Provider string `json:"provider"`
+	Sub      string          `json:"sub"`
+	Email    string          `json:"email"`
+	Name     string          `json:"name"`
+	Role     string          `json:"role"`
+	Provider string          `json:"provider"`
+	TierID   string          `json:"tierId,omitempty"`
+	TierName string          `json:"tierName,omitempty"`
+	Quota    *appQuotaStatus `json:"quota,omitempty"`
 }
 
 type authPolicyConfig struct {
@@ -100,7 +103,11 @@ type oauthApplication struct {
 	ClientSecret string            `json:"clientSecret"`
 	RedirectUris []string          `json:"redirectUris"`
 	Scopes       []string          `json:"scopes"`
+	OwnerID      string            `json:"ownerId,omitempty"`
+	OwnerEmail   string            `json:"ownerEmail,omitempty"`
+	OwnerName    string            `json:"ownerName,omitempty"`
 	Locked       bool              `json:"locked"`
+	Disabled     bool              `json:"disabled"`
 	CreatedAt    string            `json:"createdAt"`
 	LoginTheme   *loginThemeConfig `json:"loginTheme,omitempty"`
 }
@@ -248,27 +255,29 @@ type appServer struct {
 	resilient    *cache.ResilientCache
 	oidcProvider *oidc.Provider
 
-	policy       authPolicyConfig
-	backupCfg    backupSettings
+	policy          authPolicyConfig
+	backupCfg       backupSettings
 	adminTokens     []adminApiToken
 	aiHandoffTokens []aiHandoffToken
 	aiHandoffRate   map[string]aiRateBucket
+	platformTiers   []platformTierConfig
+	platformUsers   []platformUser
 	apps            []oauthApplication
-	connectors   []storedConnector
-	users        []identityUser
-	passkeys     []storedPasskey
-	webhooks     []storedWebhook
-	webhookLogs  []webhookDeliveryLog
-	sessions     map[string]authUser
-	memCache     map[string]memEntry
-	authCodes    map[string]authCodeRecord
-	refreshToks  map[string]authCodeRecord
-	deviceCodes  map[string]*deviceSessionRecord
-	deviceByUser map[string]string
-	totpPending  map[string]totpRecord
-	totpEnrolled map[string]totpRecord
-	loginFails   map[string]int
-	lockUntil    map[string]time.Time
+	connectors      []storedConnector
+	users           []identityUser
+	passkeys        []storedPasskey
+	webhooks        []storedWebhook
+	webhookLogs     []webhookDeliveryLog
+	sessions        map[string]authUser
+	memCache        map[string]memEntry
+	authCodes       map[string]authCodeRecord
+	refreshToks     map[string]authCodeRecord
+	deviceCodes     map[string]*deviceSessionRecord
+	deviceByUser    map[string]string
+	totpPending     map[string]totpRecord
+	totpEnrolled    map[string]totpRecord
+	loginFails      map[string]int
+	lockUntil       map[string]time.Time
 }
 
 func NewRouter(cfgMgr *config.Manager, keys *crypto.KeyManager, certSources ...string) (http.Handler, func(), error) {
@@ -293,21 +302,23 @@ func NewRouter(cfgMgr *config.Manager, keys *crypto.KeyManager, certSources ...s
 			CaptchaProvider:          "none",
 			CaptchaSiteKey:           "",
 		},
-		backupCfg:    defaultBackupSettings(),
-		apps:         make([]oauthApplication, 0),
-		connectors:   make([]storedConnector, 0),
-		users:        make([]identityUser, 0),
-		passkeys:     make([]storedPasskey, 0),
-		webhooks:     make([]storedWebhook, 0),
-		webhookLogs:  make([]webhookDeliveryLog, 0),
-		sessions:     make(map[string]authUser),
-		memCache:     make(map[string]memEntry),
-		authCodes:    make(map[string]authCodeRecord),
-		refreshToks:  make(map[string]authCodeRecord),
-		deviceCodes:  make(map[string]*deviceSessionRecord),
-		deviceByUser: make(map[string]string),
-		totpPending:  make(map[string]totpRecord),
-		totpEnrolled: make(map[string]totpRecord),
+		backupCfg:       defaultBackupSettings(),
+		platformTiers:   defaultPlatformTiers(),
+		platformUsers:   make([]platformUser, 0),
+		apps:            make([]oauthApplication, 0),
+		connectors:      make([]storedConnector, 0),
+		users:           make([]identityUser, 0),
+		passkeys:        make([]storedPasskey, 0),
+		webhooks:        make([]storedWebhook, 0),
+		webhookLogs:     make([]webhookDeliveryLog, 0),
+		sessions:        make(map[string]authUser),
+		memCache:        make(map[string]memEntry),
+		authCodes:       make(map[string]authCodeRecord),
+		refreshToks:     make(map[string]authCodeRecord),
+		deviceCodes:     make(map[string]*deviceSessionRecord),
+		deviceByUser:    make(map[string]string),
+		totpPending:     make(map[string]totpRecord),
+		totpEnrolled:    make(map[string]totpRecord),
 		loginFails:      make(map[string]int),
 		lockUntil:       make(map[string]time.Time),
 		aiHandoffTokens: make([]aiHandoffToken, 0),
@@ -399,7 +410,17 @@ func NewRouter(cfgMgr *config.Manager, keys *crypto.KeyManager, certSources ...s
 	mux.HandleFunc("DELETE /api/auth/passkey/credentials/{id}", s.requireAdmin(s.handleDeletePasskey))
 	mux.HandleFunc("POST /api/auth/totp/enroll", s.requireAdmin(s.handleTotpEnroll))
 	mux.HandleFunc("POST /api/auth/totp/verify", s.requireAdmin(s.handleTotpVerify))
-	mux.HandleFunc("GET /api/auth/me", s.requireAdmin(s.handleAuthMe))
+	mux.HandleFunc("GET /api/auth/me", s.requireConsoleAuth(s.handleAuthMe))
+
+	// Commercial Platform Users & Tier Quotas (Super Admin Only — Separated from End-User Directory)
+	mux.HandleFunc("GET /api/platform-tiers", s.requireAdmin(s.handleListPlatformTiers))
+	mux.HandleFunc("PUT /api/platform-tiers", s.requireAdmin(s.handleUpdatePlatformTiers))
+	mux.HandleFunc("GET /api/platform-users", s.requireAdmin(s.handleListPlatformUsers))
+	mux.HandleFunc("POST /api/platform-users", s.requireAdmin(s.handleCreatePlatformUser))
+	mux.HandleFunc("PUT /api/platform-users/{id}", s.requireAdmin(s.handleUpdatePlatformUser))
+	mux.HandleFunc("POST /api/platform-users/{id}/password", s.requireAdmin(s.handleResetPlatformUserPassword))
+	mux.HandleFunc("POST /api/platform-users/{id}/status", s.requireAdmin(s.handlePlatformUserStatus))
+	mux.HandleFunc("DELETE /api/platform-users/{id}", s.requireAdmin(s.handleDeletePlatformUser))
 
 	// Overview, Cache Failover, Issuer URL & Database Backups
 	mux.HandleFunc("GET /api/system/overview", s.requireAdmin(s.handleOverview))
@@ -411,19 +432,20 @@ func NewRouter(cfgMgr *config.Manager, keys *crypto.KeyManager, certSources ...s
 	mux.HandleFunc("GET /api/system/backups/{id}/download", s.requireAdmin(s.handleDownloadBackup))
 	mux.HandleFunc("DELETE /api/system/backups/{id}", s.requireAdmin(s.handleDeleteBackup))
 
-	// Applications CRUD, Lock & Per-Client Hosted Login Theme APIs
+	// Applications CRUD, Lock, Disable & Per-Client Hosted Login Theme APIs (Tenant-Isolated & Quota-Enforced)
 	mux.HandleFunc("GET /api/public/theme", s.handlePublicTheme)
-	mux.HandleFunc("GET /api/applications", s.requireAdmin(s.handleListApps))
-	mux.HandleFunc("POST /api/applications", s.requireAdmin(s.handleCreateApp))
-	mux.HandleFunc("PUT /api/applications/{id}", s.requireAdmin(s.handleUpdateApp))
-	mux.HandleFunc("POST /api/applications/{id}/lock", s.requireAdmin(s.handleToggleAppLock))
-	mux.HandleFunc("POST /api/applications/{id}/reset-secret", s.requireAdmin(s.handleResetAppSecret))
-	mux.HandleFunc("DELETE /api/applications/{id}", s.requireAdmin(s.handleDeleteApp))
-	mux.HandleFunc("GET /api/applications/{clientId}/theme", s.requireAdmin(s.handleGetAppTheme))
+	mux.HandleFunc("GET /api/applications", s.requireConsoleAuth(s.handleListApps))
+	mux.HandleFunc("POST /api/applications", s.requireConsoleAuth(s.handleCreateApp))
+	mux.HandleFunc("PUT /api/applications/{id}", s.requireConsoleAuth(s.handleUpdateApp))
+	mux.HandleFunc("POST /api/applications/{id}/lock", s.requireConsoleAuth(s.handleToggleAppLock))
+	mux.HandleFunc("POST /api/applications/{id}/disable", s.requireConsoleAuth(s.handleToggleAppDisable))
+	mux.HandleFunc("POST /api/applications/{id}/reset-secret", s.requireConsoleAuth(s.handleResetAppSecret))
+	mux.HandleFunc("DELETE /api/applications/{id}", s.requireConsoleAuth(s.handleDeleteApp))
+	mux.HandleFunc("GET /api/applications/{clientId}/theme", s.requireConsoleAuth(s.handleGetAppTheme))
 	mux.HandleFunc("PUT /api/applications/{clientId}/theme", s.handleUpdateAppThemeAuth)
-	mux.HandleFunc("POST /api/applications/{clientId}/ai-handoff-token", s.requireAdmin(s.handleCreateAIHandoffToken))
-	mux.HandleFunc("GET /api/applications/{clientId}/ai-handoff-tokens", s.requireAdmin(s.handleListAIHandoffTokens))
-	mux.HandleFunc("DELETE /api/applications/{clientId}/ai-handoff-token/{id}", s.requireAdmin(s.handleRevokeAIHandoffToken))
+	mux.HandleFunc("POST /api/applications/{clientId}/ai-handoff-token", s.requireConsoleAuth(s.handleCreateAIHandoffToken))
+	mux.HandleFunc("GET /api/applications/{clientId}/ai-handoff-tokens", s.requireConsoleAuth(s.handleListAIHandoffTokens))
+	mux.HandleFunc("DELETE /api/applications/{clientId}/ai-handoff-token/{id}", s.requireConsoleAuth(s.handleRevokeAIHandoffToken))
 	mux.HandleFunc("GET /api/ai/handoff/{token}", s.handleGetAIHandoffDoc)
 	mux.HandleFunc("POST /api/ai/handoff/{token}/theme", s.handleSubmitAIHandoffTheme)
 	mux.HandleFunc("PUT /api/ai/handoff/{token}/theme", s.handleSubmitAIHandoffTheme)
@@ -1012,45 +1034,16 @@ func (s *appServer) requireUninitialized(next http.HandlerFunc) http.HandlerFunc
 }
 
 func (s *appServer) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		tok, fromCookie := extractSessionToken(r)
-		if tok == "" {
-			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized", "message": "Authentication required."})
-			return
-		}
-		if fromCookie && !verifyCookieCSRF(r) {
-			writeJSON(w, http.StatusForbidden, map[string]any{"error": "csrf_rejected", "message": "Cross-site state-changing request rejected."})
-			return
-		}
+	return s.requireConsoleAuth(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
-		u, ok := s.resolveSessionLocked(tok)
-		active := true
-		if ok {
-			for _, usr := range s.users {
-				if usr.ID == u.Sub && usr.Status != "active" {
-					active = false
-					break
-				}
-			}
-		}
+		u, ok, active := s.resolveConsoleActorLocked(r)
 		s.mu.Unlock()
-		if !ok {
-			if fromCookie {
-				s.clearSessionCookie(w, r)
-			}
-			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized", "message": "Session expired. Please sign in again."})
-			return
-		}
-		if !active {
-			writeJSON(w, http.StatusForbidden, map[string]any{"error": "account_banned", "message": "Account has been suspended."})
-			return
-		}
-		if u.Role != "super_admin" {
+		if !ok || !active || u.Role != "super_admin" {
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden", "message": "System administrator privileges are required."})
 			return
 		}
 		next(w, r)
-	}
+	})
 }
 
 // ============================================================================
@@ -1195,8 +1188,8 @@ func (s *appServer) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_request", "error_description": "Invalid client_id or redirect_uri"})
 		return
 	}
-	if matchedApp.Locked {
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": "access_denied", "error_description": "This OAuth application is currently locked by an administrator"})
+	if matchedApp.Disabled {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "access_denied", "error_description": "This OAuth application is currently disabled by an administrator"})
 		return
 	}
 	if method != "S256" || challenge == "" {
@@ -1309,8 +1302,8 @@ func (s *appServer) handleAuthorizeResume(w http.ResponseWriter, r *http.Request
 			break
 		}
 	}
-	if matchedApp == nil || matchedApp.Locked || !isAllowedRedirect(pending.RedirectURI, matchedApp.RedirectUris) {
-		http.Redirect(w, r, "/?auth_error="+url.QueryEscape("OAuth application is unavailable, locked, or redirect URI is no longer permitted."), http.StatusFound)
+	if matchedApp == nil || matchedApp.Disabled || !isAllowedRedirect(pending.RedirectURI, matchedApp.RedirectUris) {
+		http.Redirect(w, r, "/?auth_error="+url.QueryEscape("OAuth application is unavailable, disabled, or redirect URI is no longer permitted."), http.StatusFound)
 		return
 	}
 
@@ -1383,13 +1376,13 @@ func (s *appServer) handleToken(w http.ResponseWriter, r *http.Request) {
 		}
 		for i := range s.apps {
 			if s.apps[i].ClientID == rec.ClientID {
-				if s.apps[i].Locked {
-					writeJSON(w, http.StatusForbidden, map[string]any{"error": "access_denied", "error_description": "Application is locked"})
-					return
-				}
 				if s.apps[i].ClientSecret != "" && body.ClientSecret != "" &&
 					subtle.ConstantTimeCompare([]byte(s.apps[i].ClientSecret), []byte(body.ClientSecret)) != 1 {
 					writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid_client"})
+					return
+				}
+				if s.apps[i].Disabled {
+					writeJSON(w, http.StatusForbidden, map[string]any{"error": "access_denied", "error_description": "This OAuth application is currently disabled"})
 					return
 				}
 				break
@@ -1418,6 +1411,12 @@ func (s *appServer) handleToken(w http.ResponseWriter, r *http.Request) {
 		if sess.Status != "approved" {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "authorization_pending"})
 			return
+		}
+		for i := range s.apps {
+			if s.apps[i].ClientID == sess.ClientID && s.apps[i].Disabled {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "access_denied", "error_description": "This OAuth application is currently disabled by an administrator"})
+				return
+			}
 		}
 		delete(s.deviceCodes, body.DeviceCode)
 		delete(s.deviceByUser, sess.UserCode)
@@ -1460,13 +1459,13 @@ func (s *appServer) handleToken(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid_client", "error_description": "Unknown client_id"})
 		return
 	}
-	if matchedApp.Locked {
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": "access_denied", "error_description": "This OAuth application is currently locked"})
-		return
-	}
 	if matchedApp.ClientSecret != "" &&
 		subtle.ConstantTimeCompare([]byte(matchedApp.ClientSecret), []byte(body.ClientSecret)) != 1 {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid_client", "error_description": "Client authentication failed"})
+		return
+	}
+	if matchedApp.Disabled {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "access_denied", "error_description": "This OAuth application is currently disabled"})
 		return
 	}
 
@@ -1523,6 +1522,12 @@ func (s *appServer) handleDeviceAuth(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.ClientID == "" && len(s.apps) > 0 {
 		body.ClientID = s.apps[0].ClientID
+	}
+	for i := range s.apps {
+		if s.apps[i].ClientID == body.ClientID && s.apps[i].Disabled {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "access_denied", "error_description": "This OAuth application is currently disabled by an administrator"})
+			return
+		}
 	}
 	devCode := "wm_dev_" + randomHex(12)
 	userCode := generateUserCode()
@@ -1584,6 +1589,12 @@ func (s *appServer) handleDevicePoll(w http.ResponseWriter, r *http.Request) {
 	if sess.Status != "approved" {
 		writeJSON(w, http.StatusAccepted, map[string]any{"status": "authorization_pending"})
 		return
+	}
+	for i := range s.apps {
+		if s.apps[i].ClientID == sess.ClientID && s.apps[i].Disabled {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "access_denied", "error_description": "This OAuth application is currently disabled by an administrator"})
+			return
+		}
 	}
 	delete(s.deviceCodes, body.DeviceCode)
 	delete(s.deviceByUser, sess.UserCode)
@@ -1850,12 +1861,20 @@ func (s *appServer) handleSetupComplete(w http.ResponseWriter, r *http.Request) 
 		adminIdx = 0
 	}
 
+	s.syncSuperAdminPlatformUserLocked(normAdminEmail, hash)
+
 	u := authUser{
 		Sub:      s.users[adminIdx].ID,
 		Email:    s.users[adminIdx].Email,
 		Name:     s.users[adminIdx].DisplayName,
 		Role:     "super_admin",
 		Provider: "local_setup",
+	}
+	for _, pu := range s.platformUsers {
+		if pu.ID == "usr_super_admin" {
+			u = s.buildConsoleAuthUserLocked(pu, "local_setup")
+			break
+		}
 	}
 	tok := "wm_sess_" + randomHex(18)
 	s.persistSessionLocked(tok, u)
@@ -1875,11 +1894,13 @@ func (s *appServer) handleSetupComplete(w http.ResponseWriter, r *http.Request) 
 
 func (s *appServer) handlePasswordLogin(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Email    string `json:"email"`
-		Password string `json:"password"`
+		Email        string `json:"email"`
+		Password     string `json:"password"`
+		LoginContext string `json:"loginContext"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	normEmail := strings.ToLower(strings.TrimSpace(body.Email))
+	isOAuthEndUser := body.LoginContext == "oauth"
 
 	// Phase 1: snapshot candidate hash and policy under read lock (no Argon2id CPU work under lock).
 	s.mu.RLock()
@@ -1904,6 +1925,102 @@ func (s *appServer) handlePasswordLogin(w http.ResponseWriter, r *http.Request) 
 	}
 
 	candidateHash := ""
+	if !isOAuthEndUser {
+		// Console login: strictly authenticate against Platform Users (super_admin + tiered developers)
+		pIdx := -1
+		for i := range s.platformUsers {
+			if strings.EqualFold(s.platformUsers[i].Email, normEmail) {
+				pIdx = i
+				break
+			}
+		}
+		if pIdx >= 0 {
+			if s.platformUsers[pIdx].Status != "active" {
+				s.mu.RUnlock()
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "account_banned", "message": "This platform account has been suspended by an administrator."})
+				return
+			}
+			candidateHash = s.platformUsers[pIdx].PasswordHash
+			if candidateHash == "" && strings.EqualFold(normEmail, cfg.AdminEmail) {
+				candidateHash = cfg.AdminPasswordHash
+			}
+		} else if strings.EqualFold(normEmail, cfg.AdminEmail) && cfg.AdminPasswordHash != "" {
+			candidateHash = cfg.AdminPasswordHash
+		} else {
+			for _, eu := range s.users {
+				if strings.EqualFold(eu.Email, normEmail) && eu.Role != "super_admin" {
+					s.mu.RUnlock()
+					writeJSON(w, http.StatusForbidden, map[string]any{
+						"error":   "end_user_console_forbidden",
+						"message": "This account belongs to the integrated website End-User Directory and does not have OAuth Console access.",
+					})
+					return
+				}
+			}
+		}
+		s.mu.RUnlock()
+
+		// Phase 2: verify Argon2id password without holding global mutex.
+		verified := false
+		if candidateHash != "" {
+			verified, _ = auth.VerifyPasswordArgon2id(body.Password, candidateHash)
+		}
+
+		// Phase 3: write lock for lockout tracking or console session creation.
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if !verified {
+			s.loginFails[normEmail]++
+			dur := risk.BackoffDuration(s.loginFails[normEmail])
+			if dur > 0 {
+				s.lockUntil[normEmail] = time.Now().Add(dur)
+				writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid_credentials", "message": fmt.Sprintf("Invalid credentials. Exponential backoff active (%ds).", int(dur.Seconds()))})
+				return
+			}
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid_credentials", "message": "Invalid email or password."})
+			return
+		}
+
+		delete(s.loginFails, normEmail)
+		delete(s.lockUntil, normEmail)
+		nowISO := time.Now().UTC().Format(time.RFC3339)
+
+		pIdx = -1
+		for i := range s.platformUsers {
+			if strings.EqualFold(s.platformUsers[i].Email, normEmail) {
+				pIdx = i
+				break
+			}
+		}
+		var u authUser
+		if pIdx >= 0 {
+			if s.platformUsers[pIdx].Status != "active" {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "account_banned", "message": "This platform account has been suspended by an administrator."})
+				return
+			}
+			s.platformUsers[pIdx].LastLoginAt = nowISO
+			_ = s.persistPlatformUserLocked(s.platformUsers[pIdx])
+			u = s.buildConsoleAuthUserLocked(s.platformUsers[pIdx], "argon2id_password")
+		} else {
+			s.syncSuperAdminPlatformUserLocked(cfg.AdminEmail, cfg.AdminPasswordHash)
+			u = authUser{
+				Sub:      "usr_super_admin",
+				Email:    cfg.AdminEmail,
+				Name:     "System Admin",
+				Role:     "super_admin",
+				Provider: "argon2id_password",
+			}
+			q := s.resolveActorQuotaLocked(u)
+			u.Quota = &q
+		}
+		tok := "wm_sess_" + randomHex(18)
+		s.persistSessionLocked(tok, u)
+		s.setSessionCookie(w, r, tok)
+		writeJSON(w, http.StatusOK, map[string]any{"user": u, "quota": u.Quota, "sessionToken": tok})
+		return
+	}
+
+	// OAuth Downstream Website Login: authenticate against Integrated Website End-User Directory (users)
 	matchedIdx := -1
 	for i := range s.users {
 		if strings.ToLower(s.users[i].Email) == normEmail {
@@ -2354,11 +2471,12 @@ func (s *appServer) handleTotpVerify(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *appServer) handleAuthMe(w http.ResponseWriter, r *http.Request) {
-	tok, _ := extractSessionToken(r)
 	s.mu.Lock()
-	u, _ := s.resolveSessionLocked(tok)
+	u, _, _ := s.resolveConsoleActorLocked(r)
+	q := s.resolveActorQuotaLocked(u)
+	u.Quota = &q
 	s.mu.Unlock()
-	writeJSON(w, http.StatusOK, map[string]any{"user": u, "authenticated": true})
+	writeJSON(w, http.StatusOK, map[string]any{"user": u, "quota": q, "authenticated": true})
 }
 
 // ============================================================================
@@ -2459,10 +2577,14 @@ func (s *appServer) handleCacheSim(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *appServer) handleListApps(w http.ResponseWriter, _ *http.Request) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	writeJSON(w, http.StatusOK, map[string]any{"applications": s.apps})
+func (s *appServer) handleListApps(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	actor, _, _ := s.resolveConsoleActorLocked(r)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"applications": s.listAppsForActorLocked(actor),
+		"quota":        s.resolveActorQuotaLocked(actor),
+	})
 }
 
 func (s *appServer) handleCreateApp(w http.ResponseWriter, r *http.Request) {
@@ -2492,6 +2614,20 @@ func (s *appServer) handleCreateApp(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_uris", "message": "At least one http(s) redirect URI is required"})
 		return
 	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	actor, _, _ := s.resolveConsoleActorLocked(r)
+	quota := s.resolveActorQuotaLocked(actor)
+	if !quota.CanCreate {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"error":   "app_quota_exceeded",
+			"message": fmt.Sprintf("Application quota reached (%d/%d) for tier %s. Upgrade your tier to create more applications.", quota.Used, quota.Limit, quota.TierName),
+			"quota":   quota,
+		})
+		return
+	}
+
 	appTheme := defaultLoginTheme(strings.TrimSpace(body.Name))
 	created := oauthApplication{
 		ID:           "app_" + randomHex(4),
@@ -2501,15 +2637,17 @@ func (s *appServer) handleCreateApp(w http.ResponseWriter, r *http.Request) {
 		ClientSecret: "wms_" + randomHex(14),
 		RedirectUris: uris,
 		Scopes:       []string{"openid", "profile", "email", "offline_access"},
+		OwnerID:      actor.Sub,
 		CreatedAt:    time.Now().UTC().Format(time.RFC3339),
 		LoginTheme:   &appTheme,
 	}
-	s.mu.Lock()
 	s.apps = append([]oauthApplication{created}, s.apps...)
 	s.persistAppLocked(created)
-	appsCopy := append([]oauthApplication(nil), s.apps...)
-	s.mu.Unlock()
-	writeJSON(w, http.StatusCreated, map[string]any{"application": created, "applications": appsCopy})
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"application":  s.serializeAppForActorLocked(created, actor),
+		"applications": s.listAppsForActorLocked(actor),
+		"quota":        s.resolveActorQuotaLocked(actor),
+	})
 }
 
 func (s *appServer) handleUpdateApp(w http.ResponseWriter, r *http.Request) {
@@ -2546,8 +2684,13 @@ func (s *appServer) handleUpdateApp(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	actor, _, _ := s.resolveConsoleActorLocked(r)
 	for i := range s.apps {
 		if s.apps[i].ID == key || s.apps[i].ClientID == key {
+			if !s.canManageAppLocked(actor, s.apps[i]) {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden", "message": "You do not have permission to edit this application."})
+				return
+			}
 			if s.apps[i].Locked {
 				writeJSON(w, http.StatusLocked, map[string]any{"error": "application_locked", "message": "This application is locked. Unlock it before editing."})
 				return
@@ -2559,7 +2702,10 @@ func (s *appServer) handleUpdateApp(w http.ResponseWriter, r *http.Request) {
 				s.apps[i].Scopes = body.Scopes
 			}
 			s.persistAppLocked(s.apps[i])
-			writeJSON(w, http.StatusOK, map[string]any{"application": s.apps[i], "applications": s.apps})
+			writeJSON(w, http.StatusOK, map[string]any{
+				"application":  s.serializeAppForActorLocked(s.apps[i], actor),
+				"applications": s.listAppsForActorLocked(actor),
+			})
 			return
 		}
 	}
@@ -2570,8 +2716,13 @@ func (s *appServer) handleResetAppSecret(w http.ResponseWriter, r *http.Request)
 	key := strings.TrimSpace(r.PathValue("id"))
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	actor, _, _ := s.resolveConsoleActorLocked(r)
 	for i := range s.apps {
 		if s.apps[i].ID == key || s.apps[i].ClientID == key {
+			if !s.canManageAppLocked(actor, s.apps[i]) {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden", "message": "You do not have permission to reset this application secret."})
+				return
+			}
 			if s.apps[i].Locked {
 				writeJSON(w, http.StatusLocked, map[string]any{"error": "application_locked", "message": "This application is locked. Unlock it before resetting the client secret."})
 				return
@@ -2582,7 +2733,7 @@ func (s *appServer) handleResetAppSecret(w http.ResponseWriter, r *http.Request)
 				"ok":           true,
 				"clientId":     s.apps[i].ClientID,
 				"clientSecret": s.apps[i].ClientSecret,
-				"application":  s.apps[i],
+				"application":  s.serializeAppForActorLocked(s.apps[i], actor),
 			})
 			return
 		}
@@ -2594,8 +2745,13 @@ func (s *appServer) handleDeleteApp(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	actor, _, _ := s.resolveConsoleActorLocked(r)
 	for i, a := range s.apps {
 		if a.ID == id {
+			if !s.canManageAppLocked(actor, a) {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden", "message": "You do not have permission to delete this application."})
+				return
+			}
 			if a.Locked {
 				writeJSON(w, http.StatusLocked, map[string]any{"error": "application_locked", "message": "This application is locked and cannot be deleted. Unlock it first."})
 				return
@@ -2603,7 +2759,12 @@ func (s *appServer) handleDeleteApp(w http.ResponseWriter, r *http.Request) {
 			s.apps = append(s.apps[:i], s.apps[i+1:]...)
 			s.persistDeleteAppLocked(id)
 			s.persistAppLocksLocked()
-			writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "applications": s.apps})
+			s.persistAppDisabledLocked()
+			writeJSON(w, http.StatusOK, map[string]any{
+				"deleted":      true,
+				"applications": s.listAppsForActorLocked(actor),
+				"quota":        s.resolveActorQuotaLocked(actor),
+			})
 			return
 		}
 	}
@@ -2761,10 +2922,15 @@ func (s *appServer) handlePublicTheme(w http.ResponseWriter, r *http.Request) {
 
 func (s *appServer) handleGetAppTheme(w http.ResponseWriter, r *http.Request) {
 	key := strings.TrimSpace(r.PathValue("clientId"))
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	actor, _, _ := s.resolveConsoleActorLocked(r)
 	for _, a := range s.apps {
 		if a.ClientID == key || a.ID == key {
+			if !s.canManageAppLocked(actor, a) {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden", "message": "You do not have permission to view this application theme."})
+				return
+			}
 			theme := defaultLoginTheme(a.Name)
 			if a.LoginTheme != nil {
 				theme = normalizeLoginTheme(*a.LoginTheme, a.Name)
@@ -2789,8 +2955,13 @@ func (s *appServer) handleUpdateAppTheme(w http.ResponseWriter, r *http.Request)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	actor, _, _ := s.resolveConsoleActorLocked(r)
 	for i := range s.apps {
 		if s.apps[i].ClientID == key || s.apps[i].ID == key {
+			if !s.canManageAppLocked(actor, s.apps[i]) {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden", "message": "You do not have permission to edit this application theme."})
+				return
+			}
 			if s.apps[i].Locked {
 				writeJSON(w, http.StatusLocked, map[string]any{"error": "application_locked", "message": "This application is locked. Unlock it before changing its login theme."})
 				return
@@ -2803,7 +2974,7 @@ func (s *appServer) handleUpdateAppTheme(w http.ResponseWriter, r *http.Request)
 				"clientId":    s.apps[i].ClientID,
 				"appName":     s.apps[i].Name,
 				"theme":       normalized,
-				"application": s.apps[i],
+				"application": s.serializeAppForActorLocked(s.apps[i], actor),
 			})
 			return
 		}

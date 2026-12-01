@@ -122,6 +122,17 @@ func (s *appServer) loadExtensionSettingsLocked(ctx context.Context) {
 			}
 		}
 	}
+	// Load application disabled state
+	if raw, ok, err := s.repo.GetSetting(ctx, "app_disabled"); err == nil && ok && raw != "" {
+		var disabledMap map[string]bool
+		if json.Unmarshal([]byte(raw), &disabledMap) == nil {
+			for i := range s.apps {
+				if disabled, exists := disabledMap[s.apps[i].ID]; exists {
+					s.apps[i].Disabled = disabled
+				}
+			}
+		}
+	}
 	// Load per-user allowed methods
 	if raw, ok, err := s.repo.GetSetting(ctx, "user_allowed_methods"); err == nil && ok && raw != "" {
 		var mapMethods map[string]userAuthMethods
@@ -175,6 +186,21 @@ func (s *appServer) persistAppLocksLocked() {
 	}
 }
 
+func (s *appServer) persistAppDisabledLocked() {
+	if s.repo == nil {
+		return
+	}
+	disabledMap := make(map[string]bool, len(s.apps))
+	for _, a := range s.apps {
+		if a.Disabled {
+			disabledMap[a.ID] = true
+		}
+	}
+	if raw, err := json.Marshal(disabledMap); err == nil {
+		_ = s.repo.SetSetting(context.Background(), "app_disabled", string(raw))
+	}
+}
+
 func (s *appServer) persistUserAllowedMethodsLocked() {
 	if s.repo == nil {
 		return
@@ -212,9 +238,14 @@ func (s *appServer) handleToggleAppLock(w http.ResponseWriter, r *http.Request) 
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	actor, _, _ := s.resolveConsoleActorLocked(r)
 
 	for i := range s.apps {
 		if s.apps[i].ID == key || s.apps[i].ClientID == key {
+			if !s.canManageAppLocked(actor, s.apps[i]) {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden", "message": "You do not have permission to manage this application."})
+				return
+			}
 			if body.Locked != nil {
 				s.apps[i].Locked = *body.Locked
 			} else {
@@ -224,8 +255,43 @@ func (s *appServer) handleToggleAppLock(w http.ResponseWriter, r *http.Request) 
 			writeJSON(w, http.StatusOK, map[string]any{
 				"ok":           true,
 				"locked":       s.apps[i].Locked,
-				"application":  s.apps[i],
-				"applications": s.apps,
+				"application":  s.serializeAppForActorLocked(s.apps[i], actor),
+				"applications": s.listAppsForActorLocked(actor),
+			})
+			return
+		}
+	}
+	writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found", "message": "Application not found"})
+}
+
+func (s *appServer) handleToggleAppDisable(w http.ResponseWriter, r *http.Request) {
+	key := strings.TrimSpace(r.PathValue("id"))
+	var body struct {
+		Disabled *bool `json:"disabled"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	actor, _, _ := s.resolveConsoleActorLocked(r)
+
+	for i := range s.apps {
+		if s.apps[i].ID == key || s.apps[i].ClientID == key {
+			if !s.canManageAppLocked(actor, s.apps[i]) {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden", "message": "You do not have permission to manage this application."})
+				return
+			}
+			if body.Disabled != nil {
+				s.apps[i].Disabled = *body.Disabled
+			} else {
+				s.apps[i].Disabled = !s.apps[i].Disabled
+			}
+			s.persistAppDisabledLocked()
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":           true,
+				"disabled":     s.apps[i].Disabled,
+				"application":  s.serializeAppForActorLocked(s.apps[i], actor),
+				"applications": s.listAppsForActorLocked(actor),
 			})
 			return
 		}

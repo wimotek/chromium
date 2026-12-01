@@ -1,6 +1,7 @@
 import React, { Suspense, lazy, useCallback, useEffect, useState, useTransition } from 'react';
 import {
   LayoutDashboard,
+  UserCog,
   AppWindow,
   Share2,
   Users,
@@ -15,6 +16,7 @@ import {
   Loader2,
 } from 'lucide-react';
 import type {
+  AppQuotaStatus,
   AuthPolicyConfig,
   AuthUser,
   DbDriver,
@@ -25,6 +27,9 @@ import type {
   OAuthApplication,
   OidcFlowTrace,
   PasskeyCredential,
+  PlatformRole,
+  PlatformTierConfig,
+  PlatformUser,
   SigningKeyStatus,
   SocialConnector,
   SystemConfig,
@@ -35,13 +40,24 @@ import type {
 import { SUPPORTED_LOCALES, TRANSLATIONS, detectBrowserLocale, reorderConnectors } from './lib/i18n';
 import { DEFAULT_LOGIN_THEME, normalizeLoginTheme, resolveEffectiveIssuerUrl } from './lib/loginTheme';
 import { createTabPreloader, markTabVisited } from './lib/consolePreload';
+import { canAccessConsoleTab, defaultConsoleTabForRole } from './lib/tenantQuota';
 import { registerBrowserPasskey } from './lib/webauthn';
 import { BrandMark } from './components/ProviderIcons';
 import { HostedLoginCard } from './components/HostedLoginCard';
 
-type ConsoleTab = 'overview' | 'applications' | 'connectors' | 'users' | 'security' | 'login_lab' | 'sdks';
+type ConsoleTab =
+  | 'overview'
+  | 'platform_users'
+  | 'applications'
+  | 'connectors'
+  | 'users'
+  | 'security'
+  | 'login_lab'
+  | 'sdks';
 
 const loadOverviewView = () => import('./components/OverviewView').then((m) => ({ default: m.OverviewView }));
+const loadPlatformUsersView = () =>
+  import('./components/PlatformUsersView').then((m) => ({ default: m.PlatformUsersView }));
 const loadApplicationsView = () =>
   import('./components/ApplicationsView').then((m) => ({ default: m.ApplicationsView }));
 const loadConnectorsView = () => import('./components/ConnectorsView').then((m) => ({ default: m.ConnectorsView }));
@@ -54,6 +70,7 @@ const loadSdkDocsView = () => import('./components/SdkDocsView').then((m) => ({ 
 
 const consoleTabPreloader = createTabPreloader<ConsoleTab>({
   overview: loadOverviewView,
+  platform_users: loadPlatformUsersView,
   applications: loadApplicationsView,
   connectors: loadConnectorsView,
   users: loadIdentityDirectoryView,
@@ -67,6 +84,7 @@ const SocialOnboardingCard = lazy(() =>
   import('./components/SocialOnboardingCard').then((m) => ({ default: m.SocialOnboardingCard }))
 );
 const OverviewView = lazy(loadOverviewView);
+const PlatformUsersView = lazy(loadPlatformUsersView);
 const ApplicationsView = lazy(loadApplicationsView);
 const ConnectorsView = lazy(loadConnectorsView);
 const IdentityDirectoryView = lazy(loadIdentityDirectoryView);
@@ -190,6 +208,9 @@ export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [applications, setApplications] = useState<OAuthApplication[]>([]);
+  const [platformUsers, setPlatformUsers] = useState<PlatformUser[]>([]);
+  const [platformTiers, setPlatformTiers] = useState<PlatformTierConfig[]>([]);
+  const [appQuota, setAppQuota] = useState<AppQuotaStatus | null>(null);
   const [connectors, setConnectors] = useState<SocialConnector[]>(() =>
     Array.isArray(initialBoot?.connectors) ? initialBoot.connectors : []
   );
@@ -224,33 +245,41 @@ export default function App() {
   const [busyAuthProvider, setBusyAuthProvider] = useState<string | null>(null);
   const [authPhase, setAuthPhase] = useState<'verifying' | 'loading_console' | null>(null);
 
-  const handleSelectTab = useCallback((nextTab: ConsoleTab) => {
-    if (consoleTabPreloader.isLoaded(nextTab)) {
-      setPendingTab(null);
-      setActiveTab(nextTab);
-      setVisitedTabs((prev) => markTabVisited(prev, nextTab));
-      return;
-    }
-    void consoleTabPreloader.preload(nextTab);
-    setPendingTab(nextTab);
-    startTabTransition(() => {
-      setActiveTab(nextTab);
-      setVisitedTabs((prev) => markTabVisited(prev, nextTab));
-    });
-  }, []);
+  const handleSelectTab = useCallback(
+    (nextTab: ConsoleTab) => {
+      if (user && !canAccessConsoleTab(user.role, nextTab)) {
+        return;
+      }
+      if (consoleTabPreloader.isLoaded(nextTab)) {
+        setPendingTab(null);
+        setActiveTab(nextTab);
+        setVisitedTabs((prev) => markTabVisited(prev, nextTab));
+        return;
+      }
+      void consoleTabPreloader.preload(nextTab);
+      setPendingTab(nextTab);
+      startTabTransition(() => {
+        setActiveTab(nextTab);
+        setVisitedTabs((prev) => markTabVisited(prev, nextTab));
+      });
+    },
+    [user]
+  );
 
-  // Warm all Admin Console view chunks once authenticated so every sidebar tab opens instantly.
+  // Warm only the tabs allowed for the authenticated role so sidebar clicks are instant.
   useEffect(() => {
     if (!user || !sessionToken) return;
-    void consoleTabPreloader.preloadAll([
+    const allTabs: ConsoleTab[] = [
       'overview',
+      'platform_users',
       'applications',
       'connectors',
       'users',
       'security',
       'login_lab',
       'sdks',
-    ]);
+    ];
+    void consoleTabPreloader.preloadAll(allTabs.filter((tab) => canAccessConsoleTab(user.role, tab)));
   }, [user, sessionToken]);
 
   const t = TRANSLATIONS[locale];
@@ -307,59 +336,101 @@ export default function App() {
     [sessionToken, locale]
   );
 
-  const fetchProtectedData = useCallback(async (token?: string) => {
-    const headers: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
-    if (token && token !== 'cookie_session') {
-      headers.Authorization = `Bearer ${token}`;
-    }
-    const fetchOpts: RequestInit = { headers, credentials: 'include', cache: 'no-store' };
-    const [ovRes, appsRes, connRes, usersRes, policyRes] = await Promise.all([
-      fetch('/api/system/overview', fetchOpts),
-      fetch('/api/applications', fetchOpts),
-      fetch('/api/connectors', fetchOpts),
-      fetch('/api/users', fetchOpts),
-      fetch('/api/security/policy', fetchOpts),
-    ]);
-
-    if ([ovRes, appsRes, connRes, usersRes, policyRes].some((r) => r.status === 401)) {
-      setSessionToken(null);
-      setUser(null);
-      setAuthError('Session expired. Please sign in again.');
-      return;
-    }
-
-    if (ovRes.ok) {
-      const ov = await ovRes.json();
-      setConfig(ov.config);
-      setCounts(ov.counts);
-      setJwksKid(ov.jwksKid);
-      if (ov.signingKeyStatus) setSigningKeyStatus(ov.signingKeyStatus);
-      setCacheStats(ov.cacheStats);
-      if (ov.authPolicy) setAuthPolicy(ov.authPolicy);
-    }
-    if (appsRes.ok) {
-      const data = await appsRes.json();
-      setApplications(data.applications || []);
-      if (data.applications?.[0]?.clientId) {
-        setSelectedLabClientId((prev) => prev || data.applications[0].clientId);
+  const fetchProtectedData = useCallback(
+    async (token?: string, roleOverride?: string) => {
+      const headers: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
+      if (token && token !== 'cookie_session') {
+        headers.Authorization = `Bearer ${token}`;
       }
-    }
-    if (connRes.ok) {
-      const data = await connRes.json();
-      setConnectors(data.connectors || []);
-    }
-    if (usersRes.ok) {
-      const data = await usersRes.json();
-      setIdentityUsers(data.users || []);
-      setPasskeys(data.passkeys || []);
-      setWebhooks(data.webhooks || []);
-      setWebhookLogs(data.webhookLogs || []);
-    }
-    if (policyRes.ok) {
-      const data = await policyRes.json();
-      if (data.policy) setAuthPolicy(data.policy);
-    }
-  }, []);
+      const fetchOpts: RequestInit = { headers, credentials: 'include', cache: 'no-store' };
+      const effectiveRole = roleOverride ?? user?.role;
+      const isSuperAdmin = effectiveRole === 'super_admin';
+
+      if (!isSuperAdmin) {
+        const appsRes = await fetch('/api/applications', fetchOpts);
+        if (appsRes.status === 401) {
+          setSessionToken(null);
+          setUser(null);
+          setAppQuota(null);
+          setAuthError('Session expired. Please sign in again.');
+          return;
+        }
+        if (appsRes.ok) {
+          const data = await appsRes.json();
+          const apps: OAuthApplication[] = data.applications || [];
+          setApplications(apps);
+          if (data.quota) setAppQuota(data.quota);
+          setSelectedLabClientId((prev) => {
+            if (apps.some((a) => a.clientId === prev)) return prev;
+            return apps[0]?.clientId || '';
+          });
+        }
+        return;
+      }
+
+      const [ovRes, appsRes, connRes, usersRes, policyRes, platformUsersRes, platformTiersRes] = await Promise.all([
+        fetch('/api/system/overview', fetchOpts),
+        fetch('/api/applications', fetchOpts),
+        fetch('/api/connectors', fetchOpts),
+        fetch('/api/users', fetchOpts),
+        fetch('/api/security/policy', fetchOpts),
+        fetch('/api/platform-users', fetchOpts),
+        fetch('/api/platform-tiers', fetchOpts),
+      ]);
+
+      if ([ovRes, appsRes, connRes, usersRes, policyRes, platformUsersRes, platformTiersRes].some((r) => r.status === 401)) {
+        setSessionToken(null);
+        setUser(null);
+        setAppQuota(null);
+        setAuthError('Session expired. Please sign in again.');
+        return;
+      }
+
+      if (ovRes.ok) {
+        const ov = await ovRes.json();
+        setConfig(ov.config);
+        setCounts(ov.counts);
+        setJwksKid(ov.jwksKid);
+        if (ov.signingKeyStatus) setSigningKeyStatus(ov.signingKeyStatus);
+        setCacheStats(ov.cacheStats);
+        if (ov.authPolicy) setAuthPolicy(ov.authPolicy);
+      }
+      if (appsRes.ok) {
+        const data = await appsRes.json();
+        const apps: OAuthApplication[] = data.applications || [];
+        setApplications(apps);
+        if (data.quota) setAppQuota(data.quota);
+        if (apps[0]?.clientId) {
+          setSelectedLabClientId((prev) => prev || apps[0].clientId);
+        }
+      }
+      if (connRes.ok) {
+        const data = await connRes.json();
+        setConnectors(data.connectors || []);
+      }
+      if (usersRes.ok) {
+        const data = await usersRes.json();
+        setIdentityUsers(data.users || []);
+        setPasskeys(data.passkeys || []);
+        setWebhooks(data.webhooks || []);
+        setWebhookLogs(data.webhookLogs || []);
+      }
+      if (policyRes.ok) {
+        const data = await policyRes.json();
+        if (data.policy) setAuthPolicy(data.policy);
+      }
+      if (platformUsersRes.ok) {
+        const data = await platformUsersRes.json();
+        setPlatformUsers(data.users || []);
+        if (Array.isArray(data.tiers)) setPlatformTiers(data.tiers);
+      }
+      if (platformTiersRes.ok) {
+        const data = await platformTiersRes.json();
+        if (Array.isArray(data.tiers)) setPlatformTiers(data.tiers);
+      }
+    },
+    [user?.role]
+  );
 
   // Initial boot: use server-injected window.__WIMOTEK_BOOT__ for 0ms hosted login render,
   // falling back to a single combined /api/setup/status?client_id=... request if needed.
@@ -434,10 +505,15 @@ export default function App() {
             });
             if (meRes.ok && mounted) {
               const meData = await meRes.json();
-              if (meData?.user && meData.user.role === 'super_admin') {
+              const role = meData?.user?.role;
+              if (meData?.user && (role === 'super_admin' || role === 'developer')) {
+                const landingTab = defaultConsoleTabForRole(role) as ConsoleTab;
+                setActiveTab(landingTab);
+                setVisitedTabs(new Set<ConsoleTab>([landingTab]));
+                setAppQuota(meData.quota || meData.user.quota || null);
                 setUser(meData.user);
                 setSessionToken('cookie_session');
-                await fetchProtectedData('cookie_session');
+                await fetchProtectedData('cookie_session', role);
               }
             }
           } catch {
@@ -477,23 +553,28 @@ export default function App() {
       throw new Error(data.message || 'Setup failed');
     }
     setConfig(data.config);
+    setActiveTab('overview');
+    setVisitedTabs(new Set<ConsoleTab>(['overview']));
     setUser(data.user);
     setSessionToken(data.sessionToken);
-    await fetchProtectedData(data.sessionToken);
+    await fetchProtectedData(data.sessionToken, data.user?.role || 'super_admin');
   }
 
   async function handlePasswordSignIn(email: string, password: string) {
     setAuthError(null);
     setBusyAuthProvider('local_password');
     setAuthPhase('verifying');
-    // Warm the admin console bundle in parallel with Argon2id verification.
-    void consoleTabPreloader.preload('overview');
+    void consoleTabPreloader.preload('applications');
     try {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
-        body: JSON.stringify({ email, password }),
+        body: JSON.stringify({
+          email,
+          password,
+          loginContext: oauthAuthReq ? 'oauth' : 'console',
+        }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -509,16 +590,24 @@ export default function App() {
         window.location.assign(`/oauth/authorize/resume?auth_req=${encodeURIComponent(oauthAuthReq)}`);
         return;
       }
-      if (data.user?.role && data.user.role !== 'super_admin') {
+      const role = data.user?.role;
+      if (role !== 'super_admin' && role !== 'developer') {
         setAuthError(
           locale === 'zh-CN' || locale === 'zh-TW'
-            ? '认证成功，但该账号为普通成员 (member)，仅系统管理员 (super_admin) 可进入管理控制台。'
-            : 'Signed in, but this account has role "member". Only super_admin accounts can access the Admin Console.'
+            ? '该账号为集成网站终端用户，无权登录 OAuth 平台控制台。请使用平台用户账号登录。'
+            : 'This is an integrated website end-user account and cannot access the OAuth Console.'
         );
         return;
       }
+      const landingTab = defaultConsoleTabForRole(role) as ConsoleTab;
       setAuthPhase('loading_console');
-      await Promise.all([fetchProtectedData(data.sessionToken), consoleTabPreloader.preload('overview')]);
+      await Promise.all([
+        fetchProtectedData(data.sessionToken, role),
+        consoleTabPreloader.preload(landingTab),
+      ]);
+      setActiveTab(landingTab);
+      setVisitedTabs(new Set<ConsoleTab>([landingTab]));
+      setAppQuota(data.quota || data.user?.quota || null);
       setUser(data.user);
       setSessionToken(data.sessionToken);
     } catch (err) {
@@ -555,6 +644,14 @@ export default function App() {
     setActiveTab('overview');
     setPendingTab(null);
     setVisitedTabs(new Set<ConsoleTab>(['overview']));
+    setApplications([]);
+    setPlatformUsers([]);
+    setPlatformTiers([]);
+    setIdentityUsers([]);
+    setPasskeys([]);
+    setWebhooks([]);
+    setWebhookLogs([]);
+    setAppQuota(null);
     setSessionToken(null);
     setUser(null);
   }
@@ -662,6 +759,7 @@ export default function App() {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
+      if (data.quota) setAppQuota(data.quota);
       throw new Error(data.message || 'Failed to create application');
     }
     if (Array.isArray(data.applications)) {
@@ -669,8 +767,9 @@ export default function App() {
     } else if (data.application) {
       setApplications((prev) => [data.application, ...prev.filter((a) => a.id !== data.application.id)]);
     }
+    if (data.quota) setAppQuota(data.quota);
     if (sessionToken) {
-      void fetchProtectedData(sessionToken);
+      void fetchProtectedData(sessionToken, user?.role);
     }
   }
 
@@ -689,7 +788,7 @@ export default function App() {
     } else if (data.application) {
       setApplications((prev) => prev.map((a) => (a.id === id ? data.application : a)));
     } else if (sessionToken) {
-      await fetchProtectedData(sessionToken);
+      await fetchProtectedData(sessionToken, user?.role);
     }
   }
 
@@ -720,8 +819,9 @@ export default function App() {
     } else {
       setApplications((prev) => prev.filter((a) => a.id !== id));
     }
+    if (data.quota) setAppQuota(data.quota);
     if (sessionToken) {
-      void fetchProtectedData(sessionToken);
+      void fetchProtectedData(sessionToken, user?.role);
     }
   }
 
@@ -734,6 +834,23 @@ export default function App() {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new Error(data.message || 'Failed to toggle application lock');
+    }
+    if (Array.isArray(data.applications)) {
+      setApplications(data.applications);
+    } else if (data.application) {
+      setApplications((prev) => prev.map((a) => (a.id === id ? data.application : a)));
+    }
+  }
+
+  async function handleToggleAppDisable(id: string, disabled: boolean) {
+    const res = await authFetch(`/api/applications/${encodeURIComponent(id)}/disable`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ disabled }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.message || 'Failed to toggle application status');
     }
     if (Array.isArray(data.applications)) {
       setApplications(data.applications);
@@ -1148,6 +1265,89 @@ export default function App() {
     }
   }
 
+  async function handleUpdatePlatformTiers(tiers: PlatformTierConfig[]) {
+    const res = await authFetch('/api/platform-tiers', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tiers }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.message || 'Failed to update platform tiers');
+    if (Array.isArray(data.tiers)) setPlatformTiers(data.tiers);
+    if (Array.isArray(data.users)) setPlatformUsers(data.users);
+  }
+
+  async function handleCreatePlatformUser(payload: {
+    email: string;
+    displayName: string;
+    password: string;
+    role: PlatformRole;
+    tierId: string;
+    maxAppsOverride: number | null;
+  }) {
+    const res = await authFetch('/api/platform-users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.message || 'Failed to create platform user');
+    if (Array.isArray(data.users)) setPlatformUsers(data.users);
+  }
+
+  async function handleUpdatePlatformUser(
+    userId: string,
+    payload: {
+      displayName: string;
+      role: PlatformRole;
+      tierId: string;
+      maxAppsOverride: number | null;
+    }
+  ) {
+    const res = await authFetch(`/api/platform-users/${encodeURIComponent(userId)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.message || 'Failed to update platform user');
+    if (Array.isArray(data.users)) setPlatformUsers(data.users);
+  }
+
+  async function handleResetPlatformUserPassword(userId: string, password: string) {
+    const res = await authFetch(`/api/platform-users/${encodeURIComponent(userId)}/password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.message || 'Failed to reset platform user password');
+  }
+
+  async function handleTogglePlatformUserStatus(userId: string, status: 'active' | 'banned') {
+    const res = await authFetch(`/api/platform-users/${encodeURIComponent(userId)}/status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.message || 'Failed to update platform user status');
+    if (Array.isArray(data.users)) setPlatformUsers(data.users);
+  }
+
+  async function handleDeletePlatformUser(userId: string, cascade: boolean) {
+    const res = await authFetch(
+      `/api/platform-users/${encodeURIComponent(userId)}${cascade ? '?cascade=true' : ''}`,
+      { method: 'DELETE' }
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.message || 'Failed to delete platform user');
+    if (Array.isArray(data.users)) setPlatformUsers(data.users);
+    if (cascade && sessionToken) {
+      void fetchProtectedData(sessionToken, user?.role);
+    }
+  }
+
   async function handleSavePolicy(next: AuthPolicyConfig) {
     const res = await authFetch('/api/security/policy', {
       method: 'PUT',
@@ -1167,19 +1367,23 @@ export default function App() {
     }
     setLatestTrace(result.trace);
     if (!sessionToken) {
-      if (result.user.role && result.user.role !== 'super_admin') {
+      if (result.user.role !== 'super_admin' && result.user.role !== 'developer') {
         setAuthError(
           locale === 'zh-CN' || locale === 'zh-TW'
-            ? `账号 ${result.user.email} 认证成功（普通用户），但访问管理控制台需要系统管理员（Super Admin）权限。`
-            : `Signed in as ${result.user.email} (member), but console access requires a Super Admin account.`
+            ? `账号 ${result.user.email} 为集成网站终端用户，无权进入平台控制台。`
+            : `Signed in as ${result.user.email} (end-user), which does not have platform console access.`
         );
         return;
       }
+      const landingTab = defaultConsoleTabForRole(result.user.role) as ConsoleTab;
+      setActiveTab(landingTab);
+      setVisitedTabs(new Set<ConsoleTab>([landingTab]));
+      setAppQuota(result.user.quota || null);
       setUser(result.user);
       setSessionToken(result.sessionToken);
-      void fetchProtectedData(result.sessionToken);
+      void fetchProtectedData(result.sessionToken, result.user.role);
     } else {
-      void fetchProtectedData(sessionToken);
+      void fetchProtectedData(sessionToken, user?.role);
     }
   }
 
@@ -1319,9 +1523,12 @@ export default function App() {
     );
   }
 
-  // Screen 3: Authenticated Admin Console (Production — 7 Core Modules Only)
-  const navItems: { id: ConsoleTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
+  // Screen 3: Authenticated Console (Production — Role-Isolated Core Modules)
+  const isSuperAdmin = user.role === 'super_admin';
+  const isZh = locale === 'zh-CN' || locale === 'zh-TW';
+  const allNavItems: { id: ConsoleTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
     { id: 'overview', label: t.navOverview, icon: LayoutDashboard },
+    { id: 'platform_users', label: t.navPlatformUsers, icon: UserCog },
     { id: 'applications', label: t.navApplications, icon: AppWindow },
     { id: 'connectors', label: t.navConnectors, icon: Share2 },
     { id: 'users', label: t.navUsers, icon: Users },
@@ -1329,9 +1536,25 @@ export default function App() {
     { id: 'login_lab', label: t.navLoginLab, icon: Fingerprint },
     { id: 'sdks', label: t.navSdks, icon: BookOpen },
   ];
+  const navItems = allNavItems.filter((item) => canAccessConsoleTab(user.role, item.id));
 
-  const highlightedTab = isTabPending && pendingTab ? pendingTab : activeTab;
+  const effectiveActiveTab: ConsoleTab = canAccessConsoleTab(user.role, activeTab)
+    ? activeTab
+    : (defaultConsoleTabForRole(user.role) as ConsoleTab);
+  const highlightedTab = isTabPending && pendingTab && canAccessConsoleTab(user.role, pendingTab) ? pendingTab : effectiveActiveTab;
   const activeNav = navItems.find((n) => n.id === highlightedTab) || navItems[0];
+
+  const roleSummaryLabel = isSuperAdmin
+    ? isZh
+      ? '超级管理员'
+      : 'Super Admin'
+    : appQuota
+      ? isZh
+        ? `普通用户 · ${appQuota.tierNameZh} (${appQuota.unlimited ? `${appQuota.used}/不限` : `${appQuota.used}/${appQuota.limit}`})`
+        : `Developer · ${appQuota.tierName} (${appQuota.unlimited ? `${appQuota.used}/∞` : `${appQuota.used}/${appQuota.limit}`})`
+      : isZh
+        ? '普通用户'
+        : 'Developer';
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-[#0B0F19] text-slate-900 dark:text-slate-100 flex">
@@ -1353,7 +1576,7 @@ export default function App() {
               <button
                 key={item.id}
                 type="button"
-                aria-current={item.id === activeTab ? 'page' : undefined}
+                aria-current={item.id === effectiveActiveTab ? 'page' : undefined}
                 onMouseEnter={() => void consoleTabPreloader.preload(item.id)}
                 onFocus={() => void consoleTabPreloader.preload(item.id)}
                 onClick={() => handleSelectTab(item.id)}
@@ -1375,9 +1598,20 @@ export default function App() {
         </nav>
 
         <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
-          <div className="text-xs min-w-0">
+          <div className="text-xs min-w-0 space-y-0.5">
             <div className="font-medium text-slate-900 dark:text-white truncate">{user.name}</div>
             <div className="text-slate-500 dark:text-slate-400 truncate font-mono">{user.email}</div>
+            <div className="pt-1">
+              <span
+                className={`inline-flex items-center px-2 py-0.5 rounded text-[10px] font-medium ${
+                  isSuperAdmin
+                    ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300'
+                    : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                }`}
+              >
+                {roleSummaryLabel}
+              </span>
+            </div>
           </div>
           <button
             type="button"
@@ -1417,7 +1651,7 @@ export default function App() {
                   <button
                     key={item.id}
                     type="button"
-                    aria-current={item.id === activeTab ? 'page' : undefined}
+                    aria-current={item.id === effectiveActiveTab ? 'page' : undefined}
                     onMouseEnter={() => void consoleTabPreloader.preload(item.id)}
                     onFocus={() => void consoleTabPreloader.preload(item.id)}
                     onClick={() => {
@@ -1437,9 +1671,10 @@ export default function App() {
               })}
             </nav>
             <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
-              <div className="text-xs min-w-0">
+              <div className="text-xs min-w-0 space-y-0.5">
                 <div className="font-medium text-slate-900 dark:text-white truncate">{user.name}</div>
                 <div className="text-slate-500 dark:text-slate-400 truncate font-mono">{user.email}</div>
+                <div className="text-[11px] text-indigo-600 dark:text-indigo-400 font-medium">{roleSummaryLabel}</div>
               </div>
               <button
                 type="button"
@@ -1520,8 +1755,8 @@ export default function App() {
                 effectiveIssuerUrl === config.issuerUrl ? config : { ...config, issuerUrl: effectiveIssuerUrl };
               return (
                 <>
-                  {visitedTabs.has('overview') && (
-                    <KeepAlivePane active={activeTab === 'overview'}>
+                  {isSuperAdmin && visitedTabs.has('overview') && (
+                    <KeepAlivePane active={effectiveActiveTab === 'overview'}>
                       <OverviewView
                         locale={locale}
                         config={effectiveConfig}
@@ -1536,16 +1771,38 @@ export default function App() {
                     </KeepAlivePane>
                   )}
 
+                  {isSuperAdmin && visitedTabs.has('platform_users') && (
+                    <KeepAlivePane active={effectiveActiveTab === 'platform_users'}>
+                      <PlatformUsersView
+                        locale={locale}
+                        currentUser={user}
+                        platformUsers={platformUsers}
+                        platformTiers={platformTiers}
+                        onUpdateTiers={handleUpdatePlatformTiers}
+                        onCreatePlatformUser={handleCreatePlatformUser}
+                        onUpdatePlatformUser={handleUpdatePlatformUser}
+                        onResetPlatformUserPassword={handleResetPlatformUserPassword}
+                        onTogglePlatformUserStatus={handleTogglePlatformUserStatus}
+                        onDeletePlatformUser={handleDeletePlatformUser}
+                        onNavigateToEndUsers={() => handleSelectTab('users')}
+                      />
+                    </KeepAlivePane>
+                  )}
+
                   {visitedTabs.has('applications') && (
-                    <KeepAlivePane active={activeTab === 'applications'}>
+                    <KeepAlivePane active={effectiveActiveTab === 'applications'}>
                       <ApplicationsView
                         locale={locale}
                         applications={applications}
+                        currentUser={user}
+                        quota={appQuota}
+                        isSuperAdmin={isSuperAdmin}
                         onCreateApp={handleCreateApp}
                         onUpdateApp={handleUpdateApp}
                         onResetSecret={handleResetAppSecret}
                         onDeleteApp={handleDeleteApp}
                         onToggleLock={handleToggleAppLock}
+                        onToggleDisable={handleToggleAppDisable}
                         onTestAppFlow={(clientId) => {
                           setSelectedLabClientId(clientId);
                           handleSelectTab('login_lab');
@@ -1554,8 +1811,8 @@ export default function App() {
                     </KeepAlivePane>
                   )}
 
-                  {visitedTabs.has('connectors') && (
-                    <KeepAlivePane active={activeTab === 'connectors'}>
+                  {isSuperAdmin && visitedTabs.has('connectors') && (
+                    <KeepAlivePane active={effectiveActiveTab === 'connectors'}>
                       <ConnectorsView
                         locale={locale}
                         issuerUrl={effectiveIssuerUrl}
@@ -1573,8 +1830,8 @@ export default function App() {
                     </KeepAlivePane>
                   )}
 
-                  {visitedTabs.has('users') && (
-                    <KeepAlivePane active={activeTab === 'users'}>
+                  {isSuperAdmin && visitedTabs.has('users') && (
+                    <KeepAlivePane active={effectiveActiveTab === 'users'}>
                       <IdentityDirectoryView
                         locale={locale}
                         currentUser={user}
@@ -1601,12 +1858,13 @@ export default function App() {
                         onDeletePasskey={handleDeletePasskey}
                         onCreateWebhook={handleCreateWebhook}
                         onDeleteWebhook={handleDeleteWebhook}
+                        onOpenPlatformUsers={() => handleSelectTab('platform_users')}
                       />
                     </KeepAlivePane>
                   )}
 
-                  {visitedTabs.has('security') && (
-                    <KeepAlivePane active={activeTab === 'security'}>
+                  {isSuperAdmin && visitedTabs.has('security') && (
+                    <KeepAlivePane active={effectiveActiveTab === 'security'}>
                       <SecurityPolicyView
                         locale={locale}
                         policy={authPolicy}
@@ -1618,7 +1876,7 @@ export default function App() {
                   )}
 
                   {visitedTabs.has('login_lab') && (
-                    <KeepAlivePane active={activeTab === 'login_lab'}>
+                    <KeepAlivePane active={effectiveActiveTab === 'login_lab'}>
                       <LoginLabView
                         locale={locale}
                         issuerUrl={effectiveIssuerUrl}
@@ -1631,7 +1889,7 @@ export default function App() {
                         selectedClientId={selectedLabClientId}
                         onSelectClientId={setSelectedLabClientId}
                         onSaveTheme={handleSaveAppTheme}
-                        onUpdateIssuerUrl={handleUpdateIssuerUrl}
+                        onUpdateIssuerUrl={isSuperAdmin ? handleUpdateIssuerUrl : undefined}
                         onPasswordSignIn={handlePasswordSignIn}
                         onSocialSignIn={handleSocialSignIn}
                         onAuthCompleted={handleAuthCompleted}
@@ -1641,7 +1899,7 @@ export default function App() {
                   )}
 
                   {visitedTabs.has('sdks') && (
-                    <KeepAlivePane active={activeTab === 'sdks'}>
+                    <KeepAlivePane active={effectiveActiveTab === 'sdks'}>
                       <SdkDocsView
                         locale={locale}
                         issuerUrl={effectiveIssuerUrl}

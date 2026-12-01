@@ -254,7 +254,7 @@ func (s *appServer) handleUpdateAppThemeAuth(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	s.requireAdmin(s.handleUpdateAppTheme)(w, r)
+	s.requireConsoleAuth(s.handleUpdateAppTheme)(w, r)
 }
 
 func (s *appServer) handleCreateAIHandoffToken(w http.ResponseWriter, r *http.Request) {
@@ -298,6 +298,7 @@ func (s *appServer) handleCreateAIHandoffToken(w http.ResponseWriter, r *http.Re
 	}
 
 	s.mu.Lock()
+	actor, _, _ := s.resolveConsoleActorLocked(r)
 	var matched *oauthApplication
 	for i := range s.apps {
 		if s.apps[i].ClientID == key || s.apps[i].ID == key {
@@ -309,6 +310,11 @@ func (s *appServer) handleCreateAIHandoffToken(w http.ResponseWriter, r *http.Re
 	if matched == nil {
 		s.mu.Unlock()
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "application_not_found"})
+		return
+	}
+	if !s.canManageAppLocked(actor, *matched) {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden", "message": "You do not have permission to generate AI handoff tokens for this application."})
 		return
 	}
 
@@ -376,10 +382,15 @@ func (s *appServer) handleCreateAIHandoffToken(w http.ResponseWriter, r *http.Re
 
 func (s *appServer) handleListAIHandoffTokens(w http.ResponseWriter, r *http.Request) {
 	key := strings.TrimSpace(r.PathValue("clientId"))
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	actor, _, _ := s.resolveConsoleActorLocked(r)
 	for _, a := range s.apps {
 		if a.ClientID == key || a.ID == key {
+			if !s.canManageAppLocked(actor, a) {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden", "message": "You do not have permission to view tokens for this application."})
+				return
+			}
 			writeJSON(w, http.StatusOK, map[string]any{
 				"clientId": a.ClientID,
 				"tokens":   s.serializeAIHandoffTokensLocked(a.ClientID),
@@ -395,9 +406,14 @@ func (s *appServer) handleRevokeAIHandoffToken(w http.ResponseWriter, r *http.Re
 	tokenID := strings.TrimSpace(r.PathValue("id"))
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	actor, _, _ := s.resolveConsoleActorLocked(r)
 	clientID := ""
 	for _, a := range s.apps {
 		if a.ClientID == key || a.ID == key {
+			if !s.canManageAppLocked(actor, a) {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden", "message": "You do not have permission to revoke tokens for this application."})
+				return
+			}
 			clientID = a.ClientID
 			break
 		}

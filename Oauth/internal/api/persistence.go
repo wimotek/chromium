@@ -232,6 +232,7 @@ func (s *appServer) loadStateFromDBLocked(ctx context.Context) {
 				ClientSecret: plainSecret,
 				RedirectUris: uris,
 				Scopes:       scopes,
+				OwnerID:      rec.OwnerID,
 				CreatedAt:    formatUnixISO(rec.CreatedAt),
 				LoginTheme:   themePtr,
 			})
@@ -407,6 +408,9 @@ func (s *appServer) loadStateFromDBLocked(ctx context.Context) {
 
 	// 6. Extension settings (App locks, Per-User Allowed Methods, Backup retention config)
 	s.loadExtensionSettingsLocked(ctx)
+
+	// 7. Commercial Platform Users & Tier Quotas (strictly separated from end-user Identity Directory)
+	s.loadPlatformStateLocked(ctx)
 }
 
 func (s *appServer) syncPasskeyCountsLocked() {
@@ -464,6 +468,7 @@ func (s *appServer) persistAppLocked(a oauthApplication) {
 		RedirectUrisJSON: string(urisJSON),
 		ScopesJSON:       string(scopesJSON),
 		LoginThemeJSON:   themeJSON,
+		OwnerID:          a.OwnerID,
 		CreatedAt:        parseISOUnix(a.CreatedAt),
 	})
 }
