@@ -38,6 +38,7 @@ import {
 import { DomainsPanel, type ProductionDomain } from './components/DomainsPanel';
 import { UsersPanel, type ProductionTierPolicy, type ProductionUser } from './components/UsersPanel';
 import { ApiMcpPanel, type ProductionApiKey } from './components/ApiMcpPanel';
+import { useToastSetter } from './lib/toast';
 import {
   AuditBackupPanel,
   type ProductionAuditLog,
@@ -56,6 +57,7 @@ interface SetupStatus {
   locked: boolean;
   oauth_active: boolean;
   oauth_auto_redirect: boolean;
+  oauth_login_mode?: 'direct_redirect' | 'local_button';
   oauth_issuer_url: string;
   oauth_client_id: string;
   admin_path: string;
@@ -155,6 +157,7 @@ interface SettingsState {
   oauthSecretHint?: string;
   oauthWebhookSecretConfigured?: boolean;
   oauthAutoRedirect: boolean;
+  oauthLoginMode?: 'direct_redirect' | 'local_button';
   oauthIssuerUrl: string;
   oauthClientId: string;
   oauthRedirectUri: string;
@@ -517,9 +520,9 @@ export default function App() {
   // Interstitial editors state (307 + Invalid URL recovery)
   const [interstitialMode, setInterstitialMode] = useState<'307' | 'invalid'>('307');
   const [interstitial, setInterstitial] = useState<InterstitialConfig | null>(null);
-  const [interstitialMsg, setInterstitialMsg] = useState('');
+  const setInterstitialMsg = useToastSetter('auto');
   const [invalidInterstitial, setInvalidInterstitial] = useState<InvalidInterstitialConfig | null>(null);
-  const [invalidMsg, setInvalidMsg] = useState('');
+  const setInvalidMsg = useToastSetter('auto');
 
   // Settings state
   const [settings, setSettings] = useState<SettingsState | null>(null);
@@ -531,14 +534,14 @@ export default function App() {
   const [showSmtpPassword, setShowSmtpPassword] = useState(false);
   const [smtpTestEmail, setSmtpTestEmail] = useState('');
   const [smtpTesting, setSmtpTesting] = useState(false);
-  const [smtpTestMsg, setSmtpTestMsg] = useState('');
-  const [smtpTestErr, setSmtpTestErr] = useState('');
+  const setSmtpTestMsg = useToastSetter('success');
+  const setSmtpTestErr = useToastSetter('error');
   const [smtpPresetHint, setSmtpPresetHint] = useState('');
   const [showOAuthAdvanced, setShowOAuthAdvanced] = useState(false);
-  const [settingsMsg, setSettingsMsg] = useState('');
+  const setSettingsMsg = useToastSetter('auto');
   const [oauthConnecting, setOauthConnecting] = useState(false);
-  const [oauthConnectError, setOauthConnectError] = useState('');
-  const [oauthConnectMsg, setOauthConnectMsg] = useState('');
+  const setOauthConnectError = useToastSetter('error');
+  const setOauthConnectMsg = useToastSetter('success');
 
   const isAdmin = user?.role === 'super_admin' || user?.role === 'admin';
   const canUseApiMcp = isAdmin || Boolean(user?.canUseApiMcp);
@@ -1153,13 +1156,18 @@ export default function App() {
   }
 
   async function handleLogout() {
-    await fetch('/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
+    const res = await fetch('/logout', { method: 'POST', credentials: 'include' }).catch(() => null);
+    const body = res ? await res.json().catch(() => ({})) : {};
+    if (body?.redirect === '/logged-out') {
+      window.location.assign('/logged-out');
+      return;
+    }
     setUser(null);
     setPendingOAuth(null);
     setAuthMode('login');
     setLoginError('');
     window.history.replaceState({}, '', '/');
-    // Refresh setup status so registration toggle changes are reflected on login screen immediately
+    // Refresh setup status so registration / login-mode toggle changes are reflected immediately
     fetch('/api/setup/status', { cache: 'no-store' })
       .then((r) => r.json())
       .then((st) => {
@@ -1211,11 +1219,13 @@ export default function App() {
     setOauthConnectError('');
     setOauthConnectMsg('');
     try {
+      const loginMode = settings.oauthLoginMode === 'direct_redirect' ? 'direct_redirect' : 'local_button';
       const payload: Record<string, unknown> = {
         oauthIssuerUrl: settings.oauthIssuerUrl,
         oauthClientId: settings.oauthClientId,
         oauthRedirectUri: settings.oauthRedirectUri,
-        oauthAutoRedirect: false,
+        oauthLoginMode: loginMode,
+        oauthAutoRedirect: loginMode === 'direct_redirect',
       };
       if (oauthClientSecret.trim()) {
         payload.oauthClientSecret = oauthClientSecret.trim();
@@ -1277,7 +1287,12 @@ export default function App() {
       allowRegistration: _ignoreAllowRegistration,
       ...restSettings
     } = settings;
-    const payload: Record<string, unknown> = { ...restSettings, oauthAutoRedirect: false };
+    const loginMode = settings.oauthLoginMode === 'direct_redirect' ? 'direct_redirect' : 'local_button';
+    const payload: Record<string, unknown> = {
+      ...restSettings,
+      oauthLoginMode: loginMode,
+      oauthAutoRedirect: loginMode === 'direct_redirect',
+    };
     if (oauthClientSecret.trim()) {
       payload.oauthClientSecret = oauthClientSecret.trim();
     }
@@ -2131,7 +2146,6 @@ export default function App() {
                         className="w-full p-3 font-mono text-[11px] rounded-lg bg-slate-950 text-slate-100 border border-slate-700"
                       />
                     )}
-                    {interstitialMsg && <p className="text-emerald-600">{interstitialMsg}</p>}
                   </form>
 
                   <section className="lg:col-span-6 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] overflow-hidden">
@@ -2280,7 +2294,6 @@ export default function App() {
                         className="w-full p-3 font-mono text-[11px] rounded-lg bg-slate-950 text-slate-100 border border-slate-700"
                       />
                     )}
-                    {invalidMsg && <p className="text-emerald-600">{invalidMsg}</p>}
                   </form>
 
                   <section className="lg:col-span-6 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-[10px] overflow-hidden">
@@ -2317,7 +2330,6 @@ export default function App() {
                 </p>
               </div>
               <div className="flex items-center gap-3">
-                {settingsMsg && <span className="text-emerald-600 font-medium">{settingsMsg}</span>}
                 {isAdmin && (
                   <button type="submit" className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-medium whitespace-nowrap shrink-0">
                     保存配置
@@ -2413,8 +2425,6 @@ export default function App() {
                       ? `当前已连接 ${settings.oauthIssuerUrl} (Client ID: ${settings.oauthClientId})。`
                       : '填写 Issuer URL、Client ID、Client Secret 与 Callback 回调地址后，点击右侧「连接 OAuth」校验通过才会启用。'}
                   </p>
-                  {oauthConnectError && <p className="text-red-600 font-medium">{oauthConnectError}</p>}
-                  {oauthConnectMsg && <p className="text-emerald-600 font-medium">{oauthConnectMsg}</p>}
                 </div>
                 {isAdmin && (
                   <div className="flex items-center gap-2 shrink-0">
@@ -2508,9 +2518,34 @@ export default function App() {
                     disabled={!isAdmin}
                     value={settings.oauthRedirectUri}
                     onChange={(e) => setSettings({ ...settings, oauthRedirectUri: e.target.value })}
-                    placeholder="https://u.wimotek.com/auth/callback"
+                    placeholder="https://wimotek.com/auth/callback"
                     className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
                   />
+                </label>
+
+                <label className="space-y-1 md:col-span-2">
+                  <span className="text-slate-600 dark:text-slate-400">
+                    登录入口模式 (<span className="font-mono">OAUTH_LOGIN_MODE</span> · 实时切换)
+                  </span>
+                  <select
+                    disabled={!isAdmin}
+                    value={settings.oauthLoginMode || (settings.oauthAutoRedirect ? 'direct_redirect' : 'local_button')}
+                    onChange={(e) => {
+                      const nextMode = e.target.value === 'direct_redirect' ? 'direct_redirect' : 'local_button';
+                      setSettings({
+                        ...settings,
+                        oauthLoginMode: nextMode,
+                        oauthAutoRedirect: nextMode === 'direct_redirect',
+                      });
+                    }}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+                  >
+                    <option value="local_button">模式 B (local_button)：本地登录页 + wimotek/Oauth 按钮（退出直接回到登录页）</option>
+                    <option value="direct_redirect">模式 A (direct_redirect)：未登录直接跳转 wimotek/Oauth（退出进入静态 /logged-out 防死循环）</option>
+                  </select>
+                  <p className="text-[11px] text-slate-500">
+                    只需配置以上 5 项参数，授权/令牌/用户信息/JWKS 端点全部由 <span className="font-mono">/.well-known/openid-configuration</span> 自动发现并缓存，内置瞬断（522/525）自动重建连接重试。
+                  </p>
                 </label>
               </div>
 
@@ -2875,8 +2910,6 @@ export default function App() {
                   {smtpTesting ? '发送中...' : '发送测试邮件'}
                 </button>
               </div>
-              {smtpTestMsg && <p className="text-emerald-600 dark:text-emerald-400 font-medium">{smtpTestMsg}</p>}
-              {smtpTestErr && <p className="text-red-600 dark:text-red-400 font-medium">{smtpTestErr}</p>}
             </section>
           </form>
         )}

@@ -5,9 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
 	"strings"
 	"sync"
@@ -133,8 +133,37 @@ func ClassifyHTTPStatus(code int) (string, string) {
 	return "invalid", fmt.Sprintf("HTTP %d 响应异常", code)
 }
 
+const (
+	browserUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	browserAccept    = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
+	browserLang      = "zh-CN,zh;q=0.9,en;q=0.8"
+	maxRedirects     = 8
+)
+
 var errBlockedDestination = errors.New("blocked internal destination")
 var errTooManyRedirects = errors.New("too many redirects")
+
+func isTransientHTTPStatus(code int) bool {
+	return code == http.StatusBadGateway ||
+		code == http.StatusServiceUnavailable ||
+		code == http.StatusGatewayTimeout ||
+		(code >= 520 && code <= 526)
+}
+
+func isTransientProbeError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errBlockedDestination) || errors.Is(err, errTooManyRedirects) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "connection reset") || strings.Contains(lower, "eof") || strings.Contains(lower, "broken pipe")
+}
 
 func classifyProbeError(err error, timeoutSec int) string {
 	if err == nil {
@@ -144,7 +173,7 @@ func classifyProbeError(err error, timeoutSec int) string {
 		return "禁止探测内网或本机地址"
 	}
 	if errors.Is(err, errTooManyRedirects) {
-		return "目标网址重定向次数过多 (>5)"
+		return fmt.Sprintf("目标网址重定向次数过多 (>%d)", maxRedirects)
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return fmt.Sprintf("连接超时 (%ds)", timeoutSec)
@@ -204,24 +233,42 @@ func newSafeHTTPClient(timeout time.Duration) *http.Client {
 			if len(ips) == 0 {
 				return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
 			}
-			var selected net.IP
+			// Strict SSRF check on every resolved address before dialing.
+			var v4s, v6s []net.IP
 			for _, ipAddr := range ips {
 				if IsBlockedIP(ipAddr.IP) {
 					return nil, errBlockedDestination
 				}
-				if selected == nil {
-					selected = ipAddr.IP
+				if v4 := ipAddr.IP.To4(); v4 != nil {
+					v4s = append(v4s, v4)
+				} else {
+					v6s = append(v6s, ipAddr.IP)
 				}
 			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(selected.String(), port))
+			// Prefer IPv4 first and fall back across validated IPs so dual-stack hosts don't fail on IPv4-only nodes.
+			candidates := append(v4s, v6s...)
+			var lastErr error
+			for _, ip := range candidates {
+				conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+				if dialErr == nil {
+					return conn, nil
+				}
+				lastErr = dialErr
+				if ctx.Err() != nil {
+					break
+				}
+			}
+			return nil, lastErr
 		},
 	}
 
+	jar, _ := cookiejar.New(nil)
 	return &http.Client{
 		Timeout:   timeout,
 		Transport: transport,
+		Jar:       jar,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
+			if len(via) >= maxRedirects {
 				return errTooManyRedirects
 			}
 			scheme := strings.ToLower(req.URL.Scheme)
@@ -236,8 +283,68 @@ func newSafeHTTPClient(timeout time.Duration) *http.Client {
 	}
 }
 
-// Probe performs a fast, bounded, SSRF-safe reachability check against rawURL.
-func Probe(parentCtx context.Context, rawURL string, timeoutSec int) Result {
+func runSingleProbeAttempt(parentCtx context.Context, targetURL string, clamped int, started time.Time, clientFactory func(time.Duration) *http.Client) (Result, bool) {
+	timeout := time.Duration(clamped) * time.Second
+	ctx, cancel := context.WithTimeout(parentCtx, timeout)
+	defer cancel()
+
+	client := clientFactory(timeout)
+
+	doReq := func(method string) (*http.Response, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, method, targetURL, nil)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("User-Agent", browserUserAgent)
+		req.Header.Set("Accept", browserAccept)
+		req.Header.Set("Accept-Language", browserLang)
+		req.Header.Set("Cache-Control", "no-cache")
+		req.Header.Set("Pragma", "no-cache")
+		return client.Do(req)
+	}
+
+	// Use browser-accurate GET and close the response body immediately after headers arrive.
+	// Many panels/frameworks/WAFs (e.g. Baota Panel, Flask/Express GET-only routes, presigned URLs)
+	// return false 404/400/5xx on HEAD requests while returning 200 OK to normal browser GET.
+	resp, err := doReq(http.MethodGet)
+	if err != nil {
+		return Result{
+			Status:    "invalid",
+			HTTPCode:  0,
+			Error:     classifyProbeError(err, clamped),
+			LatencyMs: time.Since(started).Milliseconds(),
+			CheckedAt: time.Now().UTC(),
+		}, isTransientProbeError(err)
+	}
+	_ = resp.Body.Close()
+
+	if resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusNotImplemented {
+		resp2, err2 := doReq(http.MethodHead)
+		if err2 != nil {
+			return Result{
+				Status:    "invalid",
+				HTTPCode:  0,
+				Error:     classifyProbeError(err2, clamped),
+				LatencyMs: time.Since(started).Milliseconds(),
+				CheckedAt: time.Now().UTC(),
+			}, isTransientProbeError(err2)
+		}
+		_ = resp2.Body.Close()
+		resp = resp2
+	}
+
+	status, errMsg := ClassifyHTTPStatus(resp.StatusCode)
+	retryable := status == "invalid" && isTransientHTTPStatus(resp.StatusCode)
+	return Result{
+		Status:    status,
+		HTTPCode:  resp.StatusCode,
+		Error:     errMsg,
+		LatencyMs: time.Since(started).Milliseconds(),
+		CheckedAt: time.Now().UTC(),
+	}, retryable
+}
+
+func probeWithClientFactory(parentCtx context.Context, rawURL string, timeoutSec int, skipInitialHostCheck bool, retryDelay time.Duration, clientFactory func(time.Duration) *http.Client) Result {
 	started := time.Now()
 	clamped := NormalizeTimeoutSec(timeoutSec)
 	checkedAt := time.Now().UTC()
@@ -252,7 +359,7 @@ func Probe(parentCtx context.Context, rawURL string, timeoutSec int) Result {
 			CheckedAt: checkedAt,
 		}
 	}
-	if IsBlockedHost(u.Hostname()) {
+	if !skipInitialHostCheck && IsBlockedHost(u.Hostname()) {
 		return Result{
 			Status:    "invalid",
 			HTTPCode:  0,
@@ -262,62 +369,25 @@ func Probe(parentCtx context.Context, rawURL string, timeoutSec int) Result {
 		}
 	}
 
-	timeout := time.Duration(clamped) * time.Second
-	ctx, cancel := context.WithTimeout(parentCtx, timeout)
-	defer cancel()
-
-	client := newSafeHTTPClient(timeout)
-
-	doReq := func(method string) (*http.Response, error) {
-		req, reqErr := http.NewRequestWithContext(ctx, method, u.String(), nil)
-		if reqErr != nil {
-			return nil, reqErr
-		}
-		req.Header.Set("User-Agent", "wimotek-url-healthcheck/1.0")
-		req.Header.Set("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
-		if method == http.MethodGet {
-			req.Header.Set("Range", "bytes=0-0")
-		}
-		return client.Do(req)
+	res, retryable := runSingleProbeAttempt(parentCtx, u.String(), clamped, started, clientFactory)
+	if !retryable || parentCtx.Err() != nil {
+		return res
 	}
 
-	resp, err := doReq(http.MethodHead)
-	if err != nil {
-		return Result{
-			Status:    "invalid",
-			HTTPCode:  0,
-			Error:     classifyProbeError(err, clamped),
-			LatencyMs: time.Since(started).Milliseconds(),
-			CheckedAt: time.Now().UTC(),
+	if retryDelay > 0 {
+		select {
+		case <-time.After(retryDelay):
+		case <-parentCtx.Done():
+			return res
 		}
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
-	_ = resp.Body.Close()
+	res2, _ := runSingleProbeAttempt(parentCtx, u.String(), clamped, started, clientFactory)
+	return res2
+}
 
-	if resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusNotImplemented {
-		resp2, err2 := doReq(http.MethodGet)
-		if err2 != nil {
-			return Result{
-				Status:    "invalid",
-				HTTPCode:  0,
-				Error:     classifyProbeError(err2, clamped),
-				LatencyMs: time.Since(started).Milliseconds(),
-				CheckedAt: time.Now().UTC(),
-			}
-		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp2.Body, 512))
-		_ = resp2.Body.Close()
-		resp = resp2
-	}
-
-	status, errMsg := ClassifyHTTPStatus(resp.StatusCode)
-	return Result{
-		Status:    status,
-		HTTPCode:  resp.StatusCode,
-		Error:     errMsg,
-		LatencyMs: time.Since(started).Milliseconds(),
-		CheckedAt: time.Now().UTC(),
-	}
+// Probe performs a fast, bounded, SSRF-safe reachability check against rawURL.
+func Probe(parentCtx context.Context, rawURL string, timeoutSec int) Result {
+	return probeWithClientFactory(parentCtx, rawURL, timeoutSec, false, 250*time.Millisecond, newSafeHTTPClient)
 }
 
 func SaveLinkHealth(store *db.Store, linkID string, res Result) error {

@@ -345,6 +345,15 @@ func (s *Store) Migrate() error {
 				expires_at TIMESTAMP NOT NULL,
 				created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 			);`,
+			`CREATE TABLE IF NOT EXISTS user_oauth_identities (
+				id VARCHAR(64) PRIMARY KEY,
+				user_id VARCHAR(64) NOT NULL,
+				provider VARCHAR(64) NOT NULL DEFAULT 'wimotek_oauth',
+				provider_sub VARCHAR(128) NOT NULL,
+				email VARCHAR(255) NOT NULL DEFAULT '',
+				linked_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+				UNIQUE(provider, provider_sub)
+			);`,
 		}
 		for _, stmt := range stmts {
 			if _, err := conn.Exec(stmt); err != nil {
@@ -368,6 +377,32 @@ func (s *Store) Migrate() error {
 		}
 		for _, alter := range alters {
 			_, _ = conn.Exec(alter)
+		}
+
+		// Idempotent backfill of legacy users.oauth_sub into user_oauth_identities
+		rows, err := conn.Query(`SELECT id, email, oauth_sub FROM users WHERE oauth_sub IS NOT NULL AND oauth_sub <> ''`)
+		if err == nil {
+			type legacyRow struct {
+				uid, email, sub string
+			}
+			var toBackfill []legacyRow
+			for rows.Next() {
+				var r legacyRow
+				if rows.Scan(&r.uid, &r.email, &r.sub) == nil && strings.TrimSpace(r.sub) != "" {
+					toBackfill = append(toBackfill, r)
+				}
+			}
+			_ = rows.Close()
+			for _, r := range toBackfill {
+				var exists int
+				_ = conn.QueryRow(`SELECT COUNT(*) FROM user_oauth_identities WHERE provider = 'wimotek_oauth' AND provider_sub = ?`, r.sub).Scan(&exists)
+				if exists == 0 {
+					_, _ = conn.Exec(
+						`INSERT INTO user_oauth_identities (id, user_id, provider, provider_sub, email) VALUES (?, ?, 'wimotek_oauth', ?, ?)`,
+						"oid_"+r.uid, r.uid, r.sub, r.email,
+					)
+				}
+			}
 		}
 		return nil
 	})

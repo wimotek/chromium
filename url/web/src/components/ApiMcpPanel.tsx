@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { Ban, Check, Copy, Cpu, KeyRound, Loader2, Pencil, Play, RotateCcw, Trash2, X } from 'lucide-react';
+import { useToastSetter } from '../lib/toast';
 
 export interface ProductionApiKey {
   id: string;
@@ -63,8 +64,8 @@ export function ApiMcpPanel({
   const [customExpiry, setCustomExpiry] = useState('');
   const [creatingKey, setCreatingKey] = useState(false);
   const [createdSecret, setCreatedSecret] = useState('');
-  const [msg, setMsg] = useState('');
-  const [err, setErr] = useState('');
+  const setMsg = useToastSetter('success');
+  const setErr = useToastSetter('error');
   const [busyKeyId, setBusyKeyId] = useState<string | null>(null);
   const [optimisticDeletedIds, setOptimisticDeletedIds] = useState<string[]>([]);
 
@@ -286,7 +287,6 @@ export function ApiMcpPanel({
             <KeyRound className="w-4 h-4 text-blue-600" />
             REST API 与 MCP 密钥管理
           </h2>
-          {msg && <span className="text-emerald-600 dark:text-emerald-400 font-medium">{msg}</span>}
         </div>
 
         <form onSubmit={handleCreateKey} className="space-y-3 p-4 rounded-lg bg-slate-50/70 dark:bg-slate-900/50 border border-slate-200 dark:border-slate-800">
@@ -346,7 +346,6 @@ export function ApiMcpPanel({
               ))}
             </div>
           </div>
-          {err && <p className="text-red-600 font-medium">{err}</p>}
         </form>
 
         {createdSecret && (

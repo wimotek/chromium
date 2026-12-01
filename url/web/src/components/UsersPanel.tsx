@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from 'react';
-import { Ban, CheckCircle2, KeyRound, Loader2, MailCheck, Pencil, Trash2, UserPlus, Users, X } from 'lucide-react';
+import { Ban, CheckCircle2, KeyRound, Loader2, MailCheck, Pencil, Trash2, Unlink, UserPlus, Users, X } from 'lucide-react';
+import { useToastSetter } from '../lib/toast';
 
 export interface ProductionTierPolicy {
   tier: 'free' | 'pro' | 'enterprise' | 'unlimited';
@@ -7,6 +8,14 @@ export interface ProductionTierPolicy {
   maxLinks: number | null;
   allowApiMcp: boolean;
   description?: string;
+}
+
+export interface ProductionOAuthIdentity {
+  id: string;
+  provider: string;
+  providerSub: string;
+  email: string;
+  linkedAt: string;
 }
 
 export interface ProductionUser {
@@ -19,6 +28,8 @@ export interface ProductionUser {
   authProvider: string;
   emailVerified?: boolean;
   oauthBound?: boolean;
+  oauthIdentities?: ProductionOAuthIdentity[];
+  hasLocalPassword?: boolean;
   apiMcpAccess?: 'inherit' | 'enabled' | 'disabled';
   canUseApiMcp?: boolean;
   linkCount: number;
@@ -45,8 +56,8 @@ export function UsersPanel({
   const [role, setRole] = useState<'admin' | 'member'>('member');
   const [tier, setTier] = useState<'free' | 'pro' | 'enterprise' | 'unlimited'>('free');
   const [creating, setCreating] = useState(false);
-  const [msg, setMsg] = useState('');
-  const [err, setErr] = useState('');
+  const setMsg = useToastSetter('success');
+  const setErr = useToastSetter('error');
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
   const [busyTier, setBusyTier] = useState<string | null>(null);
   const [optimisticDeletedIds, setOptimisticDeletedIds] = useState<string[]>([]);
@@ -208,6 +219,31 @@ export function UsersPanel({
     }
   }
 
+  async function handleUnlinkOAuth(user: ProductionUser, ident: ProductionOAuthIdentity) {
+    if (busyUserId === user.id) return;
+    setBusyUserId(user.id);
+    setMsg('');
+    setErr('');
+    try {
+      const res = await fetch(
+        `/api/users/${encodeURIComponent(user.id)}/oauth-identities/${encodeURIComponent(ident.id)}`,
+        {
+          method: 'DELETE',
+          credentials: 'include',
+        },
+      );
+      const b = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setErr(b.error || '解除 OAuth 绑定失败');
+        return;
+      }
+      setMsg(`已解除用户 ${user.email} 的 OAuth 绑定 (${ident.providerSub})。`);
+      await onRefresh();
+    } finally {
+      setBusyUserId((cur) => (cur === user.id ? null : cur));
+    }
+  }
+
   async function handleToggleReg(checked: boolean) {
     setMsg('');
     setErr('');
@@ -323,8 +359,6 @@ export function UsersPanel({
             新增用户
           </button>
         </div>
-        {msg && <p className="text-emerald-600 dark:text-emerald-400 font-medium">{msg}</p>}
-        {err && <p className="text-red-600 dark:text-red-400 font-medium">{err}</p>}
       </form>
 
       {tierPolicies.length > 0 && (
@@ -409,20 +443,54 @@ export function UsersPanel({
                     <div className="font-mono text-slate-500">{u.email}</div>
                   </td>
                   <td className="py-3 px-3">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-mono text-slate-600 dark:text-slate-300">{u.authProvider}</span>
-                      {u.oauthBound && (
-                        <span className="px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 text-[10px] font-medium">
-                          OAuth已绑定
-                        </span>
-                      )}
-                      {u.emailVerified !== false ? (
-                        <span className="inline-flex items-center gap-0.5 text-emerald-600 dark:text-emerald-400 text-[11px]">
-                          <MailCheck className="w-3 h-3" />
-                          已验证
-                        </span>
-                      ) : (
-                        <span className="text-amber-600 text-[11px]">未验证</span>
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono text-slate-600 dark:text-slate-300">{u.authProvider}</span>
+                        {u.hasLocalPassword === false && (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 text-[10px] font-medium">
+                            无本地密码
+                          </span>
+                        )}
+                        {u.oauthBound && (!u.oauthIdentities || u.oauthIdentities.length === 0) && (
+                          <span className="px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 text-[10px] font-medium">
+                            OAuth已绑定
+                          </span>
+                        )}
+                        {u.emailVerified !== false ? (
+                          <span className="inline-flex items-center gap-0.5 text-emerald-600 dark:text-emerald-400 text-[11px]">
+                            <MailCheck className="w-3 h-3" />
+                            已验证
+                          </span>
+                        ) : (
+                          <span className="text-amber-600 text-[11px]">未验证</span>
+                        )}
+                      </div>
+                      {u.oauthIdentities && u.oauthIdentities.length > 0 && (
+                        <div className="flex flex-col gap-1">
+                          {u.oauthIdentities.map((ident) => {
+                            const soleLoginMethod = u.hasLocalPassword === false && (u.oauthIdentities?.length || 0) <= 1;
+                            return (
+                              <div
+                                key={ident.id}
+                                className="inline-flex items-center justify-between gap-1.5 px-2 py-0.5 rounded bg-blue-50/80 dark:bg-blue-950/40 border border-blue-200/70 dark:border-blue-900/60 text-[10px]"
+                              >
+                                <span className="font-mono text-blue-700 dark:text-blue-300 truncate max-w-[160px]" title={`${ident.provider}: ${ident.providerSub} (${ident.email})`}>
+                                  OIDC · {ident.providerSub}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={isRowBusy}
+                                  onClick={() => handleUnlinkOAuth(u, ident)}
+                                  title={soleLoginMethod ? '该账号无本地密码，解绑将触发防锁死保护拦截' : '解除此 OAuth 身份绑定'}
+                                  className="inline-flex items-center gap-0.5 text-red-600 dark:text-red-400 hover:underline disabled:opacity-40 shrink-0"
+                                >
+                                  <Unlink className="w-2.5 h-2.5" />
+                                  解绑
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
                       )}
                     </div>
                   </td>

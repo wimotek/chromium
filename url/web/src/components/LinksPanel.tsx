@@ -21,6 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import type { ProductionDomain } from './DomainsPanel';
+import { useToastSetter } from '../lib/toast';
 
 export interface ProductionLinkGroup {
   id: string;
@@ -128,9 +129,9 @@ export function LinksPanel({
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [creating, setCreating] = useState(false);
 
-  // Feedback & busy states
-  const [feedback, setFeedback] = useState('');
-  const [errorMsg, setErrorMsg] = useState('');
+  // Feedback & busy states (floating toast popups to avoid layout shift)
+  const setFeedback = useToastSetter('success');
+  const setErrorMsg = useToastSetter('error');
   const [busyLinkId, setBusyLinkId] = useState<string | null>(null);
   const [checkingLinkId, setCheckingLinkId] = useState<string | null>(null);
   const [checkingAll, setCheckingAll] = useState(false);
@@ -726,9 +727,6 @@ export function LinksPanel({
             </label>
           </div>
         )}
-
-        {feedback && <p className="text-emerald-600 dark:text-emerald-400 font-medium">{feedback}</p>}
-        {errorMsg && <p className="text-red-600 dark:text-red-400 font-medium">{errorMsg}</p>}
       </form>
 
       {/* Multi-Facet Search, Status Tabs, Group/Domain/SEO/Redirect Filters + Check All URLs */}

@@ -220,7 +220,8 @@ func NewRouter(d Deps) http.Handler {
 			"initialized":                cfg.Initialized,
 			"locked":                     d.Config.IsLocked(),
 			"oauth_active":               cfg.IsOAuthActive(),
-			"oauth_auto_redirect":        cfg.OAuth.AutoRedirect,
+			"oauth_auto_redirect":        cfg.EffectiveOAuthLoginMode() == "direct_redirect",
+			"oauth_login_mode":           cfg.EffectiveOAuthLoginMode(),
 			"oauth_issuer_url":           cfg.EffectiveOAuthIssuer(),
 			"oauth_client_id":            cfg.EffectiveOAuthClientID(),
 			"admin_path":                 cfg.AdminPath,
@@ -333,7 +334,7 @@ func NewRouter(d Deps) http.Handler {
 	})
 
 	// =========================================================================
-	// wimotek/Oauth OIDC 1.0 + OAuth 2.0 PKCE (S256) Routes (Mode A)
+	// wimotek/Oauth OIDC 1.0 + OAuth 2.0 PKCE (S256) Routes (Mode A & Mode B)
 	// =========================================================================
 	startOAuthRedirect := func(w http.ResponseWriter, r *http.Request) {
 		cfg := d.Config.Get()
@@ -346,14 +347,15 @@ func NewRouter(d Deps) http.Handler {
 			return
 		}
 		returnTo := auth.ValidateReturnTo(r.URL.Query().Get("returnTo"), cfg.AdminPath)
-		authorizeURL, state, verifier := d.Auth.StartOAuthFlow(returnTo, cfg.EffectiveOAuthRedirectURI())
+		authorizeURL, state, verifier := d.Auth.StartOAuthFlow(r.Context(), returnTo, cfg.EffectiveOAuthRedirectURI())
+		isHTTPS := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 		http.SetCookie(w, &http.Cookie{
 			Name:     oauthTxCookieName,
 			Value:    state + "|" + verifier,
 			Path:     "/",
 			MaxAge:   300,
 			HttpOnly: true,
-			Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
+			Secure:   isHTTPS,
 			SameSite: http.SameSiteLaxMode,
 		})
 		http.Redirect(w, r, authorizeURL, http.StatusFound)
@@ -363,13 +365,15 @@ func NewRouter(d Deps) http.Handler {
 	mux.HandleFunc("/api/auth/oauth/login", startOAuthRedirect)
 
 	handleOAuthCallback := func(w http.ResponseWriter, r *http.Request) {
-		// Always clear PKCE transaction cookie immediately
+		isHTTPS := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+		// Always clear PKCE transaction cookie immediately with matching Secure attribute
 		http.SetCookie(w, &http.Cookie{
 			Name:     oauthTxCookieName,
 			Value:    "",
 			Path:     "/",
 			MaxAge:   -1,
 			HttpOnly: true,
+			Secure:   isHTTPS,
 			SameSite: http.SameSiteLaxMode,
 		})
 
@@ -412,9 +416,28 @@ func NewRouter(d Deps) http.Handler {
 
 		var user authUser
 		err = conn.QueryRow(
-			`SELECT id, email, name, role, tier, status, auth_provider, email_verified FROM users WHERE oauth_sub = ? LIMIT 1`,
+			`SELECT u.id, u.email, u.name, u.role, u.tier, u.status, u.auth_provider, u.email_verified
+			 FROM user_oauth_identities oi
+			 JOIN users u ON u.id = oi.user_id
+			 WHERE oi.provider = 'wimotek_oauth' AND oi.provider_sub = ? LIMIT 1`,
 			info.Sub,
 		).Scan(&user.ID, &user.Email, &user.Name, &user.Role, &user.Tier, &user.Status, &user.AuthProvider, &user.EmailVerified)
+		if err == sql.ErrNoRows {
+			// Legacy fallback: check users.oauth_sub and sync into user_oauth_identities if found
+			err = conn.QueryRow(
+				`SELECT id, email, name, role, tier, status, auth_provider, email_verified FROM users WHERE oauth_sub = ? LIMIT 1`,
+				info.Sub,
+			).Scan(&user.ID, &user.Email, &user.Name, &user.Role, &user.Tier, &user.Status, &user.AuthProvider, &user.EmailVerified)
+			if err == nil {
+				_ = d.Store.WithWriteLock(func(c *sql.DB) error {
+					_, _ = c.Exec(
+						`INSERT INTO user_oauth_identities (id, user_id, provider, provider_sub, email) VALUES (?, ?, 'wimotek_oauth', ?, ?)`,
+						"oid_"+auth.RandomToken(6), user.ID, info.Sub, strings.ToLower(strings.TrimSpace(info.Email)),
+					)
+					return nil
+				})
+			}
+		}
 
 		// First-time / unbound OAuth user: never silently auto-create or auto-merge by email.
 		// Redirect to explicit onboarding screen so user chooses "绑定已有本地账号" or "新建本地账号".
@@ -441,7 +464,7 @@ func NewRouter(d Deps) http.Handler {
 				Path:     "/",
 				MaxAge:   600,
 				HttpOnly: true,
-				Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
+				Secure:   isHTTPS,
 				SameSite: http.SameSiteLaxMode,
 			})
 			http.Redirect(w, r, "/?oauth_bind=1", http.StatusFound)
@@ -482,7 +505,9 @@ func NewRouter(d Deps) http.Handler {
 	}
 
 	mux.HandleFunc("/auth/callback", handleOAuthCallback)
+	mux.HandleFunc("/auth/callback/", handleOAuthCallback)
 	mux.HandleFunc("/callback", handleOAuthCallback)
+	mux.HandleFunc("/callback/", handleOAuthCallback)
 
 	clearPendingOAuthCookie := func(w http.ResponseWriter, r *http.Request) {
 		http.SetCookie(w, &http.Cookie{
@@ -578,7 +603,21 @@ func NewRouter(d Deps) http.Handler {
 			writeJSON(w, http.StatusConflict, map[string]string{"error": "该本地账号已绑定其他 wimotek/Oauth 身份"})
 			return
 		}
+		var subOwner string
+		_ = d.Store.DB().QueryRow(`SELECT user_id FROM user_oauth_identities WHERE provider = 'wimotek_oauth' AND provider_sub = ? LIMIT 1`, pending.Sub).Scan(&subOwner)
+		if subOwner != "" && subOwner != u.ID {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "该 wimotek/Oauth 身份已绑定至其他账号"})
+			return
+		}
 		if err := d.Store.WithWriteLock(func(conn *sql.DB) error {
+			if subOwner == "" {
+				if _, e := conn.Exec(
+					`INSERT INTO user_oauth_identities (id, user_id, provider, provider_sub, email) VALUES (?, ?, 'wimotek_oauth', ?, ?)`,
+					"oid_"+auth.RandomToken(6), u.ID, pending.Sub, strings.ToLower(strings.TrimSpace(pending.Email)),
+				); e != nil {
+					return e
+				}
+			}
 			_, e := conn.Exec(
 				`UPDATE users SET oauth_sub = ?, auth_provider = 'wimotek_oauth', last_login_at = CURRENT_TIMESTAMP WHERE id = ?`,
 				pending.Sub, u.ID,
@@ -686,9 +725,15 @@ func NewRouter(d Deps) http.Handler {
 		}
 		newID := "usr_oauth_" + auth.RandomToken(6)
 		createErr := d.Store.WithWriteLock(func(conn *sql.DB) error {
-			_, e := conn.Exec(
+			if _, e := conn.Exec(
 				`INSERT INTO users (id, email, name, password_hash, role, tier, status, auth_provider, oauth_sub, email_verified, api_mcp_access, last_login_at) VALUES (?, ?, ?, ?, 'member', 'free', 'active', 'wimotek_oauth', ?, ?, 'inherit', CURRENT_TIMESTAMP)`,
 				newID, email, nickname, passHash, pending.Sub, pending.EmailVerified,
+			); e != nil {
+				return e
+			}
+			_, e := conn.Exec(
+				`INSERT INTO user_oauth_identities (id, user_id, provider, provider_sub, email) VALUES (?, ?, 'wimotek_oauth', ?, ?)`,
+				"oid_"+auth.RandomToken(6), newID, pending.Sub, email,
 			)
 			return e
 		})
@@ -743,14 +788,25 @@ func NewRouter(d Deps) http.Handler {
 		writeJSON(w, http.StatusCreated, map[string]any{"token": token, "user": u})
 	})
 
+	mux.HandleFunc("/logged-out", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = io.WriteString(w, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>已退出登录 · wimotek/url</title><style>body{font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px}.card{max-width:420px;width:100%;background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:28px;box-shadow:0 8px 24px rgba(15,23,42,.05)}h1{font-size:18px;margin:0 0 8px}p{font-size:13px;color:#475569;line-height:1.6;margin:0 0 20px}a{display:inline-block;padding:9px 16px;background:#2563eb;color:#fff;text-decoration:none;border-radius:8px;font-size:13px;font-weight:600;margin-right:10px}.sec{background:#fff;color:#334155;border:1px solid #cbd5e1}</style></head><body><div class="card"><h1>您已退出登录</h1><p>本地会话已清除。当前站点启用了统一身份直跳模式，为防止重定向死循环，系统已停留在静态退出页。</p><a href="/login">重新使用 OAuth 登录</a><a class="sec" href="/?local=1">本地账号登录</a></div></body></html>`)
+	})
+
 	mux.HandleFunc("/logout", func(w http.ResponseWriter, r *http.Request) {
 		clearSessionCookie(w, r)
 		clearPendingOAuthCookie(w, r)
+		cfg := d.Config.Get()
+		dest := "/"
+		if cfg.IsOAuthActive() && cfg.EffectiveOAuthLoginMode() == "direct_redirect" {
+			dest = "/logged-out"
+		}
 		if strings.Contains(r.Header.Get("Accept"), "application/json") || r.Method == http.MethodPost {
-			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "redirect": "/"})
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "redirect": dest})
 			return
 		}
-		http.Redirect(w, r, "/", http.StatusFound)
+		http.Redirect(w, r, dest, http.StatusFound)
 	})
 
 	// OAuth Webhook for instant ban & session revocation
@@ -2653,7 +2709,8 @@ func NewRouter(d Deps) http.Handler {
 				"oauthConfigured":              cfg.EffectiveOAuthSecret() != "",
 				"oauthSecretHint":              maskSecretHint(cfg.EffectiveOAuthSecret()),
 				"oauthWebhookSecretConfigured": cfg.EffectiveWebhookSecret() != "",
-				"oauthAutoRedirect":            cfg.OAuth.AutoRedirect,
+				"oauthAutoRedirect":            cfg.EffectiveOAuthLoginMode() == "direct_redirect",
+				"oauthLoginMode":               cfg.EffectiveOAuthLoginMode(),
 				"oauthIssuerUrl":               cfg.EffectiveOAuthIssuer(),
 				"oauthClientId":                cfg.EffectiveOAuthClientID(),
 				"oauthRedirectUri":             cfg.EffectiveOAuthRedirectURI(),
@@ -2684,6 +2741,7 @@ func NewRouter(d Deps) http.Handler {
 				RootRedirectEnabled     *bool   `json:"rootRedirectEnabled"`
 				RootRedirectURL         *string `json:"rootRedirectUrl"`
 				OAuthAutoRedirect       *bool   `json:"oauthAutoRedirect"`
+				OAuthLoginMode          *string `json:"oauthLoginMode"`
 				OAuthIssuerURL          *string `json:"oauthIssuerUrl"`
 				OAuthClientID           *string `json:"oauthClientId"`
 				OAuthClientSecret       *string `json:"oauthClientSecret"`
@@ -2743,11 +2801,23 @@ func NewRouter(d Deps) http.Handler {
 			if req.RootRedirectURL != nil && isSafeHTTPURL(*req.RootRedirectURL) {
 				cfg.RootRedirectURL = strings.TrimSpace(*req.RootRedirectURL)
 			}
-			if req.OAuthAutoRedirect != nil {
+			if req.OAuthLoginMode != nil {
+				lm := strings.ToLower(strings.TrimSpace(*req.OAuthLoginMode))
+				if lm == "direct_redirect" || lm == "local_button" {
+					cfg.OAuth.LoginMode = lm
+					cfg.OAuth.AutoRedirect = lm == "direct_redirect"
+				}
+			} else if req.OAuthAutoRedirect != nil {
 				cfg.OAuth.AutoRedirect = *req.OAuthAutoRedirect
+				if *req.OAuthAutoRedirect {
+					cfg.OAuth.LoginMode = "direct_redirect"
+				} else {
+					cfg.OAuth.LoginMode = "local_button"
+				}
 			}
 			if req.OAuthIssuerURL != nil && isSafeHTTPURL(*req.OAuthIssuerURL) {
 				cfg.OAuth.IssuerURL = strings.TrimRight(strings.TrimSpace(*req.OAuthIssuerURL), "/")
+				d.Auth.InvalidateDiscoveryCache()
 			}
 			if req.OAuthClientID != nil && strings.TrimSpace(*req.OAuthClientID) != "" {
 				cfg.OAuth.ClientID = strings.TrimSpace(*req.OAuthClientID)
@@ -2974,6 +3044,7 @@ func NewRouter(d Deps) http.Handler {
 			OAuthWebhookSecret *string `json:"oauthWebhookSecret"`
 			OAuthRedirectURI   *string `json:"oauthRedirectUri"`
 			OAuthAutoRedirect  *bool   `json:"oauthAutoRedirect"`
+			OAuthLoginMode     *string `json:"oauthLoginMode"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 
@@ -3003,24 +3074,11 @@ func NewRouter(d Deps) http.Handler {
 			return
 		}
 
-		// Verify live OIDC Discovery endpoint before activating OAuth
-		discoveryClient := &http.Client{Timeout: 5 * time.Second}
-		resp, err := discoveryClient.Get(issuer + "/.well-known/openid-configuration")
+		// Verify live OIDC Discovery endpoint with automatic transient 52x / TLS retry
+		d.Auth.InvalidateDiscoveryCache()
+		doc, err := d.Auth.DiscoverOIDC(r.Context(), issuer)
 		if err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "无法访问 OIDC Discovery 端点，请检查 Issuer URL 与网络连通性"})
-			return
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": fmt.Sprintf("OIDC Discovery 返回 HTTP %d，连接校验失败", resp.StatusCode)})
-			return
-		}
-		var doc struct {
-			Issuer                string `json:"issuer"`
-			AuthorizationEndpoint string `json:"authorization_endpoint"`
-		}
-		if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&doc); err != nil || (doc.Issuer == "" && doc.AuthorizationEndpoint == "") {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "OIDC Discovery 响应格式无效，连接校验失败"})
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 			return
 		}
 
@@ -3035,7 +3093,20 @@ func NewRouter(d Deps) http.Handler {
 		if req.OAuthRedirectURI != nil && isSafeHTTPURL(*req.OAuthRedirectURI) {
 			cfg.OAuth.RedirectURI = strings.TrimSpace(*req.OAuthRedirectURI)
 		}
-		cfg.OAuth.AutoRedirect = false
+		if req.OAuthLoginMode != nil {
+			lm := strings.ToLower(strings.TrimSpace(*req.OAuthLoginMode))
+			if lm == "direct_redirect" || lm == "local_button" {
+				cfg.OAuth.LoginMode = lm
+				cfg.OAuth.AutoRedirect = lm == "direct_redirect"
+			}
+		} else if req.OAuthAutoRedirect != nil {
+			cfg.OAuth.AutoRedirect = *req.OAuthAutoRedirect
+			if *req.OAuthAutoRedirect {
+				cfg.OAuth.LoginMode = "direct_redirect"
+			} else {
+				cfg.OAuth.LoginMode = "local_button"
+			}
+		}
 		cfg.OAuth.Enabled = true
 
 		if err := d.Config.Save(cfg); err != nil {
@@ -3046,6 +3117,7 @@ func NewRouter(d Deps) http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":        true,
 			"connected": true,
+			"discovery": doc,
 			"message":   "OIDC Discovery 校验通过，已连接并启用 wimotek/Oauth 统一登录。",
 		})
 	})
@@ -3359,12 +3431,30 @@ func NewRouter(d Deps) http.Handler {
 		switch r.Method {
 		case http.MethodGet:
 			cfg := d.Config.Get()
+			identMap := make(map[string][]map[string]any)
+			if iRows, iErr := conn.QueryContext(r.Context(), `SELECT id, user_id, provider, provider_sub, email, linked_at FROM user_oauth_identities ORDER BY linked_at ASC`); iErr == nil {
+				for iRows.Next() {
+					var oid, uid, prov, sub, oEmail string
+					var linkedAt time.Time
+					if iRows.Scan(&oid, &uid, &prov, &sub, &oEmail, &linkedAt) == nil {
+						identMap[uid] = append(identMap[uid], map[string]any{
+							"id":          oid,
+							"provider":    prov,
+							"providerSub": sub,
+							"email":       oEmail,
+							"linkedAt":    linkedAt.UTC().Format(time.RFC3339),
+						})
+					}
+				}
+				_ = iRows.Close()
+			}
+
 			rows, err := conn.QueryContext(r.Context(), `
-				SELECT u.id, u.email, u.name, u.role, u.tier, u.status, u.auth_provider, u.oauth_sub, u.email_verified, COALESCE(u.api_mcp_access, 'inherit'), u.last_login_at, u.created_at,
+				SELECT u.id, u.email, u.name, u.role, u.tier, u.status, u.auth_provider, u.oauth_sub, COALESCE(u.password_hash, ''), u.email_verified, COALESCE(u.api_mcp_access, 'inherit'), u.last_login_at, u.created_at,
 				       COUNT(l.id) AS link_count
 				FROM users u
 				LEFT JOIN short_links l ON l.owner_id = u.id AND l.is_system_protected = FALSE
-				GROUP BY u.id, u.email, u.name, u.role, u.tier, u.status, u.auth_provider, u.oauth_sub, u.email_verified, u.api_mcp_access, u.last_login_at, u.created_at
+				GROUP BY u.id, u.email, u.name, u.role, u.tier, u.status, u.auth_provider, u.oauth_sub, u.password_hash, u.email_verified, u.api_mcp_access, u.last_login_at, u.created_at
 				ORDER BY u.created_at ASC`)
 			if err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -3373,31 +3463,37 @@ func NewRouter(d Deps) http.Handler {
 			defer rows.Close()
 			list := make([]map[string]any, 0)
 			for rows.Next() {
-				var id, email, name, role, tier, status, provider, oauthSub, apiMcpAccess string
+				var id, email, name, role, tier, status, provider, oauthSub, pwHash, apiMcpAccess string
 				var emailVerified bool
 				var lastLogin sql.NullTime
 				var createdAt time.Time
 				var linkCount int
-				if rows.Scan(&id, &email, &name, &role, &tier, &status, &provider, &oauthSub, &emailVerified, &apiMcpAccess, &lastLogin, &createdAt, &linkCount) == nil {
+				if rows.Scan(&id, &email, &name, &role, &tier, &status, &provider, &oauthSub, &pwHash, &emailVerified, &apiMcpAccess, &lastLogin, &createdAt, &linkCount) == nil {
 					var lastStr any = nil
 					if lastLogin.Valid {
 						lastStr = lastLogin.Time.UTC().Format(time.RFC3339)
 					}
+					idents := identMap[id]
+					if idents == nil {
+						idents = make([]map[string]any, 0)
+					}
 					list = append(list, map[string]any{
-						"id":            id,
-						"email":         email,
-						"name":          name,
-						"role":          role,
-						"tier":          tier,
-						"status":        status,
-						"authProvider":  provider,
-						"oauthBound":    strings.TrimSpace(oauthSub) != "",
-						"emailVerified": emailVerified,
-						"apiMcpAccess":  apiMcpAccess,
-						"canUseApiMcp":  cfg.CanUserUseApiMcp(role, tier, apiMcpAccess),
-						"linkCount":     linkCount,
-						"lastLoginAt":   lastStr,
-						"createdAt":     createdAt.UTC().Format(time.RFC3339),
+						"id":               id,
+						"email":            email,
+						"name":             name,
+						"role":             role,
+						"tier":             tier,
+						"status":           status,
+						"authProvider":     provider,
+						"oauthBound":       len(idents) > 0 || strings.TrimSpace(oauthSub) != "",
+						"oauthIdentities":  idents,
+						"hasLocalPassword": strings.TrimSpace(pwHash) != "",
+						"emailVerified":    emailVerified,
+						"apiMcpAccess":     apiMcpAccess,
+						"canUseApiMcp":     cfg.CanUserUseApiMcp(role, tier, apiMcpAccess),
+						"linkCount":        linkCount,
+						"lastLoginAt":      lastStr,
+						"createdAt":        createdAt.UTC().Format(time.RFC3339),
 					})
 				}
 			}
@@ -3475,9 +3571,54 @@ func NewRouter(d Deps) http.Handler {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin required"})
 			return
 		}
-		id := strings.TrimPrefix(r.URL.Path, "/api/users/")
+		rest := strings.TrimPrefix(r.URL.Path, "/api/users/")
 		conn := d.Store.DB()
 
+		// Sub-route: DELETE /api/users/{userId}/oauth-identities/{identityId}
+		if parts := strings.Split(rest, "/"); len(parts) == 3 && parts[1] == "oauth-identities" && r.Method == http.MethodDelete {
+			targetUserID := parts[0]
+			identityID := parts[2]
+			var targetEmail, pwHash string
+			if err := conn.QueryRow(`SELECT email, COALESCE(password_hash, '') FROM users WHERE id = ?`, targetUserID).Scan(&targetEmail, &pwHash); err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "user not found"})
+				return
+			}
+			var identityExists int
+			_ = conn.QueryRow(`SELECT COUNT(*) FROM user_oauth_identities WHERE id = ? AND user_id = ?`, identityID, targetUserID).Scan(&identityExists)
+			if identityExists == 0 {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "OAuth 绑定记录不存在"})
+				return
+			}
+			var totalIdentities int
+			_ = conn.QueryRow(`SELECT COUNT(*) FROM user_oauth_identities WHERE user_id = ?`, targetUserID).Scan(&totalIdentities)
+			hasLocalPassword := strings.TrimSpace(pwHash) != ""
+			// Lockout safeguard: refuse to remove the user's sole remaining login method
+			if !hasLocalPassword && totalIdentities <= 1 {
+				writeJSON(w, http.StatusConflict, map[string]string{"error": "无法解绑：该 OAuth 是此账号唯一的登录方式，请先为用户设置本地密码后再解绑"})
+				return
+			}
+			if err := d.Store.WithWriteLock(func(c *sql.DB) error {
+				if _, e := c.Exec(`DELETE FROM user_oauth_identities WHERE id = ? AND user_id = ?`, identityID, targetUserID); e != nil {
+					return e
+				}
+				var remainingSub string
+				_ = c.QueryRow(`SELECT provider_sub FROM user_oauth_identities WHERE user_id = ? LIMIT 1`, targetUserID).Scan(&remainingSub)
+				if remainingSub == "" {
+					_, e := c.Exec(`UPDATE users SET oauth_sub = '', auth_provider = 'local' WHERE id = ?`, targetUserID)
+					return e
+				}
+				_, e := c.Exec(`UPDATE users SET oauth_sub = ? WHERE id = ?`, remainingSub, targetUserID)
+				return e
+			}); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "解绑 OAuth 身份失败"})
+				return
+			}
+			d.Audit.Record(u.Email, "user.unlink_oauth", targetEmail, clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Unlinked OAuth identity "+identityID)
+			writeJSON(w, http.StatusOK, map[string]any{"unlinked": true, "message": "已解绑该 OAuth 身份"})
+			return
+		}
+
+		id := rest
 		var targetEmail, targetName, targetRole, targetTier, targetStatus, targetApiMcp string
 		var targetVerified bool
 		err := conn.QueryRow(`SELECT email, name, role, tier, status, email_verified, COALESCE(api_mcp_access, 'inherit') FROM users WHERE id = ?`, id).Scan(&targetEmail, &targetName, &targetRole, &targetTier, &targetStatus, &targetVerified, &targetApiMcp)
@@ -4145,6 +4286,27 @@ func NewRouter(d Deps) http.Handler {
 			reqHost = h
 		}
 
+		// Helper for Mode A (direct_redirect): redirect unauthenticated browser visits straight to OAuth
+		maybeModeARedirect := func(returnPath string) bool {
+			if !cfg.Initialized || !cfg.IsOAuthActive() || cfg.EffectiveOAuthLoginMode() != "direct_redirect" {
+				return false
+			}
+			if r.URL.Query().Get("local") == "1" || r.URL.Query().Get("oauth_bind") == "1" {
+				return false
+			}
+			if c, err := r.Cookie(oauthPendingCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
+				return false
+			}
+			if tok := extractAuthToken(r); tok != "" {
+				if _, err := d.Auth.VerifyToken(tok); err == nil {
+					return false
+				}
+			}
+			safeRet := auth.ValidateReturnTo(returnPath, cfg.AdminPath)
+			http.Redirect(w, r, "/login?returnTo="+url.QueryEscape(safeRet), http.StatusFound)
+			return true
+		}
+
 		// Root `/` handling: check per-domain root 301 rule first, then global root 301 rule
 		if r.URL.Path == "/" {
 			if cfg.Initialized && d.Store.DB() != nil {
@@ -4161,12 +4323,18 @@ func NewRouter(d Deps) http.Handler {
 				http.Redirect(w, r, cfg.RootRedirectURL, http.StatusMovedPermanently)
 				return
 			}
+			if maybeModeARedirect("/") {
+				return
+			}
 			fileServer.ServeHTTP(w, r)
 			return
 		}
 
-		// Custom admin path always renders SPA portal
+		// Custom admin path always renders SPA portal (or triggers Mode A direct redirect when unauthenticated)
 		if r.URL.Path == cfg.AdminPath || strings.HasPrefix(r.URL.Path, cfg.AdminPath+"/") {
+			if maybeModeARedirect(r.URL.Path) {
+				return
+			}
 			serveSPA(w, r)
 			return
 		}

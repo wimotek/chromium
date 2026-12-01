@@ -54,6 +54,20 @@ type PendingOAuthEntry struct {
 	ExpiresAt     time.Time `json:"expiresAt"`
 }
 
+type OIDCDiscoveryDoc struct {
+	Issuer                string `json:"issuer"`
+	AuthorizationEndpoint string `json:"authorization_endpoint"`
+	TokenEndpoint         string `json:"token_endpoint"`
+	UserinfoEndpoint      string `json:"userinfo_endpoint"`
+	JwksURI               string `json:"jwks_uri"`
+	EndSessionEndpoint    string `json:"end_session_endpoint"`
+}
+
+type cachedDiscovery struct {
+	Doc       OIDCDiscoveryDoc
+	ExpiresAt time.Time
+}
+
 type emailCodeEntry struct {
 	Code      string
 	SentAt    time.Time
@@ -69,6 +83,8 @@ type Service struct {
 	redirAttempts  map[string][]time.Time
 	oauthMu        sync.Mutex
 	oauthStates    map[string]OAuthStateEntry
+	discoveryMu    sync.RWMutex
+	discoveryCache map[string]cachedDiscovery
 	pendingMu      sync.Mutex
 	pendingOAuth   map[string]PendingOAuthEntry
 	emailCodeMu    sync.Mutex
@@ -96,6 +112,7 @@ func NewService(cfg *config.Manager, store *db.Store) *Service {
 		loginAttempts:  make(map[string][]time.Time),
 		redirAttempts:  make(map[string][]time.Time),
 		oauthStates:    make(map[string]OAuthStateEntry),
+		discoveryCache: make(map[string]cachedDiscovery),
 		pendingOAuth:   make(map[string]PendingOAuthEntry),
 		emailCodes:     make(map[string]emailCodeEntry),
 		usedChallenges: make(map[string]time.Time),
@@ -400,8 +417,130 @@ func (s *Service) IsRevoked(userID string, issuedAt int64) bool {
 	return issuedAt <= revokedAt.Unix()
 }
 
-// StartOAuthFlow creates an Authorization Code + PKCE (S256) request with 5-minute TTL state.
-func (s *Service) StartOAuthFlow(returnTo, redirectURI string) (authorizeURL, state, verifier string) {
+func isRetryableOIDCStatus(code int) bool {
+	return code == http.StatusBadGateway ||
+		code == http.StatusServiceUnavailable ||
+		code == http.StatusGatewayTimeout ||
+		code == 520 || code == 521 || code == 522 || code == 523 || code == 524 || code == 525 || code == 526
+}
+
+func formatOIDCHTTPError(stage string, status int) string {
+	switch status {
+	case 525:
+		return fmt.Sprintf("%s返回 HTTP 525（CDN/ESA 与认证中心源站 SSL/TLS 握手失败，请检查认证中心源站 HTTPS 证书与 CDN 回源 SSL 模式）", stage)
+	case 522:
+		return fmt.Sprintf("%s返回 HTTP 522（CDN/ESA 连接认证中心源站超时，请稍后重试并检查源站连通性）", stage)
+	default:
+		return fmt.Sprintf("%s返回 HTTP %d", stage, status)
+	}
+}
+
+func doOIDCRequestWithRetry(ctx context.Context, buildReq func() (*http.Request, error)) (*http.Response, []byte, error) {
+	backoffs := []time.Duration{0, 350 * time.Millisecond, 800 * time.Millisecond}
+	var lastResp *http.Response
+	var lastBody []byte
+	var lastErr error
+
+	for attempt, wait := range backoffs {
+		if wait > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			case <-time.After(wait):
+			}
+		}
+		req, err := buildReq()
+		if err != nil {
+			return nil, nil, err
+		}
+		transport := &http.Transport{
+			Proxy:               http.ProxyFromEnvironment,
+			DisableKeepAlives:   attempt > 0, // force fresh TLS handshake on retry to recover from CDN/ESA 525/522
+			TLSHandshakeTimeout: 8 * time.Second,
+			TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
+		}
+		client := &http.Client{Timeout: 10 * time.Second, Transport: transport}
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		_ = resp.Body.Close()
+		lastResp = resp
+		lastBody = body
+		lastErr = nil
+		if !isRetryableOIDCStatus(resp.StatusCode) {
+			return resp, body, nil
+		}
+	}
+	return lastResp, lastBody, lastErr
+}
+
+func (s *Service) InvalidateDiscoveryCache() {
+	s.discoveryMu.Lock()
+	s.discoveryCache = make(map[string]cachedDiscovery)
+	s.discoveryMu.Unlock()
+}
+
+// DiscoverOIDC fetches and caches ${OAUTH_ISSUER}/.well-known/openid-configuration (15-minute TTL).
+func (s *Service) DiscoverOIDC(ctx context.Context, issuer string) (*OIDCDiscoveryDoc, error) {
+	cleanIssuer := strings.TrimRight(strings.TrimSpace(issuer), "/")
+	if cleanIssuer == "" {
+		return nil, errors.New("OIDC Issuer URL 不能为空")
+	}
+
+	s.discoveryMu.RLock()
+	if entry, ok := s.discoveryCache[cleanIssuer]; ok && time.Now().Before(entry.ExpiresAt) {
+		doc := entry.Doc
+		s.discoveryMu.RUnlock()
+		return &doc, nil
+	}
+	s.discoveryMu.RUnlock()
+
+	discURL := cleanIssuer + "/.well-known/openid-configuration"
+	resp, body, err := doOIDCRequestWithRetry(ctx, func() (*http.Request, error) {
+		req, e := http.NewRequestWithContext(ctx, http.MethodGet, discURL, nil)
+		if e != nil {
+			return nil, e
+		}
+		req.Header.Set("Accept", "application/json")
+		return req, nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("无法访问 OIDC Discovery 端点 (%s): %w", discURL, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, errors.New(formatOIDCHTTPError("OIDC Discovery 端点", resp.StatusCode))
+	}
+	var doc OIDCDiscoveryDoc
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return nil, errors.New("OIDC Discovery 响应 JSON 格式无效")
+	}
+	if strings.TrimSpace(doc.AuthorizationEndpoint) == "" {
+		doc.AuthorizationEndpoint = cleanIssuer + "/oauth/authorize"
+	}
+	if strings.TrimSpace(doc.TokenEndpoint) == "" {
+		doc.TokenEndpoint = cleanIssuer + "/oauth/token"
+	}
+	if strings.TrimSpace(doc.UserinfoEndpoint) == "" {
+		doc.UserinfoEndpoint = cleanIssuer + "/oauth/userinfo"
+	}
+	if strings.TrimSpace(doc.Issuer) == "" {
+		doc.Issuer = cleanIssuer
+	}
+
+	s.discoveryMu.Lock()
+	s.discoveryCache[cleanIssuer] = cachedDiscovery{
+		Doc:       doc,
+		ExpiresAt: time.Now().Add(15 * time.Minute),
+	}
+	s.discoveryMu.Unlock()
+	return &doc, nil
+}
+
+// StartOAuthFlow creates an Authorization Code + PKCE (S256) request using OIDC Auto-Discovery.
+func (s *Service) StartOAuthFlow(ctx context.Context, returnTo, redirectURI string) (authorizeURL, state, verifier string) {
 	cfg := s.cfg.Get()
 	if strings.TrimSpace(redirectURI) == "" {
 		redirectURI = cfg.EffectiveOAuthRedirectURI()
@@ -429,16 +568,25 @@ func (s *Service) StartOAuthFlow(returnTo, redirectURI string) (authorizeURL, st
 	}
 	s.oauthMu.Unlock()
 
+	issuer := cfg.EffectiveOAuthIssuer()
+	authEndpoint := issuer + "/oauth/authorize"
+	if doc, err := s.DiscoverOIDC(ctx, issuer); err == nil && strings.TrimSpace(doc.AuthorizationEndpoint) != "" {
+		authEndpoint = doc.AuthorizationEndpoint
+	}
+
 	q := url.Values{}
 	q.Set("response_type", "code")
 	q.Set("client_id", cfg.EffectiveOAuthClientID())
 	q.Set("redirect_uri", redirectURI)
 	q.Set("scope", "openid profile email")
-	q.Set("prompt", "select_account")
 	q.Set("state", state)
 	q.Set("code_challenge", challenge)
 	q.Set("code_challenge_method", "S256")
-	authorizeURL = cfg.EffectiveOAuthIssuer() + "/oauth/authorize?" + q.Encode()
+	sep := "?"
+	if strings.Contains(authEndpoint, "?") {
+		sep = "&"
+	}
+	authorizeURL = authEndpoint + sep + q.Encode()
 	return authorizeURL, state, verifier
 }
 
@@ -740,14 +888,26 @@ func (s *Service) ConsumeOAuthState(state, cookieState, cookieVerifier string) (
 	return entry, nil
 }
 
-// ExchangeCodeAndUserInfo performs the PKCE S256 token exchange and fetches OIDC userinfo.
+// ExchangeCodeAndUserInfo performs the PKCE S256 token exchange and fetches OIDC userinfo
+// using auto-discovered endpoints and automatic retry for transient 52x / TLS handshake failures.
 func (s *Service) ExchangeCodeAndUserInfo(ctx context.Context, code, verifier, redirectURI string) (*OAuthUserInfo, error) {
 	cfg := s.cfg.Get()
 	issuer := cfg.EffectiveOAuthIssuer()
 	clientID := cfg.EffectiveOAuthClientID()
 	clientSecret := cfg.EffectiveOAuthSecret()
 	if clientSecret == "" {
-		return nil, errors.New("OAUTH_SECRET environment variable is not configured")
+		return nil, errors.New("OAUTH_CLIENT_SECRET 未配置")
+	}
+
+	tokenEndpoint := issuer + "/oauth/token"
+	userinfoEndpoint := issuer + "/oauth/userinfo"
+	if doc, err := s.DiscoverOIDC(ctx, issuer); err == nil {
+		if strings.TrimSpace(doc.TokenEndpoint) != "" {
+			tokenEndpoint = doc.TokenEndpoint
+		}
+		if strings.TrimSpace(doc.UserinfoEndpoint) != "" {
+			userinfoEndpoint = doc.UserinfoEndpoint
+		}
 	}
 
 	form := url.Values{}
@@ -757,24 +917,22 @@ func (s *Service) ExchangeCodeAndUserInfo(ctx context.Context, code, verifier, r
 	form.Set("client_id", clientID)
 	form.Set("client_secret", clientSecret)
 	form.Set("code_verifier", verifier)
+	encodedForm := form.Encode()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, issuer+"/oauth/token", strings.NewReader(form.Encode()))
+	resp, bodyBytes, err := doOIDCRequestWithRetry(ctx, func() (*http.Request, error) {
+		req, e := http.NewRequestWithContext(ctx, http.MethodPost, tokenEndpoint, strings.NewReader(encodedForm))
+		if e != nil {
+			return nil, e
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Accept", "application/json")
+		return req, nil
+	})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("换票请求失败: %w", err)
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Accept", "application/json")
-
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("token exchange failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("oauth token endpoint returned HTTP %d", resp.StatusCode)
+		return nil, errors.New(formatOIDCHTTPError("Token 换票接口", resp.StatusCode))
 	}
 
 	var tok struct {
@@ -782,32 +940,31 @@ func (s *Service) ExchangeCodeAndUserInfo(ctx context.Context, code, verifier, r
 		IDToken     string `json:"id_token"`
 	}
 	if err := json.Unmarshal(bodyBytes, &tok); err != nil || tok.AccessToken == "" {
-		return nil, errors.New("missing access_token in OAuth token response")
+		return nil, errors.New("OAuth Token 响应缺少 access_token")
 	}
 
-	uiReq, err := http.NewRequestWithContext(ctx, http.MethodGet, issuer+"/oauth/userinfo", nil)
+	uiResp, uiBytes, err := doOIDCRequestWithRetry(ctx, func() (*http.Request, error) {
+		uiReq, e := http.NewRequestWithContext(ctx, http.MethodGet, userinfoEndpoint, nil)
+		if e != nil {
+			return nil, e
+		}
+		uiReq.Header.Set("Authorization", "Bearer "+tok.AccessToken)
+		uiReq.Header.Set("Accept", "application/json")
+		return uiReq, nil
+	})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("获取用户信息失败: %w", err)
 	}
-	uiReq.Header.Set("Authorization", "Bearer "+tok.AccessToken)
-	uiReq.Header.Set("Accept", "application/json")
-
-	uiResp, err := client.Do(uiReq)
-	if err != nil {
-		return nil, fmt.Errorf("userinfo request failed: %w", err)
-	}
-	defer uiResp.Body.Close()
-
 	if uiResp.StatusCode < 200 || uiResp.StatusCode >= 300 {
-		return nil, fmt.Errorf("oauth userinfo endpoint returned HTTP %d", uiResp.StatusCode)
+		return nil, errors.New(formatOIDCHTTPError("Userinfo 接口", uiResp.StatusCode))
 	}
 
 	var info OAuthUserInfo
-	if err := json.NewDecoder(io.LimitReader(uiResp.Body, 1<<20)).Decode(&info); err != nil {
+	if err := json.Unmarshal(uiBytes, &info); err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(info.Sub) == "" {
-		return nil, errors.New("userinfo response missing sub")
+		return nil, errors.New("userinfo 响应缺少 sub 身份标识")
 	}
 	return &info, nil
 }

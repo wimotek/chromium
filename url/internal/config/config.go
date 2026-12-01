@@ -27,6 +27,7 @@ type RedisConfig struct {
 type OAuthConfig struct {
 	Enabled       bool   `json:"enabled"`
 	AutoRedirect  bool   `json:"auto_redirect"`
+	LoginMode     string `json:"login_mode"` // "direct_redirect" (Mode A) or "local_button" (Mode B)
 	IssuerURL     string `json:"issuer_url"`
 	ClientID      string `json:"client_id"`
 	ClientSecret  string `json:"client_secret,omitempty"`
@@ -172,7 +173,29 @@ func (c Config) EffectiveOAuthSecret() string {
 	if v := strings.TrimSpace(c.OAuth.ClientSecret); v != "" {
 		return v
 	}
+	if v := strings.TrimSpace(os.Getenv("OAUTH_CLIENT_SECRET")); v != "" {
+		return v
+	}
 	return strings.TrimSpace(os.Getenv("OAUTH_SECRET"))
+}
+
+func (c Config) EffectiveOAuthLoginMode() string {
+	switch strings.ToLower(strings.TrimSpace(c.OAuth.LoginMode)) {
+	case "direct_redirect":
+		return "direct_redirect"
+	case "local_button":
+		return "local_button"
+	}
+	if c.OAuth.AutoRedirect {
+		return "direct_redirect"
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("OAUTH_LOGIN_MODE"))) {
+	case "direct_redirect":
+		return "direct_redirect"
+	case "local_button":
+		return "local_button"
+	}
+	return "local_button"
 }
 
 func (c Config) EffectiveOAuthRedirectURI() string {
@@ -398,7 +421,10 @@ func NewManager(configPath, lockPath string) *Manager {
 }
 
 func DefaultConfig(dataDir string) Config {
-	oauthSecret := strings.TrimSpace(os.Getenv("OAUTH_SECRET"))
+	oauthSecret := strings.TrimSpace(os.Getenv("OAUTH_CLIENT_SECRET"))
+	if oauthSecret == "" {
+		oauthSecret = strings.TrimSpace(os.Getenv("OAUTH_SECRET"))
+	}
 	issuer := strings.TrimSpace(os.Getenv("OAUTH_ISSUER"))
 	if issuer == "" {
 		issuer = "https://auth.wimotek.com"
@@ -411,6 +437,14 @@ func DefaultConfig(dataDir string) Config {
 	if redirectURI == "" {
 		redirectURI = "https://wimotek.com/auth/callback"
 	}
+	loginMode := strings.ToLower(strings.TrimSpace(os.Getenv("OAUTH_LOGIN_MODE")))
+	if loginMode != "direct_redirect" && loginMode != "local_button" {
+		if oauthSecret != "" {
+			loginMode = "direct_redirect"
+		} else {
+			loginMode = "local_button"
+		}
+	}
 
 	return Config{
 		Initialized:              false,
@@ -419,22 +453,21 @@ func DefaultConfig(dataDir string) Config {
 		AllowRegistration:        false,
 		RequireEmailVerification: true,
 		RootRedirectEnabled:      false,
-		RootRedirectURL:      "https://wimotek.com",
-		TrustedDeviceDays:    14,
-		AuditRetentionDays:   30,
-		AuditMaxRows:         50000,
-		BackupRetentionCount: 14,
-		SessionSecret:        randomHex(32),
-		SEOIndexNowKey:       randomHex(16),
+		RootRedirectURL:          "https://wimotek.com",
+		TrustedDeviceDays:        14,
+		AuditRetentionDays:       30,
+		AuditMaxRows:             50000,
+		BackupRetentionCount:     14,
+		SessionSecret:            randomHex(32),
+		SEOIndexNowKey:           randomHex(16),
 		Database: DatabaseConfig{
 			Driver: "sqlite3",
 			DSN:    filepath.Join(dataDir, "wimotek_url.db"),
 		},
 		OAuth: OAuthConfig{
-			// Default disabled on first run unless OAUTH_SECRET env is explicitly configured.
-			// AutoRedirect defaults to false so users always see the login page and choose local vs OAuth cleanly.
 			Enabled:      oauthSecret != "",
-			AutoRedirect: false,
+			AutoRedirect: loginMode == "direct_redirect",
+			LoginMode:    loginMode,
 			IssuerURL:    issuer,
 			ClientID:     clientID,
 			RedirectURI:  redirectURI,
@@ -491,6 +524,14 @@ func (m *Manager) Load() (Config, error) {
 	if cfg.OAuth.RedirectURI == "" {
 		cfg.OAuth.RedirectURI = "https://wimotek.com/auth/callback"
 	}
+	if cfg.OAuth.LoginMode != "direct_redirect" && cfg.OAuth.LoginMode != "local_button" {
+		if cfg.OAuth.AutoRedirect {
+			cfg.OAuth.LoginMode = "direct_redirect"
+		} else {
+			cfg.OAuth.LoginMode = "local_button"
+		}
+	}
+	cfg.OAuth.AutoRedirect = cfg.OAuth.LoginMode == "direct_redirect"
 	if cfg.AntiBot.Mode == "" {
 		cfg.AntiBot.Mode = "builtin"
 	}

@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { Globe, Plus, Send, Star, Trash2 } from 'lucide-react';
+import { useToastSetter } from '../lib/toast';
 
 export interface ProductionDomain {
   id: string;
@@ -36,8 +37,8 @@ export function DomainsPanel({
   const [newRootEnabled, setNewRootEnabled] = useState(false);
   const [newRootUrl, setNewRootUrl] = useState('https://wimotek.com');
   const [newTiers, setNewTiers] = useState<string[]>([]);
-  const [msg, setMsg] = useState('');
-  const [seoMsg, setSeoMsg] = useState('');
+  const setMsg = useToastSetter('auto');
+  const setSeoMsg = useToastSetter('auto');
   const [deleteTarget, setDeleteTarget] = useState<ProductionDomain | null>(null);
   const [migrateTo, setMigrateTo] = useState('');
 
@@ -169,7 +170,6 @@ export function DomainsPanel({
               </label>
             ))}
           </div>
-          {msg && <p className="text-blue-600 dark:text-blue-400">{msg}</p>}
         </form>
       )}
 
@@ -253,7 +253,6 @@ export function DomainsPanel({
           <div className="text-slate-500 font-mono">
             Sitemap: <a href="/sitemap.xml" target="_blank" rel="noopener noreferrer" className="text-blue-600 hover:underline">/sitemap.xml</a> · IndexNow Key: {seoIndexNowKey || '(auto)'}
           </div>
-          {seoMsg && <div className="text-emerald-600 dark:text-emerald-400">{seoMsg}</div>}
         </div>
         <button type="button" onClick={handleSeoPing} className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 font-medium">
           <Send className="w-3.5 h-3.5" />

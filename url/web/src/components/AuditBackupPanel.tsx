@@ -1,5 +1,6 @@
 import { useState, type KeyboardEvent } from 'react';
 import { Activity, Check, Database, Pencil, Play, RefreshCw, X } from 'lucide-react';
+import { useToastSetter } from '../lib/toast';
 
 export interface ProductionAuditLog {
   id: string;
@@ -45,7 +46,7 @@ export function AuditBackupPanel({
   onRefresh: () => Promise<void>;
 }) {
   const [busy, setBusy] = useState(false);
-  const [msg, setMsg] = useState('');
+  const setMsg = useToastSetter('auto');
 
   // Inline in-place editing state for cron tasks
   const [editingKey, setEditingKey] = useState<string | null>(null);
@@ -205,8 +206,6 @@ export function AuditBackupPanel({
             </button>
           </div>
         </div>
-
-        {msg && <div className="px-5 py-2.5 bg-emerald-50/60 dark:bg-emerald-950/20 text-emerald-700 dark:text-emerald-400 border-b border-slate-200 dark:border-slate-800">{msg}</div>}
 
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
