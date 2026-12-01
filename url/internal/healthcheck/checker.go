@@ -2,6 +2,7 @@ package healthcheck
 
 import (
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -203,7 +204,7 @@ func classifyProbeError(err error, timeoutSec int) string {
 	}
 }
 
-func newSafeHTTPClient(timeout time.Duration) *http.Client {
+func newProbeHTTPClient(timeout time.Duration, blockPrivateIPs bool) *http.Client {
 	dialer := &net.Dialer{
 		Timeout:   timeout,
 		KeepAlive: 0,
@@ -212,7 +213,15 @@ func newSafeHTTPClient(timeout time.Duration) *http.Client {
 		DisableKeepAlives:     true,
 		TLSHandshakeTimeout:   timeout,
 		ResponseHeaderTimeout: timeout,
+		// Ignore target SSL/TLS certificate errors (self-signed, expired, or hostname-mismatched certs)
+		// during reachability probes so HTTPS panels and custom ports are not falsely flagged as invalid.
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: true, //nolint:gosec
+		},
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if !blockPrivateIPs {
+				return dialer.DialContext(ctx, network, addr)
+			}
 			host, port, err := net.SplitHostPort(addr)
 			if err != nil {
 				return nil, err
@@ -275,12 +284,16 @@ func newSafeHTTPClient(timeout time.Duration) *http.Client {
 			if scheme != "http" && scheme != "https" {
 				return errBlockedDestination
 			}
-			if IsBlockedHost(req.URL.Hostname()) {
+			if blockPrivateIPs && IsBlockedHost(req.URL.Hostname()) {
 				return errBlockedDestination
 			}
 			return nil
 		},
 	}
+}
+
+func newSafeHTTPClient(timeout time.Duration) *http.Client {
+	return newProbeHTTPClient(timeout, true)
 }
 
 func runSingleProbeAttempt(parentCtx context.Context, targetURL string, clamped int, started time.Time, clientFactory func(time.Duration) *http.Client) (Result, bool) {

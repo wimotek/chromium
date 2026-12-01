@@ -698,6 +698,65 @@ export default function App() {
     }
   }, [user, status, authChecked, pendingOAuth, loadChallenge, loadWorkspace]);
 
+  // Seamless OAuth popup completion: keep the main tab on the app domain without full-page jump
+  useEffect(() => {
+    function handleOAuthPopupMessage(event: MessageEvent) {
+      if (event.origin !== window.location.origin || !event.data || typeof event.data !== 'object') return;
+      const msgType = (event.data as { type?: string }).type;
+      if (msgType === 'WIMOTEK_OAUTH_SUCCESS') {
+        fetch('/api/auth/me', { credentials: 'include' })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((me) => {
+            if (me?.user) {
+              setPendingOAuth(null);
+              setUser(me.user);
+            }
+          })
+          .catch(() => {});
+      } else if (msgType === 'WIMOTEK_OAUTH_BIND_REQUIRED') {
+        fetch('/api/auth/oauth/pending', { credentials: 'include' })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((pend) => {
+            if (pend?.pending) {
+              const raw = typeof pend.pending === 'object' ? pend.pending : pend;
+              const allowReg = Boolean(raw.allowRegistration);
+              const p: PendingOAuth = {
+                sub: raw.sub || '',
+                email: raw.email || '',
+                name: raw.name || '',
+                existingLocalAccount: Boolean(raw.existingLocalAccount),
+                allowRegistration: allowReg,
+              };
+              setPendingOAuth(p);
+              setOauthBindEmail(p.email);
+              setOauthRegNickname(p.name || p.email.split('@')[0] || '新用户');
+              setOauthOnboardTab(p.existingLocalAccount || !allowReg ? 'bind' : 'register');
+            }
+          })
+          .catch(() => {});
+      }
+    }
+    window.addEventListener('message', handleOAuthPopupMessage);
+    return () => window.removeEventListener('message', handleOAuthPopupMessage);
+  }, []);
+
+  function handleStartOAuthLogin() {
+    const w = 460;
+    const h = 640;
+    const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - w) / 2));
+    const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - h) / 2));
+    const popup = window.open(
+      `/login?popup=1&returnTo=${encodeURIComponent(window.location.pathname || '/')}`,
+      'wimotek_sso_login',
+      `width=${w},height=${h},left=${left},top=${top},popup=yes,noopener=no`,
+    );
+    if (!popup || popup.closed) {
+      window.location.href = '/login';
+    } else {
+      popup.focus();
+    }
+  }
+
   const previewHtml = useMemo(() => (interstitial ? buildPreviewHtml(interstitial) : ''), [interstitial]);
   const invalidPreviewHtml = useMemo(
     () => (invalidInterstitial ? buildInvalidPreviewHtml(invalidInterstitial) : ''),
@@ -1783,12 +1842,13 @@ export default function App() {
           </button>
 
           {!isRegisterMode && status.oauth_active && (
-            <a
-              href="/login"
+            <button
+              type="button"
+              onClick={handleStartOAuthLogin}
               className="block w-full text-center py-2 px-4 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
             >
-              使用 wimotek/Oauth 统一认证登录
-            </a>
+              统一账号快捷登录 (SSO)
+            </button>
           )}
 
           {canRegister && (
@@ -1911,6 +1971,7 @@ export default function App() {
             links={links}
             groups={groups}
             domains={domains}
+            issuerUrl={settings?.issuerUrl || ''}
             currentUserQuota={currentUserQuota}
             isAdmin={isAdmin}
             onRefresh={loadWorkspace}
@@ -2698,7 +2759,7 @@ export default function App() {
                 <div>
                   <h3 className="text-sm font-semibold">自动失效网址检测（防卡顿 / 自动标记）</h3>
                   <p className="text-slate-500">
-                    使用 SSRF 安全探测 + 快速超时自动巡检目标网址，发现死链、DNS 解析失败或超时站点后标记为「无效网址」，并自动转向待恢复中间页。
+                    使用 SSRF 安全探测 + 快速超时自动巡检目标网址（忽略 SSL/TLS 证书校验，兼容自签名证书与面板端口），发现死链、DNS 解析失败或超时站点后标记为「无效网址」，并自动转向待恢复中间页。
                   </p>
                 </div>
               </div>
@@ -2983,10 +3044,22 @@ export default function App() {
                       {user.oauthBound ? '已绑定（基于唯一 Sub ID）' : '未绑定'}
                     </span>
                   </div>
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <span className="text-slate-500">API / MCP 权限</span>
-                    <span className={canUseApiMcp ? 'text-emerald-600 dark:text-emerald-400 font-medium' : 'text-slate-500'}>
-                      {canUseApiMcp ? '已开通（仅限访问本人资源）' : '未开通（当前等级默认关闭）'}
+                    <span
+                      className={
+                        isAdmin
+                          ? 'text-blue-600 dark:text-blue-400 font-medium'
+                          : canUseApiMcp
+                          ? 'text-emerald-600 dark:text-emerald-400 font-medium'
+                          : 'text-slate-500'
+                      }
+                    >
+                      {isAdmin
+                        ? '已开通（管理员全局权限，可访问所有用户资源）'
+                        : canUseApiMcp
+                        ? '已开通（仅限访问本人资源）'
+                        : '未开通（当前等级默认关闭）'}
                     </span>
                   </div>
                 </div>

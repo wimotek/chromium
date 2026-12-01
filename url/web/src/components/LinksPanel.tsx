@@ -92,9 +92,20 @@ interface LinksPanelProps {
   links: ProductionShortLink[];
   groups: ProductionLinkGroup[];
   domains: ProductionDomain[];
+  issuerUrl?: string;
   currentUserQuota: ProductionUserQuota | null;
   isAdmin: boolean;
   onRefresh: () => Promise<void>;
+}
+
+function extractHost(raw: string | undefined): string {
+  const s = (raw || '').trim();
+  if (!s) return '';
+  try {
+    return new URL(s.includes('://') ? s : `https://${s}`).host.toLowerCase();
+  } catch {
+    return s.replace(/^https?:\/\//i, '').split('/')[0].trim().toLowerCase();
+  }
 }
 
 function evaluateAvailability(link: ProductionShortLink): 'active' | 'paused' | 'expired' | 'limit_reached' {
@@ -108,12 +119,53 @@ export function LinksPanel({
   links,
   groups,
   domains,
+  issuerUrl,
   currentUserQuota,
   isAdmin,
   onRefresh,
 }: LinksPanelProps) {
-  // Create form state
-  const defaultDomain = domains.find((d) => d.isDefault)?.host || domains[0]?.host || window.location.host;
+  // Create form state — always default to configured default domain or project hostname
+  const projectDomain = useMemo(() => {
+    const explicitDefault = domains.find((d) => d.isDefault && d.host.trim())?.host.trim();
+    if (explicitDefault) return explicitDefault;
+    const issuerHost = extractHost(issuerUrl);
+    if (issuerHost && issuerHost !== 'localhost' && !issuerHost.startsWith('127.0.0.1')) {
+      return issuerHost;
+    }
+    const first = domains.find((d) => d.host.trim())?.host.trim();
+    if (first) return first;
+    return window.location.host || issuerHost || 'wimotek.com';
+  }, [domains, issuerUrl]);
+
+  const selectableDomains = useMemo(() => {
+    const seen = new Set<string>();
+    const list: ProductionDomain[] = [];
+    for (const d of domains) {
+      const host = (d.host || '').trim();
+      if (!host) continue;
+      const key = host.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      list.push({ ...d, host });
+    }
+    if (list.length === 0 && projectDomain) {
+      list.push({
+        id: 'dom_project_default',
+        host: projectDomain,
+        isDefault: true,
+        rootRedirectEnabled: false,
+        rootRedirectUrl: '',
+        allowedTiers: [],
+        dnsVerified: true,
+        linkCount: 0,
+        clicks: 0,
+        createdAt: new Date().toISOString(),
+      });
+    }
+    return list;
+  }, [domains, projectDomain]);
+
+  const defaultDomain = projectDomain;
   const [targetUrl, setTargetUrl] = useState('');
   const [domain, setDomain] = useState(defaultDomain);
   const [slug, setSlug] = useState('');
@@ -186,7 +238,28 @@ export function LinksPanel({
     recentClicks: ProductionClickLog[];
   } | null>(null);
 
-  const effectiveDomain = domains.some((d) => d.host === domain) ? domain : defaultDomain;
+  const effectiveDomain = selectableDomains.some((d) => d.host === domain) ? domain : defaultDomain;
+  const editDomainOptions = useMemo(() => {
+    const current = (editDomain || editLink?.domain || '').trim();
+    if (!current || selectableDomains.some((d) => d.host.toLowerCase() === current.toLowerCase())) {
+      return selectableDomains;
+    }
+    return [
+      {
+        id: 'dom_current_link',
+        host: current,
+        isDefault: false,
+        rootRedirectEnabled: false,
+        rootRedirectUrl: '',
+        allowedTiers: [],
+        dnsVerified: true,
+        linkCount: 0,
+        clicks: 0,
+        createdAt: new Date().toISOString(),
+      },
+      ...selectableDomains,
+    ];
+  }, [selectableDomains, editDomain, editLink?.domain]);
   const invalidCount = useMemo(() => links.filter((l) => l.healthStatus === 'invalid').length, [links]);
 
   const distinctOwners = useMemo(() => {
@@ -470,7 +543,7 @@ export function LinksPanel({
   function openEditModal(link: ProductionShortLink) {
     setEditLink(link);
     setEditTarget(link.targetUrl);
-    setEditDomain(link.domain);
+    setEditDomain((link.domain || '').trim() || projectDomain);
     setEditGroupId(link.groupId || '');
     setEditTitle(link.title || '');
     setEditSeoDesc(link.seoDescription || '');
@@ -493,7 +566,7 @@ export function LinksPanel({
     try {
       const payload: Record<string, unknown> = {
         targetUrl: editTarget.trim(),
-        domain: editDomain,
+        domain: (editDomain || projectDomain).trim(),
         groupId: editGroupId || null,
         title: editTitle.trim(),
         seoDescription: editSeoDesc.trim(),
@@ -587,12 +660,11 @@ export function LinksPanel({
             aria-label="选择短链域名"
             className="md:col-span-2 px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
           >
-            {domains.map((d) => (
+            {selectableDomains.map((d) => (
               <option key={d.id} value={d.host}>
                 {d.host}
               </option>
             ))}
-            {domains.length === 0 && <option value={window.location.host}>{window.location.host}</option>}
           </select>
           <input
             value={slug}
@@ -1285,11 +1357,11 @@ export function LinksPanel({
                 <label className="space-y-1">
                   <span className="text-slate-500">所属域名</span>
                   <select
-                    value={editDomain}
+                    value={editDomain || projectDomain}
                     onChange={(e) => setEditDomain(e.target.value)}
                     className="w-full px-2.5 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                   >
-                    {domains.map((d) => (
+                    {editDomainOptions.map((d) => (
                       <option key={d.id} value={d.host}>
                         {d.host}
                       </option>

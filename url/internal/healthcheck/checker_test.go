@@ -100,3 +100,24 @@ func TestProbeBlocksInternalLoopbackByDefault(t *testing.T) {
 		t.Fatalf("expected internal loopback block, got status=%s err=%s", res.Status, res.Error)
 	}
 }
+
+func TestProbeIgnoresSelfSignedTLSCertificate(t *testing.T) {
+	safeClient := newSafeHTTPClient(5 * time.Second)
+	tr, ok := safeClient.Transport.(*http.Transport)
+	if !ok || tr.TLSClientConfig == nil || !tr.TLSClientConfig.InsecureSkipVerify {
+		t.Fatalf("expected newSafeHTTPClient transport to have TLSClientConfig.InsecureSkipVerify=true")
+	}
+
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("<!doctype html><title>Self-Signed Panel</title>"))
+	}))
+	defer ts.Close()
+
+	res := probeWithClientFactory(context.Background(), ts.URL+"/panel", 5, true, 0, func(timeout time.Duration) *http.Client {
+		return newProbeHTTPClient(timeout, false)
+	})
+	if res.Status != "healthy" || res.HTTPCode != http.StatusOK {
+		t.Fatalf("expected healthy 200 on self-signed TLS server, got status=%s code=%d err=%s", res.Status, res.HTTPCode, res.Error)
+	}
+}

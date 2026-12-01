@@ -195,3 +195,13 @@ jobs:
             git tag -a "$NEW_TAG" -m "Release $NEW_TAG"
             git push origin "$NEW_TAG"
           fi
+
+      - name: Update Docker Hub Description
+        if: steps.meta.outputs.dockerhub_enabled == 'true'
+        uses: peter-evans/dockerhub-description@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME || 'wimotek' }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: ${{ steps.meta.outputs.dockerhub_repo }}
+          readme-filepath: ${{ env.WORKING_DIR }}/README.md
+          short-description: "a single-binary Go + React commercial URL shortener engineered for SMBs"

@@ -35,6 +35,7 @@ const (
 	sessionCookieName      = "wimotek_session"
 	oauthTxCookieName      = "wimotek_oauth_tx"
 	oauthPendingCookieName = "wimotek_oauth_pending"
+	oauthPopupCookieName   = "wimotek_oauth_popup"
 )
 
 type Deps struct {
@@ -202,6 +203,54 @@ func NewRouter(d Deps) http.Handler {
 		return role == "super_admin" || role == "admin"
 	}
 
+	resolveProjectHost := func(cfg config.Config, r *http.Request) string {
+		if h := strings.TrimSpace(cfg.IssuerHostname()); h != "" && !strings.EqualFold(h, "localhost") && h != "127.0.0.1" {
+			return strings.ToLower(h)
+		}
+		if r != nil {
+			if xf := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xf != "" {
+				part := strings.TrimSpace(strings.Split(xf, ",")[0])
+				if part != "" {
+					return strings.ToLower(part)
+				}
+			}
+			if h := strings.TrimSpace(r.Host); h != "" {
+				return strings.ToLower(h)
+			}
+		}
+		if h := strings.TrimSpace(cfg.IssuerHostname()); h != "" {
+			return strings.ToLower(h)
+		}
+		return "localhost"
+	}
+
+	ensureDefaultDomain := func(conn *sql.DB, cfg config.Config, r *http.Request) string {
+		projectHost := resolveProjectHost(cfg, r)
+		if conn == nil {
+			return projectHost
+		}
+		var defHost string
+		if err := conn.QueryRow(`SELECT host FROM domains WHERE is_default = TRUE AND TRIM(host) <> '' LIMIT 1`).Scan(&defHost); err == nil && strings.TrimSpace(defHost) != "" {
+			return strings.TrimSpace(defHost)
+		}
+		var firstID, firstHost string
+		if err := conn.QueryRow(`SELECT id, host FROM domains WHERE TRIM(host) <> '' ORDER BY created_at ASC LIMIT 1`).Scan(&firstID, &firstHost); err == nil && strings.TrimSpace(firstHost) != "" {
+			_ = d.Store.WithWriteLock(func(c *sql.DB) error {
+				_, e := c.Exec(`UPDATE domains SET is_default = TRUE WHERE id = ?`, firstID)
+				return e
+			})
+			return strings.TrimSpace(firstHost)
+		}
+		_ = d.Store.WithWriteLock(func(c *sql.DB) error {
+			_, e := c.Exec(
+				`INSERT INTO domains (id, host, is_default, root_redirect_enabled, root_redirect_url, allowed_tiers, dns_verified) VALUES (?, ?, TRUE, FALSE, ?, '', TRUE)`,
+				"dom_primary", projectHost, cfg.RootRedirectURL,
+			)
+			return e
+		})
+		return projectHost
+	}
+
 	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":      "ok",
@@ -295,7 +344,21 @@ func NewRouter(d Deps) http.Handler {
 		cfg.Redis = req.Redis
 		cfg.IssuerURL = strings.TrimRight(strings.TrimSpace(req.IssuerURL), "/")
 		if cfg.IssuerURL == "" {
-			cfg.IssuerURL = "https://u.wimotek.com"
+			scheme := "https"
+			if r.TLS == nil && !strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+				scheme = "http"
+			}
+			host := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
+			if host != "" {
+				host = strings.TrimSpace(strings.Split(host, ",")[0])
+			} else {
+				host = strings.TrimSpace(r.Host)
+			}
+			if host != "" {
+				cfg.IssuerURL = scheme + "://" + host
+			} else {
+				cfg.IssuerURL = "https://wimotek.com"
+			}
 		}
 		cfg.AdminPath = "/" + adminSlug
 		cfg.Initialized = true
@@ -358,6 +421,27 @@ func NewRouter(d Deps) http.Handler {
 			Secure:   isHTTPS,
 			SameSite: http.SameSiteLaxMode,
 		})
+		if r.URL.Query().Get("popup") == "1" {
+			http.SetCookie(w, &http.Cookie{
+				Name:     oauthPopupCookieName,
+				Value:    "1",
+				Path:     "/",
+				MaxAge:   300,
+				HttpOnly: true,
+				Secure:   isHTTPS,
+				SameSite: http.SameSiteLaxMode,
+			})
+		} else {
+			http.SetCookie(w, &http.Cookie{
+				Name:     oauthPopupCookieName,
+				Value:    "",
+				Path:     "/",
+				MaxAge:   -1,
+				HttpOnly: true,
+				Secure:   isHTTPS,
+				SameSite: http.SameSiteLaxMode,
+			})
+		}
 		http.Redirect(w, r, authorizeURL, http.StatusFound)
 	}
 
@@ -366,9 +450,22 @@ func NewRouter(d Deps) http.Handler {
 
 	handleOAuthCallback := func(w http.ResponseWriter, r *http.Request) {
 		isHTTPS := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
-		// Always clear PKCE transaction cookie immediately with matching Secure attribute
+		isPopup := false
+		if pc, err := r.Cookie(oauthPopupCookieName); err == nil && pc.Value == "1" {
+			isPopup = true
+		}
+		// Always clear PKCE transaction & popup cookies immediately with matching Secure attribute
 		http.SetCookie(w, &http.Cookie{
 			Name:     oauthTxCookieName,
+			Value:    "",
+			Path:     "/",
+			MaxAge:   -1,
+			HttpOnly: true,
+			Secure:   isHTTPS,
+			SameSite: http.SameSiteLaxMode,
+		})
+		http.SetCookie(w, &http.Cookie{
+			Name:     oauthPopupCookieName,
 			Value:    "",
 			Path:     "/",
 			MaxAge:   -1,
@@ -467,6 +564,10 @@ func NewRouter(d Deps) http.Handler {
 				Secure:   isHTTPS,
 				SameSite: http.SameSiteLaxMode,
 			})
+			if isPopup {
+				renderOAuthPopupCompletion(w, "WIMOTEK_OAUTH_BIND_REQUIRED", "/?oauth_bind=1")
+				return
+			}
 			http.Redirect(w, r, "/?oauth_bind=1", http.StatusFound)
 			return
 		} else if err != nil {
@@ -501,7 +602,12 @@ func NewRouter(d Deps) http.Handler {
 
 		setSessionCookie(w, r, token, int(ttl.Seconds()))
 		d.Audit.Record(user.Email, "oauth_login", "/auth/callback", clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Signed in via wimotek/Oauth PKCE S256")
-		http.Redirect(w, r, auth.ValidateReturnTo(entry.ReturnTo, cfg.AdminPath), http.StatusFound)
+		dest := auth.ValidateReturnTo(entry.ReturnTo, cfg.AdminPath)
+		if isPopup {
+			renderOAuthPopupCompletion(w, "WIMOTEK_OAUTH_SUCCESS", dest)
+			return
+		}
+		http.Redirect(w, r, dest, http.StatusFound)
 	}
 
 	mux.HandleFunc("/auth/callback", handleOAuthCallback)
@@ -1707,6 +1813,7 @@ func NewRouter(d Deps) http.Handler {
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": "API Key 缺少 links:read 权限"})
 				return
 			}
+			defaultDom := ensureDefaultDomain(conn, cfg, r)
 			query := `
 				SELECT l.id, l.slug, l.domain, l.target_url, l.title, l.group_id, COALESCE(g.name, ''),
 				       l.seo_description, l.seo_indexable, l.redirect_code, l.cache_ttl_seconds,
@@ -1747,6 +1854,9 @@ func NewRouter(d Deps) http.Handler {
 					&enabled, &protected, &ownerID, &ownerName,
 					&healthStatus, &healthCode, &healthErr, &healthCheckedAt, &createdAt, &updatedAt,
 				); err == nil {
+					if strings.TrimSpace(dom) == "" {
+						dom = defaultDom
+					}
 					var grpVal any
 					if groupID.Valid && groupID.String != "" {
 						grpVal = groupID.String
@@ -1855,7 +1965,7 @@ func NewRouter(d Deps) http.Handler {
 			}
 			dom := strings.TrimSpace(req.Domain)
 			if dom == "" {
-				dom = cfg.IssuerHostname()
+				dom = ensureDefaultDomain(conn, cfg, r)
 			}
 			if okDom, domReason := checkDomainTier(conn, u, dom); !okDom {
 				d.Audit.Record(u.Email, "link.domain_denied", dom, clientIP(r), d.GeoIP.Lookup(r).CountryCode, "blocked", domReason)
@@ -2343,19 +2453,27 @@ func NewRouter(d Deps) http.Handler {
 					targetChanged = true
 				}
 			}
-			if req.Domain != nil && strings.TrimSpace(*req.Domain) != "" && strings.TrimSpace(*req.Domain) != curDomain {
+			if strings.TrimSpace(curDomain) == "" {
+				curDomain = ensureDefaultDomain(conn, d.Config.Get(), r)
+			}
+			if req.Domain != nil {
 				nextDom := strings.TrimSpace(*req.Domain)
-				if okDom, domReason := checkDomainTier(conn, u, nextDom); !okDom {
-					writeJSON(w, http.StatusForbidden, map[string]string{"error": domReason})
-					return
+				if nextDom == "" {
+					nextDom = ensureDefaultDomain(conn, d.Config.Get(), r)
 				}
-				var dup int
-				_ = conn.QueryRow(`SELECT COUNT(1) FROM short_links WHERE domain = ? AND slug = ? AND id <> ?`, nextDom, slug, id).Scan(&dup)
-				if dup > 0 {
-					writeJSON(w, http.StatusConflict, map[string]string{"error": fmt.Sprintf("短码 %s 在域名 %s 下已存在", slug, nextDom)})
-					return
+				if nextDom != curDomain {
+					if okDom, domReason := checkDomainTier(conn, u, nextDom); !okDom {
+						writeJSON(w, http.StatusForbidden, map[string]string{"error": domReason})
+						return
+					}
+					var dup int
+					_ = conn.QueryRow(`SELECT COUNT(1) FROM short_links WHERE domain = ? AND slug = ? AND id <> ?`, nextDom, slug, id).Scan(&dup)
+					if dup > 0 {
+						writeJSON(w, http.StatusConflict, map[string]string{"error": fmt.Sprintf("短码 %s 在域名 %s 下已存在", slug, nextDom)})
+						return
+					}
+					curDomain = nextDom
 				}
-				curDomain = nextDom
 			}
 			if _, hasGroupKey := rawMap["groupId"]; hasGroupKey {
 				if req.GroupID == nil || strings.TrimSpace(*req.GroupID) == "" {
@@ -3162,6 +3280,7 @@ func NewRouter(d Deps) http.Handler {
 		switch r.Method {
 		case http.MethodGet:
 			admin := isAdminRole(u.Role)
+			_ = ensureDefaultDomain(conn, d.Config.Get(), r)
 			rows, err := conn.QueryContext(r.Context(), `
 				SELECT d.id, d.host, d.is_default, d.root_redirect_enabled, d.root_redirect_url, d.allowed_tiers, d.dns_verified, d.created_at,
 				       COUNT(l.id) AS link_count, COALESCE(SUM(l.clicks), 0) AS total_clicks
@@ -3190,6 +3309,9 @@ func NewRouter(d Deps) http.Handler {
 								allowedForUser = true
 							}
 						}
+					}
+					if len(tiers) == 0 {
+						allowedForUser = true
 					}
 					if !admin {
 						if !allowedForUser {
@@ -4570,6 +4692,15 @@ func renderOAuthErrorPage(w http.ResponseWriter, status int, message string) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>登录校验失败 · wimotek/url</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a}.card{max-width:420px;width:100%%;background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:28px;text-align:center}h1{margin:0 0 10px;font-size:18px}p{margin:0 0 20px;font-size:13px;color:#b91c1c;line-height:1.6}.btn{display:inline-block;padding:10px 18px;border-radius:8px;background:#2563eb;color:#fff;text-decoration:none;font-size:13px;font-weight:600;margin:0 6px}.alt{background:#fff;color:#334155;border:1px solid #cbd5e1}</style></head><body><div class="card"><h1>OAuth 认证未能完成</h1><p>%s</p><div><a class="btn" href="/login">重新登录</a><a class="btn alt" href="/?local=1">本地登录</a></div></div></body></html>`, html.EscapeString(message))
+}
+
+func renderOAuthPopupCompletion(w http.ResponseWriter, eventType, fallbackDest string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	evJSON, _ := json.Marshal(eventType)
+	destJSON, _ := json.Marshal(fallbackDest)
+	w.WriteHeader(http.StatusOK)
+	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"/><title>登录完成 · wimotek/url</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a;font-size:13px}</style></head><body><div>认证已完成，正在返回应用...</div><script>(function(){var type=%s;var dest=%s;try{if(window.opener&&!window.opener.closed){window.opener.postMessage({type:type,redirectTo:dest},window.location.origin);window.close();return;}}catch(e){}window.location.replace(dest);})();</script></body></html>`, string(evJSON), string(destJSON))
 }
 
 func parseReferrerHeader(raw string) (host, fullURL, channel string) {

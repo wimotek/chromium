@@ -524,7 +524,7 @@ export function UsersPanel({
                   </td>
                   <td className="py-3 px-3">
                     {u.role === 'super_admin' || u.role === 'admin' ? (
-                      <span className="text-emerald-600 dark:text-emerald-400 font-medium">管理员可用</span>
+                      <span className="text-blue-600 dark:text-blue-400 font-medium">管理员全局权限</span>
                     ) : (
                       <div className="flex items-center gap-1.5">
                         <select
