@@ -321,6 +321,9 @@ func ResolveTLSCertificate(roCertsDir, writableCertsDir string) (tls.Certificate
 		{"tls.crt", "tls.key"},
 		{"server.crt", "server.key"},
 		{"fullchain.pem", "privkey.pem"},
+		{"cert.pem", "key.pem"},
+		{"origin.pem", "origin.key"},
+		{"origin.crt", "origin.key"},
 	}
 
 	for _, pair := range candidates {
@@ -354,14 +357,15 @@ func ResolveTLSCertificate(roCertsDir, writableCertsDir string) (tls.Certificate
 	}
 	serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
 	tmpl := x509.Certificate{
-		SerialNumber: serial,
-		Subject:      pkix.Name{CommonName: "wimotek-oauth-local"},
-		NotBefore:    time.Now().Add(-5 * time.Minute),
-		NotAfter:     time.Now().Add(365 * 24 * time.Hour),
-		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:     []string{"localhost", "wimotek-oauth"},
-		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: "wimotek-oauth-local"},
+		NotBefore:             time.Now().Add(-5 * time.Minute),
+		NotAfter:              time.Now().Add(365 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		DNSNames:              []string{"localhost", "wimotek-oauth"},
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
 	}
 	derBytes, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &priv.PublicKey, priv)
 	if err != nil {

@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useState, useTransition } from 'react';
 import {
   LayoutDashboard,
   AppWindow,
@@ -12,6 +12,7 @@ import {
   LogOut,
   Menu,
   X,
+  Loader2,
 } from 'lucide-react';
 import type {
   AuthPolicyConfig,
@@ -33,29 +34,45 @@ import type {
 } from './types';
 import { SUPPORTED_LOCALES, TRANSLATIONS, detectBrowserLocale, reorderConnectors } from './lib/i18n';
 import { DEFAULT_LOGIN_THEME, normalizeLoginTheme, resolveEffectiveIssuerUrl } from './lib/loginTheme';
+import { createTabPreloader, markTabVisited } from './lib/consolePreload';
 import { registerBrowserPasskey } from './lib/webauthn';
 import { BrandMark } from './components/ProviderIcons';
 import { HostedLoginCard } from './components/HostedLoginCard';
+
+type ConsoleTab = 'overview' | 'applications' | 'connectors' | 'users' | 'security' | 'login_lab' | 'sdks';
+
+const loadOverviewView = () => import('./components/OverviewView').then((m) => ({ default: m.OverviewView }));
+const loadApplicationsView = () =>
+  import('./components/ApplicationsView').then((m) => ({ default: m.ApplicationsView }));
+const loadConnectorsView = () => import('./components/ConnectorsView').then((m) => ({ default: m.ConnectorsView }));
+const loadIdentityDirectoryView = () =>
+  import('./components/IdentityDirectoryView').then((m) => ({ default: m.IdentityDirectoryView }));
+const loadSecurityPolicyView = () =>
+  import('./components/SecurityPolicyView').then((m) => ({ default: m.SecurityPolicyView }));
+const loadLoginLabView = () => import('./components/LoginLabView').then((m) => ({ default: m.LoginLabView }));
+const loadSdkDocsView = () => import('./components/SdkDocsView').then((m) => ({ default: m.SdkDocsView }));
+
+const consoleTabPreloader = createTabPreloader<ConsoleTab>({
+  overview: loadOverviewView,
+  applications: loadApplicationsView,
+  connectors: loadConnectorsView,
+  users: loadIdentityDirectoryView,
+  security: loadSecurityPolicyView,
+  login_lab: loadLoginLabView,
+  sdks: loadSdkDocsView,
+});
 
 const SetupWizard = lazy(() => import('./components/SetupWizard').then((m) => ({ default: m.SetupWizard })));
 const SocialOnboardingCard = lazy(() =>
   import('./components/SocialOnboardingCard').then((m) => ({ default: m.SocialOnboardingCard }))
 );
-const OverviewView = lazy(() => import('./components/OverviewView').then((m) => ({ default: m.OverviewView })));
-const ApplicationsView = lazy(() =>
-  import('./components/ApplicationsView').then((m) => ({ default: m.ApplicationsView }))
-);
-const ConnectorsView = lazy(() =>
-  import('./components/ConnectorsView').then((m) => ({ default: m.ConnectorsView }))
-);
-const IdentityDirectoryView = lazy(() =>
-  import('./components/IdentityDirectoryView').then((m) => ({ default: m.IdentityDirectoryView }))
-);
-const SecurityPolicyView = lazy(() =>
-  import('./components/SecurityPolicyView').then((m) => ({ default: m.SecurityPolicyView }))
-);
-const LoginLabView = lazy(() => import('./components/LoginLabView').then((m) => ({ default: m.LoginLabView })));
-const SdkDocsView = lazy(() => import('./components/SdkDocsView').then((m) => ({ default: m.SdkDocsView })));
+const OverviewView = lazy(loadOverviewView);
+const ApplicationsView = lazy(loadApplicationsView);
+const ConnectorsView = lazy(loadConnectorsView);
+const IdentityDirectoryView = lazy(loadIdentityDirectoryView);
+const SecurityPolicyView = lazy(loadSecurityPolicyView);
+const LoginLabView = lazy(loadLoginLabView);
+const SdkDocsView = lazy(loadSdkDocsView);
 
 interface PublicBootPayload {
   config?: SystemConfig;
@@ -64,6 +81,7 @@ interface PublicBootPayload {
   cacheStats?: { mode: string; redisKeys: number; sqlFallbackKeys: number };
   theme?: LoginThemeConfig;
   hasSession?: boolean;
+  oauthRequest?: { authReq: string; clientId: string; appName: string; scope?: string };
   initialized?: boolean;
   db_driver?: string;
   db_dsn?: string;
@@ -113,7 +131,21 @@ function ViewLoadingFallback() {
   );
 }
 
-type ConsoleTab = 'overview' | 'applications' | 'connectors' | 'users' | 'security' | 'login_lab' | 'sdks';
+const FrozenPaneContent = React.memo(
+  function FrozenPaneContent({ children }: { active: boolean; children: React.ReactNode }) {
+    return <>{children}</>;
+  },
+  (_prev, next) => !next.active
+);
+
+function KeepAlivePane({ active, children }: { active: boolean; children: React.ReactNode }) {
+  return (
+    <div className={active ? 'block' : 'hidden'} aria-hidden={!active}>
+      <FrozenPaneContent active={active}>{children}</FrozenPaneContent>
+    </div>
+  );
+}
+
 
 const DEFAULT_AUTH_POLICY: AuthPolicyConfig = {
   enablePasswordArgon2id: true,
@@ -139,14 +171,22 @@ export default function App() {
   const initialParams =
     typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : new URLSearchParams();
   const initialClientId = (initialParams.get('client_id') || '').trim();
+  const initialAuthReq = (initialParams.get('auth_req') || '').trim();
 
   const [bootLoading, setBootLoading] = useState(!initialBoot);
   const [bootError, setBootError] = useState<string | null>(null);
   const [config, setConfig] = useState<SystemConfig | null>(initialConfig);
   const [sessionToken, setSessionToken] = useState<string | null>(null);
   const [user, setUser] = useState<AuthUser | null>(null);
+  const [oauthAuthReq, setOauthAuthReq] = useState<string | null>(initialAuthReq || null);
+  const [oauthAppName, setOauthAppName] = useState<string | null>(
+    () => initialBoot?.oauthRequest?.appName || null
+  );
 
   const [activeTab, setActiveTab] = useState<ConsoleTab>('overview');
+  const [visitedTabs, setVisitedTabs] = useState<Set<ConsoleTab>>(() => new Set<ConsoleTab>(['overview']));
+  const [pendingTab, setPendingTab] = useState<ConsoleTab | null>(null);
+  const [isTabPending, startTabTransition] = useTransition();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [applications, setApplications] = useState<OAuthApplication[]>([]);
@@ -182,6 +222,36 @@ export default function App() {
     () => (initialParams.get('social_pending') || '').trim() || null
   );
   const [busyAuthProvider, setBusyAuthProvider] = useState<string | null>(null);
+  const [authPhase, setAuthPhase] = useState<'verifying' | 'loading_console' | null>(null);
+
+  const handleSelectTab = useCallback((nextTab: ConsoleTab) => {
+    if (consoleTabPreloader.isLoaded(nextTab)) {
+      setPendingTab(null);
+      setActiveTab(nextTab);
+      setVisitedTabs((prev) => markTabVisited(prev, nextTab));
+      return;
+    }
+    void consoleTabPreloader.preload(nextTab);
+    setPendingTab(nextTab);
+    startTabTransition(() => {
+      setActiveTab(nextTab);
+      setVisitedTabs((prev) => markTabVisited(prev, nextTab));
+    });
+  }, []);
+
+  // Warm all Admin Console view chunks once authenticated so every sidebar tab opens instantly.
+  useEffect(() => {
+    if (!user || !sessionToken) return;
+    void consoleTabPreloader.preloadAll([
+      'overview',
+      'applications',
+      'connectors',
+      'users',
+      'security',
+      'login_lab',
+      'sdks',
+    ]);
+  }, [user, sessionToken]);
 
   const t = TRANSLATIONS[locale];
 
@@ -300,8 +370,12 @@ export default function App() {
         setBootError(null);
         const params = new URLSearchParams(window.location.search);
         const queryClientId = (params.get('client_id') || '').trim();
+        const queryAuthReq = (params.get('auth_req') || '').trim();
         const callbackAuthError = (params.get('auth_error') || '').trim();
         const callbackSocialPending = (params.get('social_pending') || '').trim();
+        if (queryAuthReq) {
+          setOauthAuthReq(queryAuthReq);
+        }
         if (callbackAuthError || callbackSocialPending) {
           if (callbackAuthError) setAuthError(callbackAuthError);
           if (callbackSocialPending) setPendingSocialToken(callbackSocialPending);
@@ -317,7 +391,11 @@ export default function App() {
 
         let data = readWindowBoot();
         if (!data) {
-          const statusUrl = `/api/setup/status${queryClientId ? `?client_id=${encodeURIComponent(queryClientId)}` : ''}`;
+          const statusQuery = new URLSearchParams();
+          if (queryClientId) statusQuery.set('client_id', queryClientId);
+          if (queryAuthReq) statusQuery.set('auth_req', queryAuthReq);
+          const qs = statusQuery.toString();
+          const statusUrl = `/api/setup/status${qs ? `?${qs}` : ''}`;
           const res = await fetch(statusUrl, { cache: 'no-store' });
           if (!res.ok) {
             throw new Error(`Setup status returned HTTP ${res.status}`);
@@ -331,17 +409,23 @@ export default function App() {
         setConnectors(Array.isArray(data.connectors) ? data.connectors : []);
         if (data.authPolicy) setAuthPolicy(data.authPolicy);
         setCacheStats(data.cacheStats || { mode: normalizedConfig.activeCacheMode, redisKeys: 0, sqlFallbackKeys: 0 });
-        if (queryClientId) {
+        if (data.oauthRequest?.appName) {
+          setOauthAppName(data.oauthRequest.appName);
+        }
+        if (data.oauthRequest?.clientId) {
+          setSelectedLabClientId(data.oauthRequest.clientId);
+        } else if (queryClientId) {
           setSelectedLabClientId(queryClientId);
         }
         if (data.theme) {
           setPortalTheme(normalizeLoginTheme(data.theme));
         }
 
-        // Unblock hosted login page render immediately; only check /api/auth/me when a session cookie exists.
+        // Unblock hosted login page render immediately; only check /api/auth/me when a session cookie exists
+        // and we are NOT serving an interactive OAuth client authorization request (auth_req).
         if (mounted) setBootLoading(false);
 
-        if (normalizedConfig.initialized && !callbackSocialPending && data.hasSession !== false) {
+        if (normalizedConfig.initialized && !callbackSocialPending && !queryAuthReq && data.hasSession !== false) {
           try {
             const meRes = await fetch('/api/auth/me', {
               credentials: 'include',
@@ -401,6 +485,9 @@ export default function App() {
   async function handlePasswordSignIn(email: string, password: string) {
     setAuthError(null);
     setBusyAuthProvider('local_password');
+    setAuthPhase('verifying');
+    // Warm the admin console bundle in parallel with Argon2id verification.
+    void consoleTabPreloader.preload('overview');
     try {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
@@ -408,9 +495,18 @@ export default function App() {
         headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
         body: JSON.stringify({ email, password }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setAuthError(data.message || 'Authentication failed');
+        setAuthError(
+          data.message ||
+            (locale === 'zh-CN' || locale === 'zh-TW'
+              ? '邮箱或密码错误，请检查后重试。'
+              : 'Invalid email or password.')
+        );
+        return;
+      }
+      if (oauthAuthReq) {
+        window.location.assign(`/oauth/authorize/resume?auth_req=${encodeURIComponent(oauthAuthReq)}`);
         return;
       }
       if (data.user?.role && data.user.role !== 'super_admin') {
@@ -421,11 +517,20 @@ export default function App() {
         );
         return;
       }
+      setAuthPhase('loading_console');
+      await Promise.all([fetchProtectedData(data.sessionToken), consoleTabPreloader.preload('overview')]);
       setUser(data.user);
       setSessionToken(data.sessionToken);
-      await fetchProtectedData(data.sessionToken);
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      setAuthError(
+        locale === 'zh-CN' || locale === 'zh-TW'
+          ? `登录请求失败（${rawMsg}），请检查网络或确认服务运行正常后重试。`
+          : `Sign-in request failed (${rawMsg}). Check your connection and try again.`
+      );
     } finally {
       setBusyAuthProvider(null);
+      setAuthPhase(null);
     }
   }
 
@@ -447,6 +552,9 @@ export default function App() {
     setPendingSocialToken(null);
     setSocialNotice(null);
     setAuthError(null);
+    setActiveTab('overview');
+    setPendingTab(null);
+    setVisitedTabs(new Set<ConsoleTab>(['overview']));
     setSessionToken(null);
     setUser(null);
   }
@@ -455,8 +563,13 @@ export default function App() {
     setAuthError(null);
     setSocialNotice(null);
     setBusyAuthProvider(provider);
-    const qs = selectedLabClientId ? `?client_id=${encodeURIComponent(selectedLabClientId)}` : '';
-    window.location.assign(`/oauth/social/${encodeURIComponent(provider)}/start${qs}`);
+    const params = new URLSearchParams();
+    if (selectedLabClientId) params.set('client_id', selectedLabClientId);
+    if (oauthAuthReq) {
+      params.set('redirect_to', `/oauth/authorize/resume?auth_req=${encodeURIComponent(oauthAuthReq)}`);
+    }
+    const qs = params.toString();
+    window.location.assign(`/oauth/social/${encodeURIComponent(provider)}/start${qs ? `?${qs}` : ''}`);
   }
 
   async function handleSocialOnboardingCompleted(result: {
@@ -474,6 +587,10 @@ export default function App() {
       result.redirectTo !== '/'
     ) {
       window.location.assign(result.redirectTo);
+      return;
+    }
+    if (oauthAuthReq) {
+      window.location.assign(`/oauth/authorize/resume?auth_req=${encodeURIComponent(oauthAuthReq)}`);
       return;
     }
     if (result.user.role === 'super_admin') {
@@ -1044,6 +1161,10 @@ export default function App() {
   }
 
   function handleAuthCompleted(result: { user: AuthUser; sessionToken: string; trace: OidcFlowTrace }) {
+    if (oauthAuthReq) {
+      window.location.assign(`/oauth/authorize/resume?auth_req=${encodeURIComponent(oauthAuthReq)}`);
+      return;
+    }
     setLatestTrace(result.trace);
     if (!sessionToken) {
       if (result.user.role && result.user.role !== 'super_admin') {
@@ -1151,6 +1272,15 @@ export default function App() {
         </header>
 
         <main className="flex-1 flex flex-col items-center justify-center px-4 py-12 gap-4">
+          {oauthAuthReq && (
+            <div className="w-full max-w-md rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50/90 dark:bg-indigo-950/30 px-4 py-2.5 text-xs text-indigo-800 dark:text-indigo-200 flex items-center justify-between gap-3">
+              <span>
+                {locale === 'zh-CN' || locale === 'zh-TW'
+                  ? `请验证身份以授权登录至 ${oauthAppName || selectedLabClientId}`
+                  : `Sign in to continue to ${oauthAppName || selectedLabClientId}`}
+              </span>
+            </div>
+          )}
           {socialNotice && !pendingSocialToken && (
             <div className="w-full max-w-md rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50 dark:bg-emerald-950/30 px-4 py-3 text-xs text-emerald-800 dark:text-emerald-200 leading-relaxed">
               {socialNotice}
@@ -1179,7 +1309,9 @@ export default function App() {
               onSocialSignIn={handleSocialSignIn}
               onAuthCompleted={handleAuthCompleted}
               busyProvider={busyAuthProvider}
+              authPhase={authPhase}
               errorMessage={authError}
+              onClearExternalError={() => setAuthError(null)}
             />
           )}
         </main>
@@ -1198,7 +1330,8 @@ export default function App() {
     { id: 'sdks', label: t.navSdks, icon: BookOpen },
   ];
 
-  const activeNav = navItems.find((n) => n.id === activeTab) || navItems[0];
+  const highlightedTab = isTabPending && pendingTab ? pendingTab : activeTab;
+  const activeNav = navItems.find((n) => n.id === highlightedTab) || navItems[0];
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-[#0B0F19] text-slate-900 dark:text-slate-100 flex">
@@ -1214,19 +1347,27 @@ export default function App() {
         <nav aria-label="Console navigation" className="flex-1 p-3 space-y-1 overflow-y-auto">
           {navItems.map((item) => {
             const Icon = item.icon;
-            const active = item.id === activeTab;
+            const active = item.id === highlightedTab;
+            const loadingThisTab = isTabPending && pendingTab === item.id;
             return (
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setActiveTab(item.id)}
+                aria-current={item.id === activeTab ? 'page' : undefined}
+                onMouseEnter={() => void consoleTabPreloader.preload(item.id)}
+                onFocus={() => void consoleTabPreloader.preload(item.id)}
+                onClick={() => handleSelectTab(item.id)}
                 className={`w-full min-h-[40px] px-3 py-2 rounded-lg text-sm font-medium flex items-center gap-2.5 transition-colors text-left ${
                   active
                     ? 'bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300'
                     : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100/80 dark:hover:bg-slate-800/50 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
-                <Icon className="w-4 h-4 shrink-0" />
+                {loadingThisTab ? (
+                  <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+                ) : (
+                  <Icon className="w-4 h-4 shrink-0" />
+                )}
                 <span className="truncate">{item.label}</span>
               </button>
             );
@@ -1271,13 +1412,16 @@ export default function App() {
             <nav className="flex-1 p-3 space-y-1 overflow-y-auto">
               {navItems.map((item) => {
                 const Icon = item.icon;
-                const active = item.id === activeTab;
+                const active = item.id === highlightedTab;
                 return (
                   <button
                     key={item.id}
                     type="button"
+                    aria-current={item.id === activeTab ? 'page' : undefined}
+                    onMouseEnter={() => void consoleTabPreloader.preload(item.id)}
+                    onFocus={() => void consoleTabPreloader.preload(item.id)}
                     onClick={() => {
-                      setActiveTab(item.id);
+                      handleSelectTab(item.id);
                       setMobileMenuOpen(false);
                     }}
                     className={`w-full min-h-[44px] px-3 py-2 rounded-lg text-sm font-medium flex items-center gap-2.5 text-left ${
@@ -1367,7 +1511,7 @@ export default function App() {
           </div>
         </header>
 
-        {/* Viewport Content */}
+        {/* Viewport Content (Keep-Alive panels prevent unmount/remount lag & repeated API fetches) */}
         <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8">
           <Suspense fallback={<ViewLoadingFallback />}>
             {(() => {
@@ -1376,120 +1520,134 @@ export default function App() {
                 effectiveIssuerUrl === config.issuerUrl ? config : { ...config, issuerUrl: effectiveIssuerUrl };
               return (
                 <>
-                  {activeTab === 'overview' && (
-                    <OverviewView
-                      locale={locale}
-                      config={effectiveConfig}
-                      counts={counts}
-                      jwksKid={jwksKid}
-                      signingKeyStatus={signingKeyStatus}
-                      cacheStats={cacheStats}
-                      onSimulateCacheFailover={handleSimulateCacheFailover}
-                      onRotateSigningKey={handleRotateSigningKey}
-                      onPurgeRetiringKeys={handlePurgeRetiringKeys}
-                    />
+                  {visitedTabs.has('overview') && (
+                    <KeepAlivePane active={activeTab === 'overview'}>
+                      <OverviewView
+                        locale={locale}
+                        config={effectiveConfig}
+                        counts={counts}
+                        jwksKid={jwksKid}
+                        signingKeyStatus={signingKeyStatus}
+                        cacheStats={cacheStats}
+                        onSimulateCacheFailover={handleSimulateCacheFailover}
+                        onRotateSigningKey={handleRotateSigningKey}
+                        onPurgeRetiringKeys={handlePurgeRetiringKeys}
+                      />
+                    </KeepAlivePane>
                   )}
 
-                  {activeTab === 'applications' && (
-                    <ApplicationsView
-                      locale={locale}
-                      applications={applications}
-                      onCreateApp={handleCreateApp}
-                      onUpdateApp={handleUpdateApp}
-                      onResetSecret={handleResetAppSecret}
-                      onDeleteApp={handleDeleteApp}
-                      onToggleLock={handleToggleAppLock}
-                      onTestAppFlow={(clientId) => {
-                        setSelectedLabClientId(clientId);
-                        setActiveTab('login_lab');
-                      }}
-                    />
+                  {visitedTabs.has('applications') && (
+                    <KeepAlivePane active={activeTab === 'applications'}>
+                      <ApplicationsView
+                        locale={locale}
+                        applications={applications}
+                        onCreateApp={handleCreateApp}
+                        onUpdateApp={handleUpdateApp}
+                        onResetSecret={handleResetAppSecret}
+                        onDeleteApp={handleDeleteApp}
+                        onToggleLock={handleToggleAppLock}
+                        onTestAppFlow={(clientId) => {
+                          setSelectedLabClientId(clientId);
+                          handleSelectTab('login_lab');
+                        }}
+                      />
+                    </KeepAlivePane>
                   )}
 
-                  {activeTab === 'connectors' && (
-                    <ConnectorsView
-                      locale={locale}
-                      issuerUrl={effectiveIssuerUrl}
-                      rawServerIssuerUrl={config.issuerUrl}
-                      issuerLocked={config.issuerLocked}
-                      connectors={connectors}
-                      onUpdateConnector={handleUpdateConnector}
-                      onAddCustomConnector={handleAddCustomConnector}
-                      onDeleteConnector={handleDeleteConnector}
-                      onReorderConnectors={handleReorderConnectors}
-                      onDiscoverOidc={handleDiscoverOidc}
-                      onAutoProvisionMicrosoft={handleAutoProvisionMicrosoft}
-                      onUpdateIssuerUrl={handleUpdateIssuerUrl}
-                    />
+                  {visitedTabs.has('connectors') && (
+                    <KeepAlivePane active={activeTab === 'connectors'}>
+                      <ConnectorsView
+                        locale={locale}
+                        issuerUrl={effectiveIssuerUrl}
+                        rawServerIssuerUrl={config.issuerUrl}
+                        issuerLocked={config.issuerLocked}
+                        connectors={connectors}
+                        onUpdateConnector={handleUpdateConnector}
+                        onAddCustomConnector={handleAddCustomConnector}
+                        onDeleteConnector={handleDeleteConnector}
+                        onReorderConnectors={handleReorderConnectors}
+                        onDiscoverOidc={handleDiscoverOidc}
+                        onAutoProvisionMicrosoft={handleAutoProvisionMicrosoft}
+                        onUpdateIssuerUrl={handleUpdateIssuerUrl}
+                      />
+                    </KeepAlivePane>
                   )}
 
-                  {activeTab === 'users' && (
-                    <IdentityDirectoryView
-                      locale={locale}
-                      currentUser={user}
-                      users={identityUsers}
-                      passkeys={passkeys}
-                      webhooks={webhooks}
-                      webhookLogs={webhookLogs}
-                      jitAutoLinkEnabled={authPolicy.jitVerifiedEmailAutoLink}
-                      authPolicy={authPolicy}
-                      connectors={connectors}
-                      onSimulateJit={handleSimulateJit}
-                      onCreateUser={handleCreateUser}
-                      onUpdateUser={handleUpdateUser}
-                      onUpdateUserFactors={handleUpdateUserFactors}
-                      onResetUserPassword={handleResetUserPassword}
-                      onClearUserPassword={handleClearUserPassword}
-                      onEnrollUserTotp={handleEnrollUserTotp}
-                      onVerifyUserTotp={handleVerifyUserTotp}
-                      onDisableUserTotp={handleDisableUserTotp}
-                      onDeleteUser={handleDeleteUser}
-                      onUnlinkIdentity={handleUnlinkIdentity}
-                      onToggleUserStatus={handleToggleUserStatus}
-                      onRegisterPasskey={handleRegisterPasskey}
-                      onDeletePasskey={handleDeletePasskey}
-                      onCreateWebhook={handleCreateWebhook}
-                      onDeleteWebhook={handleDeleteWebhook}
-                    />
+                  {visitedTabs.has('users') && (
+                    <KeepAlivePane active={activeTab === 'users'}>
+                      <IdentityDirectoryView
+                        locale={locale}
+                        currentUser={user}
+                        users={identityUsers}
+                        passkeys={passkeys}
+                        webhooks={webhooks}
+                        webhookLogs={webhookLogs}
+                        jitAutoLinkEnabled={authPolicy.jitVerifiedEmailAutoLink}
+                        authPolicy={authPolicy}
+                        connectors={connectors}
+                        onSimulateJit={handleSimulateJit}
+                        onCreateUser={handleCreateUser}
+                        onUpdateUser={handleUpdateUser}
+                        onUpdateUserFactors={handleUpdateUserFactors}
+                        onResetUserPassword={handleResetUserPassword}
+                        onClearUserPassword={handleClearUserPassword}
+                        onEnrollUserTotp={handleEnrollUserTotp}
+                        onVerifyUserTotp={handleVerifyUserTotp}
+                        onDisableUserTotp={handleDisableUserTotp}
+                        onDeleteUser={handleDeleteUser}
+                        onUnlinkIdentity={handleUnlinkIdentity}
+                        onToggleUserStatus={handleToggleUserStatus}
+                        onRegisterPasskey={handleRegisterPasskey}
+                        onDeletePasskey={handleDeletePasskey}
+                        onCreateWebhook={handleCreateWebhook}
+                        onDeleteWebhook={handleDeleteWebhook}
+                      />
+                    </KeepAlivePane>
                   )}
 
-                  {activeTab === 'security' && (
-                    <SecurityPolicyView
-                      locale={locale}
-                      policy={authPolicy}
-                      sessionToken={sessionToken}
-                      issuerUrl={effectiveIssuerUrl}
-                      onSavePolicy={handleSavePolicy}
-                    />
+                  {visitedTabs.has('security') && (
+                    <KeepAlivePane active={activeTab === 'security'}>
+                      <SecurityPolicyView
+                        locale={locale}
+                        policy={authPolicy}
+                        sessionToken={sessionToken}
+                        issuerUrl={effectiveIssuerUrl}
+                        onSavePolicy={handleSavePolicy}
+                      />
+                    </KeepAlivePane>
                   )}
 
-                  {activeTab === 'login_lab' && (
-                    <LoginLabView
-                      locale={locale}
-                      issuerUrl={effectiveIssuerUrl}
-                      rawServerIssuerUrl={config.issuerUrl}
-                      issuerLocked={config.issuerLocked}
-                      sessionToken={sessionToken}
-                      connectors={connectors}
-                      applications={applications}
-                      authPolicy={authPolicy}
-                      selectedClientId={selectedLabClientId}
-                      onSelectClientId={setSelectedLabClientId}
-                      onSaveTheme={handleSaveAppTheme}
-                      onUpdateIssuerUrl={handleUpdateIssuerUrl}
-                      onPasswordSignIn={handlePasswordSignIn}
-                      onSocialSignIn={handleSocialSignIn}
-                      onAuthCompleted={handleAuthCompleted}
-                      latestTrace={latestTrace}
-                    />
+                  {visitedTabs.has('login_lab') && (
+                    <KeepAlivePane active={activeTab === 'login_lab'}>
+                      <LoginLabView
+                        locale={locale}
+                        issuerUrl={effectiveIssuerUrl}
+                        rawServerIssuerUrl={config.issuerUrl}
+                        issuerLocked={config.issuerLocked}
+                        sessionToken={sessionToken}
+                        connectors={connectors}
+                        applications={applications}
+                        authPolicy={authPolicy}
+                        selectedClientId={selectedLabClientId}
+                        onSelectClientId={setSelectedLabClientId}
+                        onSaveTheme={handleSaveAppTheme}
+                        onUpdateIssuerUrl={handleUpdateIssuerUrl}
+                        onPasswordSignIn={handlePasswordSignIn}
+                        onSocialSignIn={handleSocialSignIn}
+                        onAuthCompleted={handleAuthCompleted}
+                        latestTrace={latestTrace}
+                      />
+                    </KeepAlivePane>
                   )}
 
-                  {activeTab === 'sdks' && (
-                    <SdkDocsView
-                      locale={locale}
-                      issuerUrl={effectiveIssuerUrl}
-                      applications={applications}
-                    />
+                  {visitedTabs.has('sdks') && (
+                    <KeepAlivePane active={activeTab === 'sdks'}>
+                      <SdkDocsView
+                        locale={locale}
+                        issuerUrl={effectiveIssuerUrl}
+                        applications={applications}
+                      />
+                    </KeepAlivePane>
                   )}
                 </>
               );

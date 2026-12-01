@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -46,10 +47,13 @@ func main() {
 		log.Fatalf("[FATAL] Failed to resolve TLS certificate: %v", err)
 	}
 	log.Printf("[TLS] Loaded certificate from %s", certSource)
+	if strings.Contains(certSource, "self-signed") {
+		log.Printf("[TLS] Note: :8443 is using a local self-signed certificate. Behind Cloudflare Full (Strict) or Nginx/Caddy/1Panel, either reverse-proxy to HTTP %s or mount a trusted/Cloudflare Origin CA cert pair into %s (:ro).", httpAddr, certsDir)
+	}
 
 	// 4. Load system configuration (enters Setup Wizard mode if not yet initialized)
 	cfgManager := config.NewManager(dataDir)
-	router, cleanup, err := api.NewRouter(cfgManager, keyManager)
+	router, cleanup, err := api.NewRouter(cfgManager, keyManager, certSource)
 	if err != nil {
 		log.Fatalf("[FATAL] Failed to initialize HTTP router: %v", err)
 	}

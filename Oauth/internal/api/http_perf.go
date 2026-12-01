@@ -213,13 +213,32 @@ func (c *staticAssetCache) serve(w http.ResponseWriter, r *http.Request, cleanPa
 // in memory with zero database queries.
 func (s *appServer) buildPublicBootPayload(r *http.Request) map[string]any {
 	clientID := strings.TrimSpace(r.URL.Query().Get("client_id"))
+	authReqID := strings.TrimSpace(r.URL.Query().Get("auth_req"))
 	hasSession := false
 	if c, err := r.Cookie(adminSessionCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
 		hasSession = true
 	}
 
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var oauthReqMeta map[string]any
+	if authReqID != "" && strings.HasPrefix(authReqID, "wm_ar_") {
+		if raw, ok := s.cacheGetLocked("oauth_req:" + authReqID); ok {
+			var pending pendingAuthorizeRequest
+			if json.Unmarshal([]byte(raw), &pending) == nil && pending.ClientID != "" {
+				if clientID == "" {
+					clientID = pending.ClientID
+				}
+				oauthReqMeta = map[string]any{
+					"authReq":  authReqID,
+					"clientId": pending.ClientID,
+					"appName":  pending.AppName,
+					"scope":    pending.Scope,
+				}
+			}
+		}
+	}
 
 	theme := defaultLoginTheme("wimotek/Oauth")
 	if clientID != "" {
@@ -235,7 +254,7 @@ func (s *appServer) buildPublicBootPayload(r *http.Request) map[string]any {
 		}
 	}
 
-	return map[string]any{
+	payload := map[string]any{
 		"config":     s.buildConfigPayloadLocked(r),
 		"connectors": s.serializeConnectorsLocked(),
 		"authPolicy": s.policy,
@@ -243,6 +262,10 @@ func (s *appServer) buildPublicBootPayload(r *http.Request) map[string]any {
 		"theme":      theme,
 		"hasSession": hasSession,
 	}
+	if oauthReqMeta != nil {
+		payload["oauthRequest"] = oauthReqMeta
+	}
+	return payload
 }
 
 // injectBootScript embeds window.__WIMOTEK_BOOT__ safely before </head> so the

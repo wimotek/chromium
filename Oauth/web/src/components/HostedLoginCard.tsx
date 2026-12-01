@@ -1,4 +1,4 @@
-import React, { useId, useMemo, useState } from 'react';
+import React, { useId, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronUp,
@@ -9,6 +9,9 @@ import {
   Smartphone,
   ShieldCheck,
   CheckCircle2,
+  Loader2,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import type { AuthPolicyConfig, Locale, LoginThemeConfig, OidcFlowTrace, SocialConnector } from '../types';
 import { TRANSLATIONS, partitionConnectors } from '../lib/i18n';
@@ -19,6 +22,7 @@ import {
   normalizeLoginTheme,
 } from '../lib/loginTheme';
 import { type AuthModeTab, resolveActiveAuthMode } from '../lib/authPolicy';
+import { type PasswordValidationField, validatePasswordSignInInput } from '../lib/consolePreload';
 import { authenticateBrowserPasskey } from '../lib/webauthn';
 import { BrandMark, ProviderIcon } from './ProviderIcons';
 
@@ -34,7 +38,9 @@ interface HostedLoginCardProps {
   onSocialSignIn: (provider: string) => Promise<void>;
   onAuthCompleted?: (result: { user: any; sessionToken: string; trace: OidcFlowTrace }) => void;
   busyProvider?: string | null;
+  authPhase?: 'verifying' | 'loading_console' | null;
   errorMessage?: string | null;
+  onClearExternalError?: () => void;
 }
 
 export function HostedLoginCard({
@@ -49,9 +55,12 @@ export function HostedLoginCard({
   onSocialSignIn,
   onAuthCompleted,
   busyProvider = null,
+  authPhase = null,
   errorMessage = null,
+  onClearExternalError,
 }: HostedLoginCardProps) {
   const t = TRANSLATIONS[locale];
+  const isZh = locale === 'zh-CN' || locale === 'zh-TW';
   const scopeUid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
   const scopeAttr = `wm-${scopeUid}`;
   const resolvedTheme = useMemo(() => normalizeLoginTheme(theme), [theme]);
@@ -61,9 +70,13 @@ export function HostedLoginCard({
   const [mode, setMode] = useState<AuthModeTab>('password');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [fieldError, setFieldError] = useState<PasswordValidationField | null>(null);
   const [working, setWorking] = useState(false);
+  const emailInputRef = useRef<HTMLInputElement | null>(null);
+  const passwordInputRef = useRef<HTMLInputElement | null>(null);
 
   // Email OTP state
   const [otpSent, setOtpSent] = useState(false);
@@ -158,17 +171,57 @@ ${resolvedTheme.customCss || ''}
       : t.loginTitle;
   const subtitleText = resolvedTheme.brandSubtitle || t.loginSubtitle;
 
+  const isAuthenticating = Boolean(busyProvider) || working;
+  const isPasswordBusy = busyProvider === 'local_password' || (working && activeMode === 'password');
+
+  const passwordBusyLabel =
+    authPhase === 'loading_console'
+      ? isZh
+        ? '验证成功，正在进入控制台...'
+        : locale === 'ja'
+          ? '認証完了、コンソールを読み込み中...'
+          : locale === 'de'
+            ? 'Angemeldet, Konsole wird geöffnet...'
+            : 'Signed in, opening console...'
+      : isZh
+        ? '正在验证身份...'
+        : locale === 'ja'
+          ? '認証を確認中...'
+          : locale === 'de'
+            ? 'Anmeldung wird geprüft...'
+            : 'Signing in...';
+
+  function clearErrors() {
+    if (localError) setLocalError(null);
+    if (fieldError) setFieldError(null);
+    if (errorMessage) onClearExternalError?.();
+  }
+
   async function handleSubmitPassword(e: React.FormEvent) {
     e.preventDefault();
+    if (isAuthenticating) return;
     setLocalError(null);
-    if (policy.captchaProvider !== 'none' && !captchaVerified) {
-      setLocalError('Please complete human verification first.');
+    setFieldError(null);
+    onClearExternalError?.();
+
+    const validation = validatePasswordSignInInput({
+      email,
+      password,
+      captchaRequired: policy.captchaProvider !== 'none',
+      captchaVerified,
+      locale,
+    });
+    if (!validation.ok) {
+      setLocalError(validation.message);
+      setFieldError(validation.field);
+      if (validation.field === 'email') {
+        emailInputRef.current?.focus();
+      } else if (validation.field === 'password') {
+        passwordInputRef.current?.focus();
+      }
       return;
     }
-    if (!email.trim() || !password) {
-      setLocalError('Please enter both email and password.');
-      return;
-    }
+
     if (onPasswordSignIn) {
       await onPasswordSignIn(email.trim(), password);
     }
@@ -359,7 +412,7 @@ ${resolvedTheme.customCss || ''}
   const cardBody = (
     <div
       data-wimotek-login-card=""
-      className={`${
+      className={`relative overflow-hidden ${
         isSplit
           ? 'md:col-span-7 p-6 sm:p-7'
           : isMinimal
@@ -369,6 +422,15 @@ ${resolvedTheme.customCss || ''}
               } ${radius.card} shadow-sm p-6 sm:p-7`
       } transition-colors`}
     >
+      {isAuthenticating && (
+        <div
+          aria-hidden="true"
+          className="absolute inset-x-0 top-0 h-1 bg-indigo-100/80 dark:bg-indigo-950/60 overflow-hidden"
+        >
+          <div className="h-full w-1/2 bg-indigo-600 dark:bg-indigo-400 animate-[pulse_1.1s_ease-in-out_infinite] translate-x-1/2 rounded-full" />
+        </div>
+      )}
+
       {/* Header */}
       <div className="flex flex-col items-center text-center mb-5">
         {!isSplit &&
@@ -426,19 +488,29 @@ ${resolvedTheme.customCss || ''}
 
       {/* Mode 1: Argon2id Email + Password */}
       {activeMode === 'password' && policy.enablePasswordArgon2id && (
-        <form onSubmit={handleSubmitPassword} className="mt-4 space-y-3">
+        <form onSubmit={handleSubmitPassword} noValidate className="mt-4 space-y-3">
           <div>
             <label htmlFor={`hosted-login-email-${scopeUid}`} className={`block text-xs font-medium ${labelTextClass} mb-1 i18n-safe`}>
               {t.emailLabel}
             </label>
             <input
+              ref={emailInputRef}
               id={`hosted-login-email-${scopeUid}`}
               type="email"
               value={email}
-              onChange={(e) => setEmail(e.target.value)}
+              disabled={isAuthenticating}
+              aria-invalid={fieldError === 'email' ? true : undefined}
+              onChange={(e) => {
+                setEmail(e.target.value);
+                clearErrors();
+              }}
               placeholder="you@example.com"
               autoComplete="username"
-              className={inputClass}
+              className={`${inputClass} focus:outline-none transition-colors ${
+                fieldError === 'email'
+                  ? 'border-red-400 dark:border-red-500 ring-2 ring-red-500/20'
+                  : 'focus:border-indigo-500 dark:focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/20'
+              }`}
             />
           </div>
 
@@ -446,33 +518,77 @@ ${resolvedTheme.customCss || ''}
             <label htmlFor={`hosted-login-password-${scopeUid}`} className={`block text-xs font-medium ${labelTextClass} mb-1 i18n-safe`}>
               {t.passwordLabel}
             </label>
-            <input
-              id={`hosted-login-password-${scopeUid}`}
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              autoComplete="current-password"
-              placeholder="••••••••••••"
-              className={inputClass}
-            />
+            <div className="relative">
+              <input
+                ref={passwordInputRef}
+                id={`hosted-login-password-${scopeUid}`}
+                type={showPassword ? 'text' : 'password'}
+                value={password}
+                disabled={isAuthenticating}
+                aria-invalid={fieldError === 'password' ? true : undefined}
+                onChange={(e) => {
+                  setPassword(e.target.value);
+                  clearErrors();
+                }}
+                autoComplete="current-password"
+                placeholder="••••••••••••"
+                className={`${inputClass} pr-10 focus:outline-none transition-colors ${
+                  fieldError === 'password'
+                    ? 'border-red-400 dark:border-red-500 ring-2 ring-red-500/20'
+                    : 'focus:border-indigo-500 dark:focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/20'
+                }`}
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassword((v) => !v)}
+                disabled={isAuthenticating}
+                aria-label={
+                  showPassword
+                    ? isZh
+                      ? '隐藏密码'
+                      : 'Hide password'
+                    : isZh
+                      ? '显示密码'
+                      : 'Show password'
+                }
+                aria-pressed={showPassword}
+                className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 rounded-md text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition-colors"
+              >
+                {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
           </div>
 
           {policy.captchaProvider !== 'none' && (
             <label
-              className={`flex items-center justify-between gap-3 px-3 py-2 ${radius.control} border text-xs cursor-pointer ${
-                isDarkSurface
-                  ? 'border-slate-700 bg-slate-900/60 text-slate-300'
-                  : 'border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-900/60 text-slate-700 dark:text-slate-300'
+              className={`flex items-center justify-between gap-3 px-3 py-2 ${radius.control} border text-xs cursor-pointer transition-colors ${
+                fieldError === 'captcha'
+                  ? 'border-red-400 dark:border-red-500 ring-2 ring-red-500/15 bg-red-50/40 dark:bg-red-950/20 text-red-700 dark:text-red-300'
+                  : isDarkSurface
+                    ? 'border-slate-700 bg-slate-900/60 text-slate-300'
+                    : 'border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-900/60 text-slate-700 dark:text-slate-300'
               }`}
             >
               <span className="flex items-center gap-2">
                 <input
                   type="checkbox"
                   checked={captchaVerified}
-                  onChange={(e) => setCaptchaVerified(e.target.checked)}
+                  disabled={isAuthenticating}
+                  onChange={(e) => {
+                    setCaptchaVerified(e.target.checked);
+                    clearErrors();
+                  }}
                   className="w-4 h-4 rounded border-slate-300 text-indigo-600"
                 />
-                <span>{captchaVerified ? 'Human verified' : 'Verify you are human'}</span>
+                <span>
+                  {captchaVerified
+                    ? isZh
+                      ? '已完成人机验证'
+                      : 'Human verified'
+                    : isZh
+                      ? '点击完成人机验证'
+                      : 'Verify you are human'}
+                </span>
               </span>
               <span className="text-[10px] font-mono text-slate-400">
                 {policy.captchaProvider === 'turnstile' ? 'Cloudflare Turnstile' : 'hCaptcha'}
@@ -482,11 +598,16 @@ ${resolvedTheme.customCss || ''}
 
           <button
             type="submit"
-            disabled={Boolean(busyProvider) || working}
-            className={`wm-primary-btn w-full min-h-[40px] px-4 py-2 ${radius.control} text-sm font-medium flex items-center justify-center gap-2 transition-all disabled:opacity-60`}
+            disabled={isAuthenticating}
+            aria-busy={isPasswordBusy}
+            className={`wm-primary-btn w-full min-h-[42px] px-4 py-2 ${radius.control} text-sm font-medium flex items-center justify-center gap-2 transition-all disabled:opacity-75 shadow-xs`}
           >
-            <KeyRound className="w-4 h-4 shrink-0" />
-            <span className="i18n-safe">{t.signInButton}</span>
+            {isPasswordBusy ? (
+              <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+            ) : (
+              <KeyRound className="w-4 h-4 shrink-0" />
+            )}
+            <span className="i18n-safe">{isPasswordBusy ? passwordBusyLabel : t.signInButton}</span>
           </button>
         </form>
       )}
@@ -504,7 +625,10 @@ ${resolvedTheme.customCss || ''}
                 type="email"
                 required
                 value={email}
-                onChange={(e) => setEmail(e.target.value)}
+                onChange={(e) => {
+                  setEmail(e.target.value);
+                  clearErrors();
+                }}
                 placeholder="you@example.com"
                 className={inputClass}
               />
@@ -512,10 +636,17 @@ ${resolvedTheme.customCss || ''}
             <button
               type="submit"
               disabled={working}
-              className={`wm-primary-btn w-full min-h-[40px] px-4 py-2 ${radius.control} text-sm font-medium flex items-center justify-center gap-2`}
+              aria-busy={working}
+              className={`wm-primary-btn w-full min-h-[40px] px-4 py-2 ${radius.control} text-sm font-medium flex items-center justify-center gap-2 disabled:opacity-70`}
             >
-              <Mail className="w-4 h-4 shrink-0" />
-              <span>Send 6-Digit OTP &amp; Magic Link</span>
+              {working ? <Loader2 className="w-4 h-4 shrink-0 animate-spin" /> : <Mail className="w-4 h-4 shrink-0" />}
+              <span>
+                {working
+                  ? isZh
+                    ? '正在发送验证码...'
+                    : 'Sending code...'
+                  : 'Send 6-Digit OTP & Magic Link'}
+              </span>
             </button>
           </form>
 
@@ -703,40 +834,64 @@ ${resolvedTheme.customCss || ''}
       ) : (
         <div className="space-y-2">
           <div className={`grid ${resolvedTheme.socialLayout === 'grid' ? 'grid-cols-2' : 'grid-cols-1'} gap-2`}>
-            {primary.map((conn) => (
-              <button
-                key={conn.id}
-                type="button"
-                onClick={() => onSocialSignIn(conn.provider === 'custom_oidc' ? conn.id : conn.provider)}
-                disabled={Boolean(busyProvider) || working}
-                className={socialBtnClass}
-              >
-                <ProviderIcon provider={conn.provider} className="w-4 h-4 shrink-0" />
-                <span className="min-w-0 i18n-safe text-center leading-snug truncate">
-                  {resolvedTheme.socialLayout === 'grid'
-                    ? conn.displayName
-                    : t.continueWithProvider.replace('{provider}', conn.displayName)}
-                </span>
-              </button>
-            ))}
+            {primary.map((conn) => {
+              const targetKey = conn.provider === 'custom_oidc' ? conn.id : conn.provider;
+              const isConnBusy = busyProvider === targetKey;
+              return (
+                <button
+                  key={conn.id}
+                  type="button"
+                  onClick={() => onSocialSignIn(targetKey)}
+                  disabled={isAuthenticating}
+                  aria-busy={isConnBusy}
+                  className={socialBtnClass}
+                >
+                  {isConnBusy ? (
+                    <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+                  ) : (
+                    <ProviderIcon provider={conn.provider} className="w-4 h-4 shrink-0" />
+                  )}
+                  <span className="min-w-0 i18n-safe text-center leading-snug truncate">
+                    {isConnBusy
+                      ? isZh
+                        ? `正在跳转至 ${conn.displayName}...`
+                        : `Connecting ${conn.displayName}...`
+                      : resolvedTheme.socialLayout === 'grid'
+                        ? conn.displayName
+                        : t.continueWithProvider.replace('{provider}', conn.displayName)}
+                  </span>
+                </button>
+              );
+            })}
           </div>
 
           {overflow.length > 0 && (
             <div className="pt-1">
               {expanded && (
                 <div className="grid grid-cols-2 gap-2 mb-2">
-                  {overflow.map((conn) => (
-                    <button
-                      key={conn.id}
-                      type="button"
-                      onClick={() => onSocialSignIn(conn.provider === 'custom_oidc' ? conn.id : conn.provider)}
-                      disabled={Boolean(busyProvider) || working}
-                      className={`${socialBtnClass} text-xs`}
-                    >
-                      <ProviderIcon provider={conn.provider} className="w-4 h-4 shrink-0" />
-                      <span className="min-w-0 truncate">{conn.displayName}</span>
-                    </button>
-                  ))}
+                  {overflow.map((conn) => {
+                    const targetKey = conn.provider === 'custom_oidc' ? conn.id : conn.provider;
+                    const isConnBusy = busyProvider === targetKey;
+                    return (
+                      <button
+                        key={conn.id}
+                        type="button"
+                        onClick={() => onSocialSignIn(targetKey)}
+                        disabled={isAuthenticating}
+                        aria-busy={isConnBusy}
+                        className={`${socialBtnClass} text-xs`}
+                      >
+                        {isConnBusy ? (
+                          <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+                        ) : (
+                          <ProviderIcon provider={conn.provider} className="w-4 h-4 shrink-0" />
+                        )}
+                        <span className="min-w-0 truncate">
+                          {isConnBusy ? (isZh ? '跳转中...' : 'Connecting...') : conn.displayName}
+                        </span>
+                      </button>
+                    );
+                  })}
                 </div>
               )}
 

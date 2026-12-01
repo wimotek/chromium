@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -202,8 +203,25 @@ type authCodeRecord struct {
 	Scope         string
 	Sub           string
 	Email         string
+	EmailVerified bool
 	Name          string
+	Role          string
 	Provider      string
+	ExpiresAt     time.Time
+}
+
+type pendingAuthorizeRequest struct {
+	ClientID        string `json:"clientId"`
+	AppName         string `json:"appName"`
+	RedirectURI     string `json:"redirectUri"`
+	State           string `json:"state"`
+	Nonce           string `json:"nonce"`
+	CodeChallenge   string `json:"codeChallenge"`
+	Scope           string `json:"scope"`
+	Prompt          string `json:"prompt"`
+	ForceLogin      bool   `json:"forceLogin,omitempty"`
+	PrevSessionHash string `json:"prevSessionHash,omitempty"`
+	CreatedAt       int64  `json:"createdAt"`
 }
 
 type deviceSessionRecord struct {
@@ -342,10 +360,12 @@ func NewRouter(cfgMgr *config.Manager, keys *crypto.KeyManager, certSources ...s
 	mux.HandleFunc("GET /.well-known/openid-configuration", s.handleDiscovery)
 	mux.HandleFunc("GET /.well-known/jwks.json", s.oidcProvider.JWKSHandler)
 	mux.HandleFunc("GET /oauth/authorize", s.handleAuthorize)
+	mux.HandleFunc("GET /oauth/authorize/resume", s.handleAuthorizeResume)
 	mux.HandleFunc("POST /oauth/token", s.handleToken)
 	mux.HandleFunc("POST /oauth/device_authorization", s.handleDeviceAuth)
 	mux.HandleFunc("GET /oauth/userinfo", s.handleUserInfo)
 	mux.HandleFunc("GET /oauth/logout", s.handleLogout)
+	mux.HandleFunc("POST /oauth/logout", s.handleLogout)
 	mux.HandleFunc("GET /oauth/social/{provider}/start", s.handleSocialStart)
 	mux.HandleFunc("GET /oauth/callback/{provider}", s.handleSocialCallback)
 	mux.HandleFunc("POST /oauth/callback/{provider}", s.handleSocialCallback)
@@ -1056,14 +1076,110 @@ func (s *appServer) handleDiscovery(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *appServer) resolveActiveBrowserSessionLocked(r *http.Request) (authUser, bool, bool) {
+	tok, fromCookie := extractSessionToken(r)
+	if tok == "" || strings.HasPrefix(tok, "wmk_pat_") {
+		return authUser{}, false, false
+	}
+	u, ok := s.resolveSessionLocked(tok)
+	if !ok {
+		return authUser{}, false, fromCookie
+	}
+	if len(s.users) > 0 {
+		found := false
+		for _, usr := range s.users {
+			if usr.ID == u.Sub {
+				found = true
+				if usr.Status != "active" {
+					delete(s.sessions, tok)
+					if s.repo != nil {
+						_ = s.repo.DeleteSession(r.Context(), tok)
+					}
+					return authUser{}, false, fromCookie
+				}
+				u.Email = usr.Email
+				u.Name = defaultStr(usr.DisplayName, usr.Email)
+				if usr.Role == "super_admin" {
+					u.Role = "super_admin"
+				} else {
+					u.Role = "member"
+				}
+				break
+			}
+		}
+		if !found {
+			delete(s.sessions, tok)
+			if s.repo != nil {
+				_ = s.repo.DeleteSession(r.Context(), tok)
+			}
+			return authUser{}, false, fromCookie
+		}
+	}
+	return u, true, false
+}
+
+func (s *appServer) issueAuthorizationCodeRedirectLocked(
+	w http.ResponseWriter,
+	r *http.Request,
+	clientID, redirectURI, challenge, nonce, scope, state string,
+	u authUser,
+) {
+	emailVerified := true
+	for _, usr := range s.users {
+		if usr.ID == u.Sub {
+			emailVerified = usr.EmailVerified
+			break
+		}
+	}
+	role := u.Role
+	if role != "super_admin" {
+		role = "member"
+	}
+	code := "wm_code_" + randomHex(18)
+	s.authCodes[code] = authCodeRecord{
+		ClientID:      clientID,
+		RedirectURI:   redirectURI,
+		CodeChallenge: challenge,
+		Nonce:         nonce,
+		Scope:         defaultStr(scope, "openid profile email"),
+		Sub:           u.Sub,
+		Email:         u.Email,
+		EmailVerified: emailVerified,
+		Name:          defaultStr(u.Name, u.Email),
+		Role:          role,
+		Provider:      defaultStr(u.Provider, "local_session"),
+		ExpiresAt:     time.Now().Add(5 * time.Minute),
+	}
+
+	target, _ := url.Parse(redirectURI)
+	params := target.Query()
+	params.Set("code", code)
+	if state != "" {
+		params.Set("state", state)
+	}
+	target.RawQuery = params.Encode()
+	http.Redirect(w, r, target.String(), http.StatusFound)
+}
+
 func (s *appServer) handleAuthorize(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+
 	q := r.URL.Query()
-	clientID := q.Get("client_id")
-	redirectURI := q.Get("redirect_uri")
+	responseType := strings.TrimSpace(q.Get("response_type"))
+	if responseType != "" && responseType != "code" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "unsupported_response_type", "error_description": "Only response_type=code is supported"})
+		return
+	}
+	clientID := strings.TrimSpace(q.Get("client_id"))
+	redirectURI := strings.TrimSpace(q.Get("redirect_uri"))
 	state := q.Get("state")
-	challenge := q.Get("code_challenge")
-	method := q.Get("code_challenge_method")
+	challenge := strings.TrimSpace(q.Get("code_challenge"))
+	method := strings.TrimSpace(q.Get("code_challenge_method"))
 	nonce := q.Get("nonce")
+	scope := defaultStr(strings.TrimSpace(q.Get("scope")), "openid profile email")
+	prompt := strings.ToLower(strings.TrimSpace(q.Get("prompt")))
+	maxAge := strings.TrimSpace(q.Get("max_age"))
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1079,36 +1195,132 @@ func (s *appServer) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_request", "error_description": "Invalid client_id or redirect_uri"})
 		return
 	}
+	if matchedApp.Locked {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "access_denied", "error_description": "This OAuth application is currently locked by an administrator"})
+		return
+	}
 	if method != "S256" || challenge == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_request", "error_description": "PKCE S256 code_challenge is required"})
 		return
 	}
 
-	code := "wm_code_" + randomHex(12)
-	cfg := s.cfgMgr.Get()
-	s.authCodes[code] = authCodeRecord{
-		ClientID:      clientID,
-		RedirectURI:   redirectURI,
-		CodeChallenge: challenge,
-		Nonce:         nonce,
-		Scope:         defaultStr(q.Get("scope"), "openid profile email"),
-		Sub:           "usr_super_admin",
-		Email:         defaultStr(cfg.AdminEmail, "admin@wimotek.dev"),
-		Name:          "Wimotek Admin",
-		Provider:      "oidc_direct",
+	u, authed, clearCookie := s.resolveActiveBrowserSessionLocked(r)
+	if clearCookie {
+		s.clearSessionCookie(w, r)
 	}
 
-	target, _ := url.Parse(redirectURI)
-	params := target.Query()
-	params.Set("code", code)
-	if state != "" {
-		params.Set("state", state)
+	forceLogin := prompt == "login" || maxAge == "0"
+	if !authed || forceLogin {
+		if !authed && prompt == "none" {
+			target, _ := url.Parse(redirectURI)
+			params := target.Query()
+			params.Set("error", "login_required")
+			if state != "" {
+				params.Set("state", state)
+			}
+			target.RawQuery = params.Encode()
+			http.Redirect(w, r, target.String(), http.StatusFound)
+			return
+		}
+
+		prevHash := ""
+		if forceLogin && authed {
+			if curTok, _ := extractSessionToken(r); curTok != "" {
+				sum := sha256.Sum256([]byte(curTok))
+				prevHash = hex.EncodeToString(sum[:])
+			}
+		}
+
+		reqID := "wm_ar_" + randomHex(18)
+		pendingBytes, _ := json.Marshal(pendingAuthorizeRequest{
+			ClientID:        matchedApp.ClientID,
+			AppName:         matchedApp.Name,
+			RedirectURI:     redirectURI,
+			State:           state,
+			Nonce:           nonce,
+			CodeChallenge:   challenge,
+			Scope:           scope,
+			Prompt:          prompt,
+			ForceLogin:      forceLogin,
+			PrevSessionHash: prevHash,
+			CreatedAt:       time.Now().UTC().Unix(),
+		})
+		s.cacheSetLocked("oauth_req:"+reqID, string(pendingBytes), 10*time.Minute)
+
+		loginURL := "/?client_id=" + url.QueryEscape(matchedApp.ClientID) + "&auth_req=" + url.QueryEscape(reqID)
+		http.Redirect(w, r, loginURL, http.StatusFound)
+		return
 	}
-	target.RawQuery = params.Encode()
-	http.Redirect(w, r, target.String(), http.StatusFound)
+
+	s.issueAuthorizationCodeRedirectLocked(w, r, matchedApp.ClientID, redirectURI, challenge, nonce, scope, state, u)
+}
+
+func (s *appServer) handleAuthorizeResume(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+
+	reqID := strings.TrimSpace(r.URL.Query().Get("auth_req"))
+	if reqID == "" || !strings.HasPrefix(reqID, "wm_ar_") {
+		http.Redirect(w, r, "/?auth_error="+url.QueryEscape("Invalid or missing authorization request."), http.StatusFound)
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	raw, ok := s.cacheGetLocked("oauth_req:" + reqID)
+	if !ok {
+		http.Redirect(w, r, "/?auth_error="+url.QueryEscape("Authorization request expired or already completed. Please sign in again."), http.StatusFound)
+		return
+	}
+	var pending pendingAuthorizeRequest
+	if err := json.Unmarshal([]byte(raw), &pending); err != nil {
+		s.cacheDeleteLocked("oauth_req:" + reqID)
+		http.Redirect(w, r, "/?auth_error="+url.QueryEscape("Corrupted authorization request state."), http.StatusFound)
+		return
+	}
+
+	u, authed, clearCookie := s.resolveActiveBrowserSessionLocked(r)
+	if clearCookie {
+		s.clearSessionCookie(w, r)
+	}
+	reauthNeeded := false
+	if authed && pending.ForceLogin && pending.PrevSessionHash != "" {
+		if curTok, _ := extractSessionToken(r); curTok != "" {
+			sum := sha256.Sum256([]byte(curTok))
+			if hex.EncodeToString(sum[:]) == pending.PrevSessionHash {
+				reauthNeeded = true
+			}
+		}
+	}
+	if !authed || reauthNeeded {
+		loginURL := "/?client_id=" + url.QueryEscape(pending.ClientID) + "&auth_req=" + url.QueryEscape(reqID)
+		http.Redirect(w, r, loginURL, http.StatusFound)
+		return
+	}
+
+	// Consume the authorization transaction (one-time use)
+	s.cacheDeleteLocked("oauth_req:" + reqID)
+
+	var matchedApp *oauthApplication
+	for i := range s.apps {
+		if s.apps[i].ClientID == pending.ClientID {
+			matchedApp = &s.apps[i]
+			break
+		}
+	}
+	if matchedApp == nil || matchedApp.Locked || !isAllowedRedirect(pending.RedirectURI, matchedApp.RedirectUris) {
+		http.Redirect(w, r, "/?auth_error="+url.QueryEscape("OAuth application is unavailable, locked, or redirect URI is no longer permitted."), http.StatusFound)
+		return
+	}
+
+	s.issueAuthorizationCodeRedirectLocked(w, r, matchedApp.ClientID, pending.RedirectURI, pending.CodeChallenge, pending.Nonce, pending.Scope, pending.State, u)
 }
 
 func (s *appServer) handleToken(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+
 	var body struct {
 		GrantType    string `json:"grant_type"`
 		Code         string `json:"code"`
@@ -1132,6 +1344,14 @@ func (s *appServer) handleToken(w http.ResponseWriter, r *http.Request) {
 	} else {
 		_ = json.NewDecoder(r.Body).Decode(&body)
 	}
+	if basicID, basicSecret, ok := r.BasicAuth(); ok {
+		if body.ClientID == "" {
+			body.ClientID = basicID
+		}
+		if body.ClientSecret == "" {
+			body.ClientSecret = basicSecret
+		}
+	}
 
 	issuer := s.getIssuer(r)
 	now := time.Now()
@@ -1139,17 +1359,52 @@ func (s *appServer) handleToken(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	isUserActiveLocked := func(sub string) bool {
+		if len(s.users) == 0 {
+			return true
+		}
+		for _, usr := range s.users {
+			if usr.ID == sub {
+				return usr.Status == "active"
+			}
+		}
+		return false
+	}
+
 	if body.GrantType == "refresh_token" {
 		rec, ok := s.refreshToks[body.RefreshToken]
 		if !ok {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_grant"})
 			return
 		}
+		if body.ClientID != "" && body.ClientID != rec.ClientID {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid_client"})
+			return
+		}
+		for i := range s.apps {
+			if s.apps[i].ClientID == rec.ClientID {
+				if s.apps[i].Locked {
+					writeJSON(w, http.StatusForbidden, map[string]any{"error": "access_denied", "error_description": "Application is locked"})
+					return
+				}
+				if s.apps[i].ClientSecret != "" && body.ClientSecret != "" &&
+					subtle.ConstantTimeCompare([]byte(s.apps[i].ClientSecret), []byte(body.ClientSecret)) != 1 {
+					writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid_client"})
+					return
+				}
+				break
+			}
+		}
+		if !isUserActiveLocked(rec.Sub) {
+			delete(s.refreshToks, body.RefreshToken)
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "access_denied", "error_description": "User account is suspended or unavailable"})
+			return
+		}
 		delete(s.refreshToks, body.RefreshToken)
 		nextRT := "wm_rt_" + randomHex(14)
 		s.refreshToks[nextRT] = rec
-		at, _ := s.signJWT(jwt.MapClaims{"iss": issuer, "sub": rec.Sub, "aud": rec.ClientID, "scope": rec.Scope, "email": rec.Email, "name": rec.Name, "provider": rec.Provider, "iat": now.Unix(), "exp": now.Add(time.Hour).Unix()})
-		idt, _ := s.signJWT(jwt.MapClaims{"iss": issuer, "sub": rec.Sub, "aud": rec.ClientID, "email": rec.Email, "email_verified": true, "name": rec.Name, "provider": rec.Provider, "iat": now.Unix(), "exp": now.Add(time.Hour).Unix()})
+		at, _ := s.signJWT(jwt.MapClaims{"iss": issuer, "sub": rec.Sub, "aud": rec.ClientID, "scope": rec.Scope, "email": rec.Email, "name": rec.Name, "role": defaultStr(rec.Role, "member"), "provider": rec.Provider, "iat": now.Unix(), "exp": now.Add(time.Hour).Unix()})
+		idt, _ := s.signJWT(jwt.MapClaims{"iss": issuer, "sub": rec.Sub, "aud": rec.ClientID, "email": rec.Email, "email_verified": rec.EmailVerified, "name": rec.Name, "role": defaultStr(rec.Role, "member"), "provider": rec.Provider, "iat": now.Unix(), "exp": now.Add(time.Hour).Unix()})
 		writeJSON(w, http.StatusOK, map[string]any{"token_type": "Bearer", "expires_in": 3600, "access_token": at, "refresh_token": nextRT, "id_token": idt, "scope": rec.Scope})
 		return
 	}
@@ -1164,8 +1419,27 @@ func (s *appServer) handleToken(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "authorization_pending"})
 			return
 		}
-		at, _ := s.signJWT(jwt.MapClaims{"iss": issuer, "sub": "usr_super_admin", "aud": sess.ClientID, "scope": "openid profile email", "email": sess.ApprovedEmail, "name": "Wimotek Admin", "provider": "Device Flow (RFC 8628)", "iat": now.Unix(), "exp": now.Add(time.Hour).Unix()})
-		idt, _ := s.signJWT(jwt.MapClaims{"iss": issuer, "sub": "usr_super_admin", "aud": sess.ClientID, "email": sess.ApprovedEmail, "email_verified": true, "name": "Wimotek Admin", "provider": "Device Flow (RFC 8628)", "iat": now.Unix(), "exp": now.Add(time.Hour).Unix()})
+		delete(s.deviceCodes, body.DeviceCode)
+		delete(s.deviceByUser, sess.UserCode)
+		sub := "usr_super_admin"
+		name := "Wimotek Admin"
+		role := "member"
+		emailVerified := true
+		for _, usr := range s.users {
+			if strings.EqualFold(usr.Email, sess.ApprovedEmail) {
+				if usr.Status != "active" {
+					writeJSON(w, http.StatusForbidden, map[string]any{"error": "access_denied", "error_description": "User account is suspended"})
+					return
+				}
+				sub = usr.ID
+				name = defaultStr(usr.DisplayName, usr.Email)
+				role = usr.Role
+				emailVerified = usr.EmailVerified
+				break
+			}
+		}
+		at, _ := s.signJWT(jwt.MapClaims{"iss": issuer, "sub": sub, "aud": sess.ClientID, "scope": "openid profile email", "email": sess.ApprovedEmail, "name": name, "role": role, "provider": "Device Flow (RFC 8628)", "iat": now.Unix(), "exp": now.Add(time.Hour).Unix()})
+		idt, _ := s.signJWT(jwt.MapClaims{"iss": issuer, "sub": sub, "aud": sess.ClientID, "email": sess.ApprovedEmail, "email_verified": emailVerified, "name": name, "role": role, "provider": "Device Flow (RFC 8628)", "iat": now.Unix(), "exp": now.Add(time.Hour).Unix()})
 		writeJSON(w, http.StatusOK, map[string]any{"token_type": "Bearer", "expires_in": 3600, "access_token": at, "id_token": idt, "scope": "openid profile email"})
 		return
 	}
@@ -1175,20 +1449,49 @@ func (s *appServer) handleToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var matchedApp *oauthApplication
+	for i := range s.apps {
+		if s.apps[i].ClientID == body.ClientID {
+			matchedApp = &s.apps[i]
+			break
+		}
+	}
+	if matchedApp == nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid_client", "error_description": "Unknown client_id"})
+		return
+	}
+	if matchedApp.Locked {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "access_denied", "error_description": "This OAuth application is currently locked"})
+		return
+	}
+	if matchedApp.ClientSecret != "" &&
+		subtle.ConstantTimeCompare([]byte(matchedApp.ClientSecret), []byte(body.ClientSecret)) != 1 {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid_client", "error_description": "Client authentication failed"})
+		return
+	}
+
 	rec, ok := s.authCodes[body.Code]
 	if !ok {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_grant"})
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_grant", "error_description": "Authorization code expired or already used"})
 		return
 	}
 	delete(s.authCodes, body.Code)
 
+	if !rec.ExpiresAt.IsZero() && now.After(rec.ExpiresAt) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_grant", "error_description": "Authorization code expired"})
+		return
+	}
 	if rec.ClientID != body.ClientID || rec.RedirectURI != body.RedirectURI || !oidc.VerifyPKCES256(body.CodeVerifier, rec.CodeChallenge) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_grant", "error_description": "PKCE S256 or client verification failed"})
 		return
 	}
+	if !isUserActiveLocked(rec.Sub) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "access_denied", "error_description": "User account is suspended or unavailable"})
+		return
+	}
 
-	at, _ := s.signJWT(jwt.MapClaims{"iss": issuer, "sub": rec.Sub, "aud": rec.ClientID, "scope": rec.Scope, "email": rec.Email, "name": rec.Name, "provider": rec.Provider, "iat": now.Unix(), "exp": now.Add(time.Hour).Unix()})
-	idClaims := jwt.MapClaims{"iss": issuer, "sub": rec.Sub, "aud": rec.ClientID, "email": rec.Email, "email_verified": true, "name": rec.Name, "provider": rec.Provider, "iat": now.Unix(), "exp": now.Add(time.Hour).Unix()}
+	at, _ := s.signJWT(jwt.MapClaims{"iss": issuer, "sub": rec.Sub, "aud": rec.ClientID, "scope": rec.Scope, "email": rec.Email, "name": rec.Name, "role": defaultStr(rec.Role, "member"), "provider": rec.Provider, "iat": now.Unix(), "exp": now.Add(time.Hour).Unix()})
+	idClaims := jwt.MapClaims{"iss": issuer, "sub": rec.Sub, "aud": rec.ClientID, "email": rec.Email, "email_verified": rec.EmailVerified, "name": rec.Name, "role": defaultStr(rec.Role, "member"), "provider": rec.Provider, "iat": now.Unix(), "exp": now.Add(time.Hour).Unix()}
 	if rec.Nonce != "" {
 		idClaims["nonce"] = rec.Nonce
 	}
@@ -1311,13 +1614,55 @@ func (s *appServer) handleUserInfo(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *appServer) handleLogout(w http.ResponseWriter, r *http.Request) {
-	postLogout := r.URL.Query().Get("post_logout_redirect_uri")
-	if postLogout != "" {
-		if u, err := url.Parse(postLogout); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-			http.Redirect(w, r, postLogout, http.StatusFound)
-			return
+func (s *appServer) isAllowedPostLogoutURILocked(r *http.Request, raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	candidateOrigin := strings.ToLower(u.Scheme + "://" + u.Host)
+	if issuerURL, err := url.Parse(s.getIssuer(r)); err == nil && issuerURL.Host != "" {
+		if strings.EqualFold(issuerURL.Scheme+"://"+issuerURL.Host, candidateOrigin) {
+			return true
 		}
+	}
+	for _, a := range s.apps {
+		for _, ru := range a.RedirectUris {
+			if parsed, pErr := url.Parse(ru); pErr == nil && parsed.Host != "" {
+				if strings.EqualFold(parsed.Scheme+"://"+parsed.Host, candidateOrigin) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (s *appServer) handleLogout(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+
+	tok, _ := extractSessionToken(r)
+	postLogout := strings.TrimSpace(r.URL.Query().Get("post_logout_redirect_uri"))
+	if postLogout == "" && r.Method == http.MethodPost {
+		_ = r.ParseForm()
+		postLogout = strings.TrimSpace(r.FormValue("post_logout_redirect_uri"))
+	}
+
+	s.mu.Lock()
+	if tok != "" && !strings.HasPrefix(tok, "wmk_pat_") {
+		delete(s.sessions, tok)
+		if s.repo != nil {
+			_ = s.repo.DeleteSession(r.Context(), tok)
+		}
+	}
+	allowRedirect := postLogout != "" && s.isAllowedPostLogoutURILocked(r, postLogout)
+	s.mu.Unlock()
+
+	s.clearSessionCookie(w, r)
+
+	if allowRedirect {
+		http.Redirect(w, r, postLogout, http.StatusFound)
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "logged_out"})
 }
@@ -1536,21 +1881,29 @@ func (s *appServer) handlePasswordLogin(w http.ResponseWriter, r *http.Request) 
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	normEmail := strings.ToLower(strings.TrimSpace(body.Email))
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
+	// Phase 1: snapshot candidate hash and policy under read lock (no Argon2id CPU work under lock).
+	s.mu.RLock()
 	if until, locked := s.lockUntil[normEmail]; locked && time.Now().Before(until) {
 		retry := int(time.Until(until).Seconds()) + 1
+		s.mu.RUnlock()
 		writeJSON(w, http.StatusLocked, map[string]any{"error": "account_locked", "message": fmt.Sprintf("Account locked due to repeated failures. Retry in %ds.", retry)})
 		return
 	}
 
 	cfg := s.cfgMgr.Get()
 	if !cfg.Initialized && cfg.AdminPasswordHash == "" {
+		s.mu.RUnlock()
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "setup_required", "message": "Complete the first-run setup wizard to configure the administrator account."})
 		return
 	}
 
+	if !s.policy.EnablePasswordArgon2id {
+		s.mu.RUnlock()
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "auth_method_disabled", "message": "Password login is disabled by administrator Security Policy."})
+		return
+	}
+
+	candidateHash := ""
 	matchedIdx := -1
 	for i := range s.users {
 		if strings.ToLower(s.users[i].Email) == normEmail {
@@ -1559,29 +1912,36 @@ func (s *appServer) handlePasswordLogin(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	if !s.policy.EnablePasswordArgon2id {
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": "auth_method_disabled", "message": "Password login is disabled by administrator Security Policy."})
-		return
-	}
-
-	verified := false
 	if matchedIdx >= 0 {
 		if s.users[matchedIdx].Status != "active" {
+			s.mu.RUnlock()
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "account_banned", "message": "This account has been suspended by an administrator."})
 			return
 		}
 		if !s.effectiveUserMethodsLocked(s.users[matchedIdx]).Password {
+			s.mu.RUnlock()
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "factor_disabled_for_user", "message": "Password sign-in is disabled for this account. Use an enabled factor such as Passkey."})
 			return
 		}
 		if s.users[matchedIdx].PasswordHash != "" {
-			verified, _ = auth.VerifyPasswordArgon2id(body.Password, s.users[matchedIdx].PasswordHash)
+			candidateHash = s.users[matchedIdx].PasswordHash
 		} else if strings.EqualFold(normEmail, cfg.AdminEmail) && cfg.AdminPasswordHash != "" {
-			verified, _ = auth.VerifyPasswordArgon2id(body.Password, cfg.AdminPasswordHash)
+			candidateHash = cfg.AdminPasswordHash
 		}
 	} else if strings.EqualFold(normEmail, cfg.AdminEmail) && cfg.AdminPasswordHash != "" {
-		verified, _ = auth.VerifyPasswordArgon2id(body.Password, cfg.AdminPasswordHash)
+		candidateHash = cfg.AdminPasswordHash
 	}
+	s.mu.RUnlock()
+
+	// Phase 2: run CPU-intensive Argon2id verification without holding global server mutex.
+	verified := false
+	if candidateHash != "" {
+		verified, _ = auth.VerifyPasswordArgon2id(body.Password, candidateHash)
+	}
+
+	// Phase 3: acquire write lock only for fast lockout bookkeeping or session creation.
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	if !verified {
 		s.loginFails[normEmail]++
@@ -1599,8 +1959,21 @@ func (s *appServer) handlePasswordLogin(w http.ResponseWriter, r *http.Request) 
 	delete(s.lockUntil, normEmail)
 	nowISO := time.Now().UTC().Format(time.RFC3339)
 
+	// Re-resolve index under write lock in case s.users mutated while verifying.
+	matchedIdx = -1
+	for i := range s.users {
+		if strings.ToLower(s.users[i].Email) == normEmail {
+			matchedIdx = i
+			break
+		}
+	}
+
 	var u authUser
 	if matchedIdx >= 0 {
+		if s.users[matchedIdx].Status != "active" {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "account_banned", "message": "This account has been suspended by an administrator."})
+			return
+		}
 		s.users[matchedIdx].LastLoginAt = nowISO
 		s.persistUserLocked(s.users[matchedIdx])
 		role := s.users[matchedIdx].Role
