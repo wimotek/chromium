@@ -2276,7 +2276,7 @@ func (s *appServer) handleTotpEnroll(w http.ResponseWriter, r *http.Request) {
 	if ok && me.Email != "" {
 		email = me.Email
 	}
-	uri := auth.BuildOTPAuthURI("wimotek/Oauth", email, secret)
+	uri := auth.BuildOTPAuthURI("Wimotek", email, secret)
 	code, _ := auth.GenerateTOTP(secret, time.Now())
 	codes := make([]string, 8)
 	for i := range codes {

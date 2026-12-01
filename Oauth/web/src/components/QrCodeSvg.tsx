@@ -42,10 +42,15 @@ export function QrCodeSvg({
         shapeRendering="crispEdges"
       >
         <rect width={qr.viewBoxSize} height={qr.viewBoxSize} fill="#ffffff" />
-        <path d={qr.pathD} fill="#0f172a" />
+        <path d={qr.pathD} fill="#000000" />
       </svg>
     </div>
   );
+}
+
+function formatBase32Groups(secret: string): string {
+  const clean = secret.toUpperCase().replace(/[^A-Z2-7]/g, '');
+  return clean.replace(/(.{4})(?=.)/g, '$1 ');
 }
 
 export interface TotpEnrollDraft {
@@ -187,7 +192,7 @@ export function TotpEnrollModal({
                   : '1. Scan this QR code using Google Authenticator, Microsoft Authenticator, 1Password, or Apple Passwords:'}
               </p>
               <div className="flex justify-center">
-                <QrCodeSvg value={draft.otpauthUri} size={196} />
+                <QrCodeSvg value={draft.otpauthUri} size={216} />
               </div>
 
               <div className="text-left">
@@ -197,21 +202,38 @@ export function TotpEnrollModal({
                   className="mx-auto flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-indigo-600 dark:text-slate-400 dark:hover:text-indigo-400 transition-colors"
                 >
                   {showManual ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
-                  <span>{isZh ? '无法扫码？手动输入 Base32 密钥' : "Can't scan? Enter setup key manually"}</span>
+                  <span>{isZh ? '无法扫码？手动输入 16 位密钥' : "Can't scan? Enter 16-char setup key manually"}</span>
                 </button>
                 {showManual && (
-                  <div className="mt-2 p-2.5 rounded-lg bg-slate-50 dark:bg-[#0B0F19] border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
-                    <code className="font-mono text-[11px] text-slate-800 dark:text-slate-200 break-all">
-                      {draft.secret}
-                    </code>
-                    <button
-                      type="button"
-                      onClick={() => void copyText('secret', draft.secret)}
-                      className="p-1.5 rounded-md text-slate-400 hover:text-indigo-600 shrink-0"
-                      title={isZh ? '复制密钥' : 'Copy secret'}
-                    >
-                      {copiedKey === 'secret' ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
-                    </button>
+                  <div className="mt-2 space-y-1.5">
+                    <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-[#0B0F19] border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+                      <code className="font-mono text-xs font-semibold tracking-wider text-slate-800 dark:text-slate-100 select-all">
+                        {formatBase32Groups(draft.secret)}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => void copyText('secret', draft.secret)}
+                        className="px-2 py-1 rounded-md text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:text-indigo-600 hover:bg-slate-200/60 dark:hover:bg-slate-800 inline-flex items-center gap-1 shrink-0 transition-colors"
+                        title={isZh ? '复制密钥' : 'Copy secret'}
+                      >
+                        {copiedKey === 'secret' ? (
+                          <>
+                            <Check className="w-3.5 h-3.5 text-emerald-500" />
+                            <span>{isZh ? '已复制' : 'Copied'}</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3.5 h-3.5" />
+                            <span>{isZh ? '复制' : 'Copy'}</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                      {isZh
+                        ? '已精简为验证器 App 允许的最短 16 位 Base32 密钥（4 组 × 4 位，输入时可忽略空格）。绑定完成后，每次登录仅需输入 6 位动态数字。'
+                        : 'Uses the shortest 16-char Base32 key accepted by Authenticator apps (spaces optional). Once linked, sign-in only requires the 6-digit code.'}
+                    </p>
                   </div>
                 )}
               </div>

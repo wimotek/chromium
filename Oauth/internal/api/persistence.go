@@ -1071,7 +1071,7 @@ func (s *appServer) handleAdminTotpEnroll(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	uri := auth.BuildOTPAuthURI("wimotek/Oauth", email, secret)
+	uri := auth.BuildOTPAuthURI("Wimotek", email, secret)
 	code, _ := auth.GenerateTOTP(secret, time.Now())
 	codes := make([]string, 8)
 	for i := range codes {

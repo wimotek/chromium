@@ -1,5 +1,5 @@
 /**
- * Pure TypeScript ISO/IEC 18004 QR Code Generator (Byte Mode, ECC Level M, Versions 1–10).
+ * Pure TypeScript ISO/IEC 18004 QR Code Generator (Byte Mode, ECC Level M, Versions 1–14).
  * Zero external dependencies — produces 100% standard scannable QR codes compatible with
  * Google Authenticator, Microsoft Authenticator, 1Password, Authy, and Apple Passwords.
  */
@@ -17,6 +17,10 @@ const VERSION_M_SPECS: Record<number, VersionSpec> = {
   8: [242, 22, 2, 38, 2, 39],
   9: [292, 22, 3, 36, 2, 37],
   10: [346, 26, 4, 43, 1, 44],
+  11: [404, 30, 1, 50, 4, 51],
+  12: [466, 22, 6, 36, 2, 37],
+  13: [532, 22, 8, 37, 1, 38],
+  14: [581, 24, 4, 40, 5, 41],
 };
 
 const ALIGNMENT_CENTERS: Record<number, number[]> = {
@@ -30,6 +34,10 @@ const ALIGNMENT_CENTERS: Record<number, number[]> = {
   8: [6, 24, 42],
   9: [6, 26, 46],
   10: [6, 28, 50],
+  11: [6, 30, 54],
+  12: [6, 32, 58],
+  13: [6, 34, 62],
+  14: [6, 26, 46, 66],
 };
 
 const GF_EXP = new Uint8Array(512);
@@ -95,7 +103,7 @@ class BitBuffer {
 }
 
 function selectVersion(byteLen: number): number {
-  for (let v = 1; v <= 10; v++) {
+  for (let v = 1; v <= 14; v++) {
     const [, , g1b, g1d, g2b, g2d] = VERSION_M_SPECS[v];
     const totalDataBytes = g1b * g1d + g2b * g2d;
     const countBits = v <= 9 ? 8 : 16;
@@ -105,7 +113,7 @@ function selectVersion(byteLen: number): number {
       return v;
     }
   }
-  throw new Error(`QR payload too long (${byteLen} bytes, max 213 bytes for Version 10-M)`);
+  throw new Error(`QR payload too long (${byteLen} bytes, max 362 bytes for Version 14-M)`);
 }
 
 function buildCodewords(bytes: Uint8Array, version: number): Uint8Array {
@@ -402,10 +410,14 @@ export function encodeQrMatrix(text: string): boolean[][] {
   drawFinderPattern(baseModules, isFunction, size - 7, 0, size);
 
   const centers = ALIGNMENT_CENTERS[version];
-  for (const r of centers) {
-    for (const c of centers) {
-      if (isFunction[r][c]) continue;
-      drawAlignmentPattern(baseModules, isFunction, r, c);
+  const centerCount = centers.length;
+  for (let i = 0; i < centerCount; i++) {
+    for (let j = 0; j < centerCount; j++) {
+      // Skip only the 3 corner positions that overlap finder patterns; never skip timing-line alignments.
+      if ((i === 0 && j === 0) || (i === 0 && j === centerCount - 1) || (i === centerCount - 1 && j === 0)) {
+        continue;
+      }
+      drawAlignmentPattern(baseModules, isFunction, centers[i], centers[j]);
     }
   }
 
