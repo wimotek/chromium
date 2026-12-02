@@ -50,6 +50,7 @@ func NewDefaultRegistry() *Registry {
 	r.Register(&GoogleAdapter{})
 	r.Register(&WeChatAdapter{})
 	r.Register(&GitHubAdapter{})
+	r.Register(&MicrosoftAdapter{})
 	r.Register(&CustomOIDCAdapter{})
 	return r
 }
@@ -488,6 +489,100 @@ func (g *GitHubAdapter) ExchangeCode(ctx context.Context, cfg Config, code strin
 		EmailVerified: emailVerified,
 		Name:          name,
 		AvatarURL:     claimStr(info, "avatar_url"),
+	}, nil
+}
+
+// --- Microsoft Entra ID (v2.0 OIDC / OAuth2) ---
+type MicrosoftAdapter struct{}
+
+func (m *MicrosoftAdapter) ID() string { return "microsoft" }
+func (m *MicrosoftAdapter) BuildAuthURL(cfg Config, state string) (string, error) {
+	if strings.TrimSpace(cfg.ClientID) == "" {
+		return "", errors.New("Microsoft Client ID is required")
+	}
+	tenant := strings.TrimSpace(cfg.Extra["tenant_id"])
+	if tenant == "" {
+		tenant = "common"
+	}
+	scope := strings.TrimSpace(cfg.Extra["scope"])
+	if scope == "" {
+		scope = "openid profile email User.Read"
+	}
+	q := url.Values{
+		"client_id":     {cfg.ClientID},
+		"redirect_uri":  {cfg.RedirectURI},
+		"response_type": {"code"},
+		"response_mode": {"query"},
+		"scope":         {scope},
+		"state":         {state},
+	}
+	return "https://login.microsoftonline.com/" + url.PathEscape(tenant) + "/oauth2/v2.0/authorize?" + q.Encode(), nil
+}
+func (m *MicrosoftAdapter) ExchangeCode(ctx context.Context, cfg Config, code string) (*UserProfile, error) {
+	if cfg.ClientID == "" || cfg.ClientSecret == "" {
+		return nil, errors.New("configure Microsoft Entra ID credentials to execute live exchange")
+	}
+	tenant := strings.TrimSpace(cfg.Extra["tenant_id"])
+	if tenant == "" {
+		tenant = "common"
+	}
+	scope := strings.TrimSpace(cfg.Extra["scope"])
+	if scope == "" {
+		scope = "openid profile email User.Read"
+	}
+	tokenURL := "https://login.microsoftonline.com/" + url.PathEscape(tenant) + "/oauth2/v2.0/token"
+	tokData, err := postFormJSON(ctx, tokenURL, url.Values{
+		"client_id":     {cfg.ClientID},
+		"client_secret": {cfg.ClientSecret},
+		"code":          {code},
+		"redirect_uri":  {cfg.RedirectURI},
+		"grant_type":    {"authorization_code"},
+		"scope":         {scope},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("microsoft token exchange failed: %w", err)
+	}
+	accessToken := claimStr(tokData, "access_token")
+	idClaims := decodeJWTPayloadClaims(claimStr(tokData, "id_token"))
+
+	var info map[string]any
+	if accessToken != "" {
+		if fetched, fetchErr := getBearerJSON(ctx, "https://graph.microsoft.com/oidc/userinfo", accessToken); fetchErr == nil {
+			info = fetched
+		}
+	}
+	if info == nil {
+		info = map[string]any{}
+	}
+	sub := claimStr(info, "sub")
+	if sub == "" {
+		sub = claimStr(idClaims, "oid", "sub")
+	}
+	if sub == "" {
+		return nil, errors.New("microsoft userinfo/id_token missing sub")
+	}
+	email := claimStr(info, "email", "preferred_username")
+	if email == "" {
+		email = claimStr(idClaims, "email", "preferred_username", "upn")
+	}
+	emailVerified := email != ""
+	if email == "" {
+		email = sub + "@microsoft.local"
+		emailVerified = false
+	}
+	name := claimStr(info, "name", "given_name")
+	if name == "" {
+		name = claimStr(idClaims, "name")
+	}
+	if name == "" {
+		name = email
+	}
+	return &UserProfile{
+		ProviderID:    sub,
+		Email:         email,
+		EmailVerified: emailVerified,
+		Name:          name,
+		AvatarURL:     claimStr(info, "picture"),
 	}, nil
 }
 

@@ -98,15 +98,18 @@ var oauthClient = &wimotekoauth.Client{
 }
 
 func main() {
-	// 首页：显示登录按钮
+	// 首页：显示登录、切换账号与单点登出按钮
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		fmt.Fprint(w, `<h1>我的 Go 业务系统</h1><p><a href="/login">使用 wimotek/Oauth 登录</a></p>`)
+		fmt.Fprint(w, `<h1>我的 Go 业务系统</h1><p><a href="/login">使用 wimotek/Oauth 登录</a> · <a href="/login?prompt=login">切换账号</a> · <a href="/logout">退出登录 (SLO)</a></p>`)
 	})
 
-	// 第 1 步：生成带 PKCE (S256) 的授权地址，把 state 和 verifier 存入 HttpOnly Cookie 后跳转
+	// 第 1 步：生成带 PKCE (S256) 的授权地址（支持 ?prompt=login 强制重登），存入 HttpOnly Cookie 后跳转
 	http.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
-		loginURL, state, verifier := oauthClient.BuildLoginURL()
+		w.Header().Set("Cache-Control", "no-store, private")
+		loginURL, state, verifier := oauthClient.BuildLoginURLWithOptions(wimotekoauth.LoginOptions{
+			Prompt: r.URL.Query().Get("prompt"),
+		})
 		http.SetCookie(w, &http.Cookie{
 			Name:     "oauth_state",
 			Value:    state,
@@ -126,6 +129,7 @@ func main() {
 
 	// 第 2 步：接收 wimotek/Oauth 回调，校验 state + PKCE 并换取用户信息
 	http.HandleFunc("/callback", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store, private")
 		stateCookie, err1 := r.Cookie("oauth_state")
 		verifierCookie, err2 := r.Cookie("oauth_verifier")
 		if err1 != nil || err2 != nil {
@@ -153,6 +157,14 @@ func main() {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		fmt.Fprintf(w, "登录成功！\n姓名: %v\n邮箱: %v\n用户唯一 ID (sub): %v\n",
 			res.User["name"], res.User["email"], res.User["sub"])
+	})
+
+	// 第 3 步：单点登出（清除本地 Cookie 后跳转认证中心 /oauth/logout 并回跳首页）
+	http.HandleFunc("/logout", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store, private")
+		http.SetCookie(w, &http.Cookie{Name: "oauth_state", Value: "", Path: "/", MaxAge: -1})
+		http.SetCookie(w, &http.Cookie{Name: "oauth_verifier", Value: "", Path: "/", MaxAge: -1})
+		http.Redirect(w, r, oauthClient.BuildLogoutURL("http://localhost:4000/"), http.StatusFound)
 	})
 
 	log.Println("业务系统已启动：http://localhost:4000")
@@ -211,3 +223,4 @@ func main() {
 | `invalid OAuth state` | 跨域名（如 `127.0.0.1` 和 `localhost` 混用）导致浏览器没带回 `oauth_state` Cookie | 确保访问地址和 `RedirectURI` 统一使用 `localhost`（或统一用正式域名） |
 | `401` 或 `user` 为空 | `OAUTH_SECRET` 环境变量未设置，导致 `ClientSecret` 为空 | 运行前确认 `echo $OAUTH_SECRET` 有值，与控制台中的 Client Secret 一致 |
 | 生产环境 HTTPS 部署 | Cookie 未开启 `Secure` 标记 | 上线 HTTPS 后，在 `http.Cookie` 中加上 `Secure: true, SameSite: http.SameSiteLaxMode` |
+| 退出后再点登录自动登录 | 仅清了本地 Session，认证中心会话仍在 | 在 `/logout` 跳转到 `oauthClient.BuildLogoutURL("https://你的站点/")`，或在 `/login` 传入 `Prompt: "login"` |

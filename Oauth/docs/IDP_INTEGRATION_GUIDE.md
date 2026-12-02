@@ -2,7 +2,7 @@
 
 ## 1. OpenID Connect 1.0 / OAuth 2.0 Identity Provider
 
-`wimotek/Oauth` acts as a standards-compliant OpenID Connect Identity Provider issuing **RS256-signed `id_token` and `access_token` JWTs**. Downstream business apps (ERP, CRM, Wiki, Grafana, GitLab, Jenkins, custom web/mobile apps, CLI tools) only need standard OIDC configuration and never need to handle upstream Apple, Google, WeChat, GitHub, Passkey, or Email OTP details.
+`wimotek/Oauth` acts as a standards-compliant OpenID Connect Identity Provider issuing **RS256-signed `id_token` and `access_token` JWTs**. Downstream business apps (ERP, CRM, Wiki, Grafana, GitLab, Jenkins, custom web/mobile apps, CLI tools) only need standard OIDC configuration and never need to handle upstream Apple, Google, WeChat, GitHub, Microsoft, Passkey, or Email OTP details.
 
 ---
 
@@ -30,6 +30,7 @@ GET /oauth/authorize
   &state=<CSRF_STATE>
   &code_challenge=<S256_CHALLENGE>
   &code_challenge_method=S256
+  [&prompt=login]   # Optional: force fresh login / account switch (bypass silent SSO)
 ```
 
 ### Step 4: Exchange Authorization Code for RS256 Tokens
@@ -51,6 +52,18 @@ curl -X POST https://<your-idp-host>/oauth/token \
 ### Step 5: Verify RS256 Signature via JWKS & Fetch User Profile
 Verify `id_token` using the public key exposed at `GET /.well-known/jwks.json`, or call `GET /oauth/userinfo` with `Authorization: Bearer <access_token>`.
 
+### Step 6: Single Logout (Prevent Silent Auto-Relogin After Sign-Out)
+When a user logs out of your business app, clear your local session/cookies first and redirect the browser to the IdP `end_session_endpoint`:
+
+```text
+GET https://<your-idp-host>/oauth/logout
+  ?post_logout_redirect_uri=<URL_ENCODED_APP_HOME_OR_LOGIN_URL>
+```
+
+- `post_logout_redirect_uri` is validated against the origins of registered `redirect_uri` entries.
+- If you prefer **local-only sign-out** (keeping other SSO apps signed in) while still prompting for credentials on the next login, pass `prompt=login` (or `max_age=0`) to `/oauth/authorize`.
+- Ensure reverse proxies/CDNs (Nginx, Cloudflare, Alibaba Cloud ESA) **bypass caching** on `/oauth/*`, `/login`, `/auth/callback`, and `/logout`.
+
 ---
 
 ## 3. Cross-Device Login (OAuth 2.0 Device Flow — RFC 8628)
@@ -66,5 +79,5 @@ For CLI tools, TVs, or desktop apps:
 
 ## 4. Progressive Identity Linking (JIT) & Ban Webhooks
 
-- **JIT + Verified-Email Linking**: When a user signs in via Apple, Google, WeChat, GitHub, Passkey, or Email OTP and `email_verified: true`, `wimotek/Oauth` automatically links the provider onto the existing account in `user_identities` rather than creating duplicate users.
+- **JIT + Verified-Email Linking**: When a user signs in via Apple, Google, WeChat, GitHub, Microsoft, Passkey, or Email OTP and `email_verified: true`, `wimotek/Oauth` automatically links the provider onto the existing account in `user_identities` rather than creating duplicate users.
 - **Downstream Session Revocation (`user.banned`)**: Register a webhook endpoint in **Identity Directory** to receive signed revocation events when an employee leaves or is banned. Verify the `X-Wimotek-Signature-256: sha256=<hex>` header with HMAC-SHA256 using constant-time comparison before revoking local sessions.

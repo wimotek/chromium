@@ -45,7 +45,10 @@
 
 1. **一次性交接票据（90 秒失效 + 地址栏立即清除）**：OAuth 交接票据必须严格单次使用（服务端原子消费，首次兑换即刻销毁）并在 **90 秒**后自动失效；前端兑换完成后立即调用 `window.history.replaceState` 从地址栏清除票据参数（并设置 `Referrer-Policy: no-referrer`），严禁在 URL 中暴露原始令牌或残留票据。
 2. **跨窗口回传严格校验可信来源 + 禁本地持久存储**：跨窗口登录回传（`postMessage`）必须严格校验可信来源（校验 `event.origin === EXPECTED_ORIGIN` 与 `event.source === popupRef`，发送端禁用 `"*"`）；会话令牌**仅允许保存在内存与受保护 Cookie（`HttpOnly; Secure; SameSite=Lax`）中，严禁写入 `localStorage` / `sessionStorage` / `IndexedDB`**。
-3. **所有认证与回调接口全链路禁用缓存**：所有认证、会话查询与回调接口（`/login`、`/auth/callback`、`/api/auth/*`、`/logout` 等）必须返回 `Cache-Control: no-store, no-cache, must-revalidate, private`、`Pragma: no-cache`、`Expires: 0`、`Vary: Cookie, Authorization`，反向代理层显式跳过缓存且前端请求携带 `cache: 'no-store'`，防止未登录状态被代理或浏览器缓存复用。
+3. **所有认证与回调接口全链路禁用缓存**：所有认证、会话查询与回调接口（`/login`、`/auth/callback`、`/api/auth/*`、`/logout` 等）必须返回 `Cache-Control: no-store, no-cache, must-revalidate, private`、`Pragma: no-cache`、`Expires: 0`、`Vary: Cookie, Authorization`，反向代理/CDN（如阿里云 ESA / Cloudflare / Nginx）显式跳过缓存且前端请求携带 `cache: 'no-store'`，防止未登录状态被代理或浏览器缓存复用。
+4. **单点登出联动（`post_logout_redirect_uri`）与 `prompt=login` 防退出后自动重登**：
+   - 业务站 `/logout` 清除本地 Session/Cookie 后，默认重定向至 `${end_session_endpoint}?post_logout_redirect_uri=${encodeURIComponent(本站首页或登录页完整URL)}`（域名需与已登记的 `redirect_uri` 同源），同步清除认证中心浏览器会话 Cookie，防止用户退出后再次点击 OAuth 登录时触发静默 SSO 自动重登。
+   - 业务站 `/login` 支持透传 `prompt=login`（或 `max_age=0`），用于「切换账号」或仅本地退出后的下次强制重新认证。
 
 ---
 

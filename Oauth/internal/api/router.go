@@ -1176,8 +1176,10 @@ func (s *appServer) issueAuthorizationCodeRedirectLocked(
 }
 
 func (s *appServer) handleAuthorize(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, private")
 	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("Expires", "0")
+	w.Header().Add("Vary", "Cookie")
 
 	q := r.URL.Query()
 	responseType := strings.TrimSpace(q.Get("response_type"))
@@ -1270,8 +1272,10 @@ func (s *appServer) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *appServer) handleAuthorizeResume(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, private")
 	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("Expires", "0")
+	w.Header().Add("Vary", "Cookie")
 
 	reqID := strings.TrimSpace(r.URL.Query().Get("auth_req"))
 	if reqID == "" || !strings.HasPrefix(reqID, "wm_ar_") {
@@ -1332,8 +1336,10 @@ func (s *appServer) handleAuthorizeResume(w http.ResponseWriter, r *http.Request
 }
 
 func (s *appServer) handleToken(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, private")
 	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("Expires", "0")
+	w.Header().Add("Vary", "Authorization")
 
 	var body struct {
 		GrantType    string `json:"grant_type"`
@@ -1670,8 +1676,10 @@ func (s *appServer) isAllowedPostLogoutURILocked(r *http.Request, raw string) bo
 }
 
 func (s *appServer) handleLogout(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, private")
 	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("Expires", "0")
+	w.Header().Add("Vary", "Cookie")
 
 	tok, _ := extractSessionToken(r)
 	postLogout := strings.TrimSpace(r.URL.Query().Get("post_logout_redirect_uri"))
@@ -3338,10 +3346,11 @@ func (s *appServer) handleSimulateJit(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	labels := map[string]string{
-		"apple":   "Apple",
+		"apple":     "Apple",
 		"google":    "Google",
 		"wechat":    "微信 WeChat",
 		"github":    "GitHub",
+		"microsoft": "Microsoft",
 		"passkey":   "Passkey (FIDO2)",
 	}
 	s.mu.Lock()

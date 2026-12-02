@@ -122,6 +122,15 @@ func (s *appServer) defaultBuiltinConnectorsLocked() []storedConnector {
 			Extra:       map[string]string{},
 			UpdatedAt:   nowISO,
 		},
+		{
+			ID:          "conn_microsoft",
+			Provider:    "microsoft",
+			DisplayName: "Microsoft",
+			Enabled:     false,
+			ClientID:    "",
+			Extra:       map[string]string{"tenant_id": "common"},
+			UpdatedAt:   nowISO,
+		},
 	}
 }
 
@@ -234,10 +243,8 @@ func (s *appServer) loadStateFromDBLocked(ctx context.Context) {
 	// 3. Social Connectors
 	if connRecs, err := s.repo.ListConnectors(ctx); err == nil {
 		conns := make([]storedConnector, 0, len(connRecs))
+		existingByID := make(map[string]bool, len(connRecs))
 		for _, rec := range connRecs {
-			if strings.EqualFold(rec.Provider, "microsoft") {
-				continue
-			}
 			extra := map[string]string{}
 			if rec.ExtraJSON != "" {
 				_ = json.Unmarshal([]byte(rec.ExtraJSON), &extra)
@@ -248,6 +255,7 @@ func (s *appServer) loadStateFromDBLocked(ctx context.Context) {
 					masked = maskSecret(plain)
 				}
 			}
+			existingByID[rec.ID] = true
 			conns = append(conns, storedConnector{
 				ID:              rec.ID,
 				Provider:        rec.Provider,
@@ -259,6 +267,12 @@ func (s *appServer) loadStateFromDBLocked(ctx context.Context) {
 				Extra:           extra,
 				UpdatedAt:       formatUnixISO(rec.UpdatedAt),
 			})
+		}
+		for _, builtin := range s.defaultBuiltinConnectorsLocked() {
+			if !existingByID[builtin.ID] {
+				conns = append(conns, builtin)
+				s.persistConnectorLocked(builtin, len(conns)-1)
+			}
 		}
 		s.connectors = conns
 	}
@@ -650,13 +664,16 @@ func isHTTPSRequest(r *http.Request) bool {
 }
 
 func isEmbeddedCrossSiteRequest(r *http.Request) bool {
-	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest")), "iframe") {
+	dest := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest")))
+	if dest == "iframe" {
 		return true
 	}
-	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
-		return true
+	// Top-level cross-site navigations (e.g. redirects from integrated apps to /oauth/authorize or /oauth/logout)
+	// send Sec-Fetch-Site: cross-site with Sec-Fetch-Dest: document and must NOT be treated as partitioned iframes.
+	if dest == "document" || dest == "" {
+		return false
 	}
-	return false
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site")
 }
 
 func (s *appServer) setSessionCookie(w http.ResponseWriter, r *http.Request, tok string) {
@@ -672,15 +689,15 @@ func (s *appServer) setSessionCookie(w http.ResponseWriter, r *http.Request, tok
 }
 
 func (s *appServer) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
+	const expired = "Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
 	if isHTTPSRequest(r) {
-		if isEmbeddedCrossSiteRequest(r) {
-			w.Header().Add("Set-Cookie", adminSessionCookieName+"=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned")
-			return
-		}
-		w.Header().Add("Set-Cookie", adminSessionCookieName+"=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax")
+		// Always clear both the standard unpartitioned cookie jar and the CHIPS Partitioned cookie jar
+		// so cross-site top-level redirects to /oauth/logout reliably terminate the IdP session.
+		w.Header().Add("Set-Cookie", adminSessionCookieName+"=; Path=/; "+expired+"; HttpOnly; Secure; SameSite=Lax")
+		w.Header().Add("Set-Cookie", adminSessionCookieName+"=; Path=/; "+expired+"; HttpOnly; Secure; SameSite=None; Partitioned")
 		return
 	}
-	w.Header().Add("Set-Cookie", adminSessionCookieName+"=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")
+	w.Header().Add("Set-Cookie", adminSessionCookieName+"=; Path=/; "+expired+"; HttpOnly; SameSite=Lax")
 }
 
 // extractSessionToken checks Authorization: Bearer first, then the HttpOnly session cookie.

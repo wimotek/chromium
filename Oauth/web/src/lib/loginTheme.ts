@@ -523,13 +523,17 @@ export function buildAiOAuthIdpOnlyPrompt(opts: {
      - \`Pragma: no-cache\`
      - \`Expires: 0\`
      - \`Vary: Cookie, Authorization\`
-   - 前端调用会话与票据兑换接口时同步指定 \`cache: 'no-store'\`；若前置有 Nginx / Cloudflare / CDN，必须对认证与回调路径关闭缓存，**防止未登录状态（401/302）或旧会话响应被代理/浏览器缓存复用**导致登录死循环或串号。
+   - 前端调用会话与票据兑换接口时同步指定 \`cache: 'no-store'\`；若前置有 Nginx / Cloudflare / 阿里云 ESA 等代理或 CDN，必须对认证与回调路径关闭缓存，**防止未登录状态（401/302）或旧会话响应被代理/浏览器缓存复用**导致登录死循环或串号。
+4. **单点登出联动（\`post_logout_redirect_uri\`）与 \`prompt=login\` 防退出后自动重登**
+   - 业务站 \`/logout\` 清除本地会话后，默认重定向至 \`\${end_session_endpoint}?post_logout_redirect_uri=\${encodeURIComponent(本站登录页或首页完整URL)}\`（同源于已注册 \`redirect_uri\`），同步销毁认证中心浏览器会话 Cookie，防止退出后再次点击登录又静默自动登录。
+   - 业务站 \`/login\` 默认支持透传 \`prompt=login\`（或 \`max_age=0\`），用于「切换账号」或仅本地退出后下次强制重新认证。
 
 ## 4. 执行交付自检清单
 - [ ] 已开启 \`oauthIdpOnly: true\` 并仅暴露 4 项 OAuth 配置（自动发现 OIDC 元数据与 JWKS，PKCE \`S256\` + \`state\` + \`nonce\`）。
 - [ ] 交接票据严格单次消费、**90 秒**过期，前端兑换后立即 \`history.replaceState\` 清理地址栏。
 - [ ] 跨窗口 \`postMessage\` 严格校验可信 \`origin\`，会话令牌仅存内存与 \`HttpOnly\` Cookie，**零写入 \`localStorage\` / \`sessionStorage\`**。
-- [ ] 所有认证与回调接口均已强制返回 \`Cache-Control: no-store, no-cache, must-revalidate, private\` 等防缓存头并禁用代理缓存。`;
+- [ ] 所有认证与回调接口均已强制返回 \`Cache-Control: no-store, no-cache, must-revalidate, private\` 等防缓存头并禁用代理缓存。
+- [ ] \`/logout\` 已联动 \`end_session_endpoint\`（携带 \`post_logout_redirect_uri\`）且 \`/login\` 支持透传 \`prompt=login\`。`;
   }
 
   return `# Task 3: Use "OAuth IdP Only" Mode for a Native Local-Login-Like Experience (Security & Anti-Caching Spec)
@@ -562,13 +566,17 @@ Expose only these 4 settings in admin config and \`.env.example\`:
      - \`Pragma: no-cache\`
      - \`Expires: 0\`
      - \`Vary: Cookie, Authorization\`
-   - Frontend auth fetches must pass \`cache: 'no-store'\`, and reverse proxies/CDNs must bypass cache on all auth/callback routes to prevent unauthenticated states from being cached and replayed.
+   - Frontend auth fetches must pass \`cache: 'no-store'\`, and reverse proxies/CDNs (Nginx, Cloudflare, Alibaba Cloud ESA) must bypass cache on all auth/callback routes to prevent unauthenticated states from being cached and replayed.
+4. **Single Logout (\`post_logout_redirect_uri\`) & \`prompt=login\` Support**
+   - In \`/logout\`, clear local sessions/cookies first and redirect to \`\${end_session_endpoint}?post_logout_redirect_uri=\${encodeURIComponent(postLogoutUrl)}\` (origin matching a registered \`redirect_uri\`) so the IdP browser session is cleared and subsequent logins do not silently auto-login.
+   - Support forwarding \`prompt=login\` (or \`max_age=0\`) in \`/login\` for "Switch Account" or forced re-authentication flows.
 
 ## 4. Delivery Checklist
 - [ ] Exactly 4 admin OAuth settings with OIDC auto-discovery, PKCE \`S256\`, \`state\`, and \`nonce\`.
 - [ ] Single-use handoff ticket expires in **90 seconds** and is stripped from the URL via \`history.replaceState\` immediately upon redemption.
 - [ ] Cross-window \`postMessage\` enforces strict \`event.origin\` verification; tokens live only in memory and \`HttpOnly\` cookies (zero \`localStorage\`/\`sessionStorage\` writes).
-- [ ] All auth and callback routes enforce \`Cache-Control: no-store, no-cache, must-revalidate, private\` and disable proxy/CDN caching.`;
+- [ ] All auth and callback routes enforce \`Cache-Control: no-store, no-cache, must-revalidate, private\` and disable proxy/CDN caching.
+- [ ] \`/logout\` redirects through \`end_session_endpoint\` with \`post_logout_redirect_uri\`, and \`/login\` supports \`prompt=login\`.`;
 }
 
 export function buildAiIntegrationPrompt(opts: {
@@ -629,12 +637,15 @@ export function buildAiIntegrationPrompt(opts: {
 ## 4. 安全与实现硬性要求
 1. **PKCE S256 + CSRF 防护**：每次 \`/login\` 生成高熵随机 \`state\`、\`nonce\`、\`code_verifier\`，将三者存入 \`HttpOnly; SameSite=Lax\` Cookie 或服务端 Session（5 分钟 TTL），\`/callback\` 校验通过后立即消费销毁。
 2. **ID Token 校验**：使用从 \`jwks_uri\` 获取的 RS256 公钥校验 \`id_token\` 签名、\`iss\`、\`aud === OAUTH_CLIENT_ID\`、\`exp\` 与 \`nonce\`，再调用 \`userinfo_endpoint\` 获取最新资料。
-3. **登出联动**：实现 \`/logout\` 清除本地会话并按需跳转 \`end_session_endpoint\`。
+3. **单点登出联动与 \`prompt=login\` 防退出后自动重登（必须实现）**：
+   - 实现 \`/logout\`：先清除业务站本地会话与 Cookie，再默认重定向至 \`\${end_session_endpoint}?post_logout_redirect_uri=\${encodeURIComponent(本站首页或登录页完整URL)}\`（域名需与已登记 \`redirect_uri\` 同源），同步清除认证中心浏览器会话，彻底避免退出后再次点击 OAuth 登录时触发静默 SSO 自动登录。
+   - \`/login\` 支持透传 \`prompt=login\`（或 \`max_age=0\`），用于「切换账号」或仅本地退出后的下次强制重新认证。
+   - \`/login\`、\`/auth/callback\`、\`/logout\` 响应返回 \`Cache-Control: no-store, no-cache, must-revalidate, private\`，并在反代/CDN（如阿里云 ESA / Cloudflare / Nginx）层跳过缓存。
 4. **（可选）即时封禁 Webhook**：若业务需要即时踢下线，新增 \`POST /webhooks/oauth-events\`，使用 \`X-Wimotek-Signature-256\`（HMAC-SHA256 恒定时间比对）验签并在收到 \`user.banned\` 时清理该用户本地会话。
 
 ## 5. 执行交付清单（AI 完成前逐项自检）
 - [ ] 已在后台设置与 \`.env.example\` 中提供上述 **4 个配置项**，其余 OIDC 端点与 JWKS 均通过 \`/.well-known/openid-configuration\` 自动拉取缓存。
-- [ ] 已实现 \`/login\`、\`/callback\`、\`/logout\` 与 PKCE S256 校验。
+- [ ] 已实现 \`/login\`（支持 \`prompt=login\`）、\`/callback\`、\`/logout\`（携带 \`post_logout_redirect_uri\` 跳转 \`end_session_endpoint\`）与 PKCE S256 校验。
 - [ ] 已保留原本地登录页与表单，并在原本地登录页清晰增加统一认证登录按钮/链接。
 - [ ] 首次 OIDC 登录的新用户可选择 **绑定已有本地账号** 或 **注册新账号**，且后台用户管理支持安全 **解绑**。
 - [ ] 全程零硬编码密钥、所有重定向校验站内相对路径、新改动通过构建/类型检查。`;
@@ -678,7 +689,8 @@ Create an identity link table \`user_oauth_identities(id, user_id, provider, pro
 - [ ] Exactly **4 admin config parameters** exposed; all OIDC endpoints & JWKS auto-discovered from \`/.well-known/openid-configuration\`.
 - [ ] Authorization Code + **PKCE (\`S256\`)** + random \`state\` & \`nonce\` stored in \`HttpOnly\` cookie/session (5m TTL, single-use).
 - [ ] RS256 ID Token signature, \`iss\`, \`aud\`, \`exp\`, and \`nonce\` verified server-side.
-- [ ] Existing local login page preserved with a clear SSO login button/link pointing to \`/login\`.
+- [ ] Existing local login page preserved with a clear SSO login button/link pointing to \`/login\` (supporting \`prompt=login\` / \`max_age=0\` for account switching or forced re-authentication).
+- [ ] \`/logout\` clears local session/cookies and redirects to \`\${end_session_endpoint}?post_logout_redirect_uri=...\` so subsequent logins do not silently auto-login; auth/logout routes emit \`Cache-Control: no-store, no-cache, must-revalidate, private\` and bypass CDN/proxy cache.
 - [ ] First-time OIDC bind/register flow and safe admin unlink implemented with zero hardcoded secrets.`;
 }
 

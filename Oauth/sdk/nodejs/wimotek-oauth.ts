@@ -7,6 +7,14 @@ export interface WimotekOAuthConfig {
   redirectUri: string;
 }
 
+export interface AuthSessionOptions {
+  scope?: string;
+  /** Pass 'login' to force re-authentication (disables silent SSO auto-login) or 'none' for silent check */
+  prompt?: 'login' | 'none' | string;
+  /** Pass 0 to force fresh authentication */
+  maxAge?: number;
+}
+
 const b64url = (buf: Buffer) =>
   buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 
@@ -17,7 +25,10 @@ export class WimotekOAuthClient {
     this.issuer = cfg.issuer.replace(/\/$/, '');
   }
 
-  createAuthSession(scope = 'openid profile email') {
+  createAuthSession(scopeOrOptions: string | AuthSessionOptions = 'openid profile email') {
+    const opts: AuthSessionOptions =
+      typeof scopeOrOptions === 'string' ? { scope: scopeOrOptions } : scopeOrOptions;
+    const scope = opts.scope || 'openid profile email';
     const state = b64url(crypto.randomBytes(16));
     const verifier = b64url(crypto.randomBytes(32));
     const challenge = b64url(crypto.createHash('sha256').update(verifier).digest());
@@ -30,8 +41,23 @@ export class WimotekOAuthClient {
     url.searchParams.set('state', state);
     url.searchParams.set('code_challenge', challenge);
     url.searchParams.set('code_challenge_method', 'S256');
+    if (opts.prompt) {
+      url.searchParams.set('prompt', opts.prompt);
+    }
+    if (typeof opts.maxAge === 'number') {
+      url.searchParams.set('max_age', String(opts.maxAge));
+    }
 
     return { url: url.toString(), state, verifier };
+  }
+
+  /** Builds the IdP end_session_endpoint URL so logout clears the IdP session and redirects back. */
+  createLogoutUrl(postLogoutRedirectUri?: string): string {
+    const url = new URL(`${this.issuer}/oauth/logout`);
+    if (postLogoutRedirectUri && postLogoutRedirectUri.trim()) {
+      url.searchParams.set('post_logout_redirect_uri', postLogoutRedirectUri.trim());
+    }
+    return url.toString();
   }
 
   async handleCallback(params: {

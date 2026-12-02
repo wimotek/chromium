@@ -717,7 +717,10 @@ func buildGoAICombinedHandoffMarkdown(
 ## 4. 安全与实现硬性要求
 1. **PKCE S256 + CSRF 防护**：每次 «BT»/login«BT» 生成高熵随机 «BT»state«BT»、«BT»nonce«BT»、«BT»code_verifier«BT»，将三者存入 «BT»HttpOnly; SameSite=Lax«BT» Cookie 或服务端 Session（5 分钟 TTL），«BT»/callback«BT» 校验通过后立即消费销毁。
 2. **ID Token 校验**：使用从 «BT»jwks_uri«BT» 获取的 RS256 公钥校验 «BT»id_token«BT» 签名、«BT»iss«BT»、«BT»aud === OAUTH_CLIENT_ID«BT»、«BT»exp«BT» 与 «BT»nonce«BT»，再调用 «BT»userinfo_endpoint«BT» 获取最新资料。
-3. **登出联动**：实现 «BT»/logout«BT» 清除本地会话并按需跳转 «BT»end_session_endpoint«BT»。%s
+3. **单点登出联动与防退出后自动重登（必须实现）**：
+   - 业务站 «BT»/logout«BT» 清除本地 Session/Cookie 后，默认重定向至 «BT»${end_session_endpoint}?post_logout_redirect_uri=${encodeURIComponent(本站登录页或首页完整URL)}«BT»（其域名需与已登记的 «BT»redirect_uri«BT» 同源），同步注销认证中心会话，避免退出后再次点击 OAuth 登录时触发静默 SSO 自动重登。
+   - 业务站 «BT»/login«BT» 需透传 «BT»prompt=login«BT»（例如提供「切换账号」入口或仅本地退出后的下一次登录携带 «BT»prompt=login«BT» / «BT»max_age=0«BT»），以便按需强制弹出认证中心登录页重新验证身份。
+   - «BT»/login«BT»、«BT»/auth/callback«BT»、«BT»/logout«BT» 响应均返回 «BT»Cache-Control: no-store, no-cache, must-revalidate, private«BT»，并在 CDN/ESA/反代层跳过缓存。%s
 
 ---
 
@@ -821,7 +824,11 @@ Expose **only these 4 parameters** in Admin Settings and «BT».env.example«BT�
 ## 3. First-Time OIDC Users: Bind Existing Local Account / Register New Account & Admin Unlink
 - Create «BT»user_oauth_identities(id, user_id, provider, provider_sub, email, linked_at)«BT» with a unique index on «BT»(provider, provider_sub)«BT».
 - First-time OIDC login stores verified OIDC profile in a single-use server-side pending cache (10m TTL) and prompts the user to either **Bind Existing Local Account** (with local password check) or **Register New Account** (409 on duplicate email, standard non-admin role).
-- In Admin User Management, display bound OIDC identities and provide an **Unlink** action with a lockout safeguard refusing to remove the user's sole remaining login method.%s
+- In Admin User Management, display bound OIDC identities and provide an **Unlink** action with a lockout safeguard refusing to remove the user's sole remaining login method.
+- **Single Logout (SLO) & «BT»prompt=login«BT» (Required to Prevent Silent Auto-Relogin)**:
+  - In «BT»/logout«BT», clear the local session/cookies first and redirect to «BT»${end_session_endpoint}?post_logout_redirect_uri=${encodeURIComponent(appReturnUrl)}«BT» (same origin as a registered «BT»redirect_uri«BT») so the IdP browser session is also terminated.
+  - Support forwarding «BT»prompt=login«BT» (or «BT»max_age=0«BT») on «BT»/login«BT» (e.g., for "Switch Account" or local-only sign-out) to force fresh re-authentication without silent SSO auto-login.
+  - Emit «BT»Cache-Control: no-store, no-cache, must-revalidate, private«BT» on «BT»/login«BT», «BT»/auth/callback«BT», and «BT»/logout«BT», and bypass CDN/ESA/proxy caching on all auth paths.%s
 
 ---
 

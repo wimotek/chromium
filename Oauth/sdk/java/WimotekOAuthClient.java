@@ -24,19 +24,37 @@ public class WimotekOAuthClient {
     }
 
     public AuthSession createAuthSession() throws Exception {
+        return createAuthSession("openid profile email", null);
+    }
+
+    /** Pass prompt="login" to force re-authentication (disables silent SSO auto-login). */
+    public AuthSession createAuthSession(String scope, String prompt) throws Exception {
         String state = randomUrlSafe(16);
         String verifier = randomUrlSafe(32);
         byte[] digest = MessageDigest.getInstance("SHA-256").digest(verifier.getBytes(StandardCharsets.US_ASCII));
         String challenge = Base64.getUrlEncoder().withoutPadding().encodeToString(digest);
+        String resolvedScope = (scope == null || scope.isBlank()) ? "openid profile email" : scope;
 
         String url = issuer + "/oauth/authorize?response_type=code"
                 + "&client_id=" + enc(clientId)
                 + "&redirect_uri=" + enc(redirectUri)
-                + "&scope=" + enc("openid profile email")
+                + "&scope=" + enc(resolvedScope)
                 + "&state=" + enc(state)
                 + "&code_challenge=" + enc(challenge)
                 + "&code_challenge_method=S256";
+        if (prompt != null && !prompt.isBlank()) {
+            url += "&prompt=" + enc(prompt.trim());
+        }
         return new AuthSession(url, state, verifier);
+    }
+
+    /** Builds the OIDC end_session_endpoint URL so logout clears the IdP session and redirects back. */
+    public String buildLogoutUrl(String postLogoutRedirectUri) {
+        String base = issuer + "/oauth/logout";
+        if (postLogoutRedirectUri != null && !postLogoutRedirectUri.isBlank()) {
+            return base + "?post_logout_redirect_uri=" + enc(postLogoutRedirectUri.trim());
+        }
+        return base;
     }
 
     public String exchangeCodeForUserInfo(String code, String state, String expectedState, String verifier) throws Exception {

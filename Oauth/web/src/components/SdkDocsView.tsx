@@ -19,6 +19,14 @@ import { CollapsibleCodeBlock } from './CollapsibleCodeBlock';
 type DocsSection = 'idp_guide' | 'sdks' | 'webhooks_jit' | 'deployment';
 
 function buildQuickStart(lang: SdkLang, issuer: string, clientId: string, redirectUri: string): string {
+  const postLogoutUri = (() => {
+    try {
+      return `${new URL(redirectUri).origin}/`;
+    } catch {
+      return 'http://localhost:4000/';
+    }
+  })();
+
   switch (lang) {
     case 'python':
       return `import os
@@ -32,11 +40,15 @@ auth = WimotekOAuthClient(
 )
 
 # 1. Redirect user to login_url & store state + verifier in session
-login_url, state, verifier = auth.build_login_url()
+#    Pass prompt="login" to force re-authentication (switch account / disable silent SSO)
+login_url, state, verifier = auth.build_login_url(prompt="login")
 
 # 2. In your /callback route, verify PKCE & fetch user claims
 result = auth.handle_callback(code, recv_state, state, verifier)
-print(result["user"]["email"])`;
+print(result["user"]["email"])
+
+# 3. In /logout, clear local session first then redirect to IdP Single Logout
+logout_url = auth.build_logout_url(post_logout_redirect_uri="${postLogoutUri}")`;
     case 'nodejs':
       return `// Save wimotek-oauth.ts below into your project
 import { WimotekOAuthClient } from './wimotek-oauth';
@@ -49,7 +61,8 @@ const oauth = new WimotekOAuthClient({
 });
 
 // 1. Redirect user to url & persist state + verifier in HttpOnly session
-const { url, state, verifier } = oauth.createAuthSession();
+//    Pass { prompt: 'login' } to force re-authentication (switch account / disable silent SSO)
+const { url, state, verifier } = oauth.createAuthSession({ prompt: 'login' });
 
 // 2. Inside /callback, exchange authorization code with PKCE verifier
 const { user, tokens } = await oauth.handleCallback({
@@ -57,7 +70,10 @@ const { user, tokens } = await oauth.handleCallback({
   state: recvState,
   expectedState: state,
   verifier,
-});`;
+});
+
+// 3. Inside /logout, clear local session first then redirect to IdP Single Logout
+const logoutUrl = oauth.createLogoutUrl('${postLogoutUri}');`;
     case 'go':
       return `package main
 
@@ -83,12 +99,15 @@ var oauthClient = &wimotekoauth.Client{
 func main() {
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		fmt.Fprint(w, \`<h1>My Go App</h1><a href="/login">Sign in with wimotek/Oauth</a>\`)
+		fmt.Fprint(w, \`<h1>My Go App</h1><p><a href="/login">Sign in</a> · <a href="/login?prompt=login">Switch Account</a> · <a href="/logout">Sign out (SLO)</a></p>\`)
 	})
 
-	// 1. 生成 PKCE (S256) 登录地址，将 state & verifier 存入 HttpOnly Cookie 后跳转
+	// 1. 生成 PKCE (S256) 登录地址（支持 ?prompt=login 强制重新验证），存入 HttpOnly Cookie 后跳转
 	http.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
-		loginURL, state, verifier := oauthClient.BuildLoginURL()
+		w.Header().Set("Cache-Control", "no-store, private")
+		loginURL, state, verifier := oauthClient.BuildLoginURLWithOptions(wimotekoauth.LoginOptions{
+			Prompt: r.URL.Query().Get("prompt"),
+		})
 		http.SetCookie(w, &http.Cookie{Name: "oauth_state", Value: state, Path: "/", HttpOnly: true, MaxAge: 300})
 		http.SetCookie(w, &http.Cookie{Name: "oauth_verifier", Value: verifier, Path: "/", HttpOnly: true, MaxAge: 300})
 		http.Redirect(w, r, loginURL, http.StatusFound)
@@ -96,6 +115,7 @@ func main() {
 
 	// 2. 回调校验 CSRF state + PKCE 并换取用户信息
 	http.HandleFunc("/callback", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store, private")
 		stateCookie, err1 := r.Cookie("oauth_state")
 		verifierCookie, err2 := r.Cookie("oauth_verifier")
 		if err1 != nil || err2 != nil {
@@ -118,6 +138,14 @@ func main() {
 		fmt.Fprintf(w, "Signed in as %v (%v)\\n", res.User["name"], res.User["email"])
 	})
 
+	// 3. 单点登出：清除本地会话后跳转认证中心 /oauth/logout 并通过 post_logout_redirect_uri 回跳
+	http.HandleFunc("/logout", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store, private")
+		http.SetCookie(w, &http.Cookie{Name: "oauth_state", Value: "", Path: "/", MaxAge: -1})
+		http.SetCookie(w, &http.Cookie{Name: "oauth_verifier", Value: "", Path: "/", MaxAge: -1})
+		http.Redirect(w, r, oauthClient.BuildLogoutURL("${postLogoutUri}"), http.StatusFound)
+	})
+
 	log.Println("Listening on http://localhost:4000")
 	log.Fatal(http.ListenAndServe(":4000", nil))
 }`;
@@ -132,11 +160,14 @@ var oauth = new WimotekOAuthClient(
     "${redirectUri}"
 );
 
-// 1. Redirect browser to session.authUrl() & store state/codeVerifier in HttpSession
-var session = oauth.createAuthSession();
+// 1. Redirect browser to session.authUrl() (pass "login" as prompt to force re-authentication)
+var session = oauth.createAuthSession("openid profile email", "login");
 
 // 2. In /callback controller, exchange code + PKCE verifier for userinfo JSON
-String userJson = oauth.exchangeCodeForUserInfo(code, recvState, session.state(), session.codeVerifier());`;
+String userJson = oauth.exchangeCodeForUserInfo(code, recvState, session.state(), session.codeVerifier());
+
+// 3. In /logout controller, clear local session and redirect to IdP Single Logout
+String logoutUrl = oauth.buildLogoutUrl("${postLogoutUri}");`;
     case 'php':
       return `<?php
 // Save WimotekOAuthClient.php below into your project
@@ -149,11 +180,14 @@ $oauth = new WimotekOAuthClient(
     '${redirectUri}'
 );
 
-// 1. Redirect user to $session['url'] & persist state/verifier in $_SESSION
-$session = $oauth->createAuthSession();
+// 1. Redirect user to $session['url'] (pass prompt: 'login' to force re-auth / switch account)
+$session = $oauth->createAuthSession(prompt: 'login');
 
 // 2. In /callback, exchange authorization code with PKCE verifier
-$result = $oauth->handleCallback($_GET['code'], $_GET['state'], $_SESSION['state'], $_SESSION['verifier']);`;
+$result = $oauth->handleCallback($_GET['code'], $_GET['state'], $_SESSION['state'], $_SESSION['verifier']);
+
+// 3. In /logout, destroy local session and redirect to IdP Single Logout
+$logoutUrl = $oauth->buildLogoutUrl('${postLogoutUri}');`;
   }
 }
 
@@ -281,11 +315,11 @@ app.post('/webhooks/oauth-events', express.text({ type: 'application/json' }), (
   const oidcEndpoints = [
     { method: 'GET', path: '/.well-known/openid-configuration', desc: isZh ? 'OIDC 自动发现文档（绝大多数系统只需填此地址）' : 'OIDC Discovery metadata (auto-configures GitLab, Grafana, NextAuth, etc.)' },
     { method: 'GET', path: '/.well-known/jwks.json', desc: isZh ? 'RS256 公钥集（用于离线校验 id_token / access_token 签名）' : 'Public RS256 JSON Web Key Set for offline JWT verification' },
-    { method: 'GET', path: '/oauth/authorize', desc: isZh ? '授权码端点（强制 PKCE S256）' : 'Authorization Code endpoint (enforces PKCE S256)' },
+    { method: 'GET', path: '/oauth/authorize', desc: isZh ? '授权码端点（强制 PKCE S256；支持 prompt=login / max_age=0 强制重新认证）' : 'Authorization Code endpoint (enforces PKCE S256; supports prompt=login & max_age=0)' },
     { method: 'POST', path: '/oauth/token', desc: isZh ? '签发 id_token / access_token / refresh_token' : 'Token exchange, Refresh Token & RFC 8628 Device Code exchange' },
     { method: 'POST', path: '/oauth/device_authorization', desc: isZh ? 'RFC 8628 跨端设备码签发（CLI / TV / 扫码确认）' : 'RFC 8628 Device Authorization Grant for CLI / TV / cross-device QR' },
     { method: 'GET', path: '/oauth/userinfo', desc: isZh ? '凭 Bearer Access Token 获取标准用户声明' : 'Returns verified user claims via Bearer access token' },
-    { method: 'GET', path: '/oauth/logout', desc: isZh ? '统一退出并跳转回业务站' : 'End session and redirect to post_logout_redirect_uri' },
+    { method: 'GET', path: '/oauth/logout', desc: isZh ? '单点登出（清除认证中心会话 Cookie，支持 post_logout_redirect_uri 回跳业务站）' : 'Single Logout (clears IdP session cookies and redirects to post_logout_redirect_uri)' },
   ];
 
   return (
@@ -547,8 +581,8 @@ go run main.go`}
                   </div>
                   <p className="text-slate-600 dark:text-slate-400 leading-relaxed">
                     {isZh
-                      ? '如果尚未推送 Git 仓库或处于内网隔离环境，展开最下方 93 行 client.go 源码，直接保存为项目里的 pkg/wimotekoauth/client.go，把 import 路径改为 "my-go-app/pkg/wimotekoauth" 即可离线运行。'
-                      : 'For private/offline environments or before publishing to Git, expand the 93-line client.go below, save it as pkg/wimotekoauth/client.go, and import "my-go-app/pkg/wimotekoauth".'}
+                      ? `如果尚未推送 Git 仓库或处于内网隔离环境，展开最下方 ${EMBEDDED_SDKS.go.lineCount} 行 client.go 源码，直接保存为项目里的 pkg/wimotekoauth/client.go，把 import 路径改为 "my-go-app/pkg/wimotekoauth" 即可离线运行。`
+                      : `For private/offline environments or before publishing to Git, expand the ${EMBEDDED_SDKS.go.lineCount}-line client.go below, save it as pkg/wimotekoauth/client.go, and import "my-go-app/pkg/wimotekoauth".`}
                   </p>
                   <CollapsibleCodeBlock
                     locale={locale}

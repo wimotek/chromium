@@ -1265,6 +1265,7 @@ export function IdentityDirectoryView({
               <option value="wechat">微信 WeChat</option>
               <option value="apple">Apple</option>
               <option value="github">GitHub</option>
+              <option value="microsoft">Microsoft</option>
             </select>
           </div>
 

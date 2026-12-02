@@ -9,7 +9,7 @@ import secrets
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 
 def _b64url(raw: bytes) -> str:
@@ -23,13 +23,18 @@ class WimotekOAuthClient:
     client_secret: str
     redirect_uri: str
 
-    def build_login_url(self, scope: str = "openid profile email") -> Tuple[str, str, str]:
-        """Returns (authorization_url, state, code_verifier) for session storage."""
+    def build_login_url(
+        self,
+        scope: str = "openid profile email",
+        prompt: Optional[str] = None,
+        max_age: Optional[int] = None,
+    ) -> Tuple[str, str, str]:
+        """Returns (authorization_url, state, code_verifier). Pass prompt='login' to force re-authentication."""
         state = _b64url(secrets.token_bytes(16))
         verifier = _b64url(secrets.token_bytes(32))
         challenge = _b64url(hashlib.sha256(verifier.encode("ascii")).digest())
 
-        params = urllib.parse.urlencode({
+        query: Dict[str, str] = {
             "response_type": "code",
             "client_id": self.client_id,
             "redirect_uri": self.redirect_uri,
@@ -37,8 +42,21 @@ class WimotekOAuthClient:
             "state": state,
             "code_challenge": challenge,
             "code_challenge_method": "S256",
-        })
+        }
+        if prompt:
+            query["prompt"] = prompt
+        if max_age is not None:
+            query["max_age"] = str(max_age)
+        params = urllib.parse.urlencode(query)
         return f"{self.issuer.rstrip('/')}/oauth/authorize?{params}", state, verifier
+
+    def build_logout_url(self, post_logout_redirect_uri: Optional[str] = None) -> str:
+        """Builds the OIDC end_session_endpoint URL to clear the IdP session and redirect back."""
+        base = f"{self.issuer.rstrip('/')}/oauth/logout"
+        if post_logout_redirect_uri and post_logout_redirect_uri.strip():
+            params = urllib.parse.urlencode({"post_logout_redirect_uri": post_logout_redirect_uri.strip()})
+            return f"{base}?{params}"
+        return base
 
     def handle_callback(self, code: str, received_state: str, expected_state: str, verifier: str) -> Dict:
         """Validates CSRF state, exchanges code with PKCE verifier, and fetches OIDC userinfo."""

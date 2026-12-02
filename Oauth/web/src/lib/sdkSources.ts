@@ -23,7 +23,7 @@ import secrets
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 
 def _b64url(raw: bytes) -> str:
@@ -37,13 +37,18 @@ class WimotekOAuthClient:
     client_secret: str
     redirect_uri: str
 
-    def build_login_url(self, scope: str = "openid profile email") -> Tuple[str, str, str]:
-        """Returns (authorization_url, state, code_verifier) for session storage."""
+    def build_login_url(
+        self,
+        scope: str = "openid profile email",
+        prompt: Optional[str] = None,
+        max_age: Optional[int] = None,
+    ) -> Tuple[str, str, str]:
+        """Returns (authorization_url, state, code_verifier). Pass prompt='login' to force re-authentication."""
         state = _b64url(secrets.token_bytes(16))
         verifier = _b64url(secrets.token_bytes(32))
         challenge = _b64url(hashlib.sha256(verifier.encode("ascii")).digest())
 
-        params = urllib.parse.urlencode({
+        query: Dict[str, str] = {
             "response_type": "code",
             "client_id": self.client_id,
             "redirect_uri": self.redirect_uri,
@@ -51,8 +56,21 @@ class WimotekOAuthClient:
             "state": state,
             "code_challenge": challenge,
             "code_challenge_method": "S256",
-        })
+        }
+        if prompt:
+            query["prompt"] = prompt
+        if max_age is not None:
+            query["max_age"] = str(max_age)
+        params = urllib.parse.urlencode(query)
         return f"{self.issuer.rstrip('/')}/oauth/authorize?{params}", state, verifier
+
+    def build_logout_url(self, post_logout_redirect_uri: Optional[str] = None) -> str:
+        """Builds the OIDC end_session_endpoint URL to clear the IdP session and redirect back."""
+        base = f"{self.issuer.rstrip('/')}/oauth/logout"
+        if post_logout_redirect_uri and post_logout_redirect_uri.strip():
+            params = urllib.parse.urlencode({"post_logout_redirect_uri": post_logout_redirect_uri.strip()})
+            return f"{base}?{params}"
+        return base
 
     def handle_callback(self, code: str, received_state: str, expected_state: str, verifier: str) -> Dict:
         """Validates CSRF state, exchanges code with PKCE verifier, and fetches OIDC userinfo."""
@@ -94,6 +112,14 @@ export interface WimotekOAuthConfig {
   redirectUri: string;
 }
 
+export interface AuthSessionOptions {
+  scope?: string;
+  /** Pass 'login' to force re-authentication (disables silent SSO auto-login) or 'none' for silent check */
+  prompt?: 'login' | 'none' | string;
+  /** Pass 0 to force fresh authentication */
+  maxAge?: number;
+}
+
 const b64url = (buf: Buffer) =>
   buf.toString('base64').replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
 
@@ -104,7 +130,10 @@ export class WimotekOAuthClient {
     this.issuer = cfg.issuer.replace(/\\/$/, '');
   }
 
-  createAuthSession(scope = 'openid profile email') {
+  createAuthSession(scopeOrOptions: string | AuthSessionOptions = 'openid profile email') {
+    const opts: AuthSessionOptions =
+      typeof scopeOrOptions === 'string' ? { scope: scopeOrOptions } : scopeOrOptions;
+    const scope = opts.scope || 'openid profile email';
     const state = b64url(crypto.randomBytes(16));
     const verifier = b64url(crypto.randomBytes(32));
     const challenge = b64url(crypto.createHash('sha256').update(verifier).digest());
@@ -117,8 +146,23 @@ export class WimotekOAuthClient {
     url.searchParams.set('state', state);
     url.searchParams.set('code_challenge', challenge);
     url.searchParams.set('code_challenge_method', 'S256');
+    if (opts.prompt) {
+      url.searchParams.set('prompt', opts.prompt);
+    }
+    if (typeof opts.maxAge === 'number') {
+      url.searchParams.set('max_age', String(opts.maxAge));
+    }
 
     return { url: url.toString(), state, verifier };
+  }
+
+  /** Builds the IdP end_session_endpoint URL so logout clears the IdP session and redirects back. */
+  createLogoutUrl(postLogoutRedirectUri?: string): string {
+    const url = new URL(\`\${this.issuer}/oauth/logout\`);
+    if (postLogoutRedirectUri && postLogoutRedirectUri.trim()) {
+      url.searchParams.set('post_logout_redirect_uri', postLogoutRedirectUri.trim());
+    }
+    return url.toString();
   }
 
   async handleCallback(params: {
@@ -177,6 +221,12 @@ type Client struct {
 	RedirectURI  string
 }
 
+type LoginOptions struct {
+	Scope  string // Defaults to "openid profile email"
+	Prompt string // Optional: "login" forces re-authentication (prevents silent SSO), "none" checks silently
+	MaxAge string // Optional: "0" forces fresh authentication
+}
+
 type AuthResult struct {
 	AccessToken string         \`json:"access_token"\`
 	IDToken     string         \`json:"id_token"\`
@@ -190,21 +240,47 @@ func randomURLSafe(n int) string {
 }
 
 func (c *Client) BuildLoginURL() (authURL, state, verifier string) {
+	return c.BuildLoginURLWithOptions(LoginOptions{})
+}
+
+func (c *Client) BuildLoginURLWithOptions(opts LoginOptions) (authURL, state, verifier string) {
 	state = randomURLSafe(16)
 	verifier = randomURLSafe(32)
 	sum := sha256.Sum256([]byte(verifier))
 	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
 
+	scope := strings.TrimSpace(opts.Scope)
+	if scope == "" {
+		scope = "openid profile email"
+	}
+
 	q := url.Values{
 		"response_type":         {"code"},
 		"client_id":             {c.ClientID},
 		"redirect_uri":          {c.RedirectURI},
-		"scope":                 {"openid profile email"},
+		"scope":                 {scope},
 		"state":                 {state},
 		"code_challenge":        {challenge},
 		"code_challenge_method": {"S256"},
 	}
+	if prompt := strings.TrimSpace(opts.Prompt); prompt != "" {
+		q.Set("prompt", prompt)
+	}
+	if maxAge := strings.TrimSpace(opts.MaxAge); maxAge != "" {
+		q.Set("max_age", maxAge)
+	}
 	return strings.TrimRight(c.Issuer, "/") + "/oauth/authorize?" + q.Encode(), state, verifier
+}
+
+// BuildLogoutURL builds the OIDC end_session_endpoint URL so logging out of your app
+// also clears the IdP browser session cookie and redirects back to postLogoutRedirectURI.
+func (c *Client) BuildLogoutURL(postLogoutRedirectURI string) string {
+	base := strings.TrimRight(c.Issuer, "/") + "/oauth/logout"
+	if target := strings.TrimSpace(postLogoutRedirectURI); target != "" {
+		q := url.Values{"post_logout_redirect_uri": {target}}
+		return base + "?" + q.Encode()
+	}
+	return base
 }
 
 func (c *Client) HandleCallback(ctx context.Context, code, state, expectedState, verifier string) (*AuthResult, error) {
@@ -274,19 +350,37 @@ public class WimotekOAuthClient {
     }
 
     public AuthSession createAuthSession() throws Exception {
+        return createAuthSession("openid profile email", null);
+    }
+
+    /** Pass prompt="login" to force re-authentication (disables silent SSO auto-login). */
+    public AuthSession createAuthSession(String scope, String prompt) throws Exception {
         String state = randomUrlSafe(16);
         String verifier = randomUrlSafe(32);
         byte[] digest = MessageDigest.getInstance("SHA-256").digest(verifier.getBytes(StandardCharsets.US_ASCII));
         String challenge = Base64.getUrlEncoder().withoutPadding().encodeToString(digest);
+        String resolvedScope = (scope == null || scope.isBlank()) ? "openid profile email" : scope;
 
         String url = issuer + "/oauth/authorize?response_type=code"
                 + "&client_id=" + enc(clientId)
                 + "&redirect_uri=" + enc(redirectUri)
-                + "&scope=" + enc("openid profile email")
+                + "&scope=" + enc(resolvedScope)
                 + "&state=" + enc(state)
                 + "&code_challenge=" + enc(challenge)
                 + "&code_challenge_method=S256";
+        if (prompt != null && !prompt.isBlank()) {
+            url += "&prompt=" + enc(prompt.trim());
+        }
         return new AuthSession(url, state, verifier);
+    }
+
+    /** Builds the OIDC end_session_endpoint URL so logout clears the IdP session and redirects back. */
+    public String buildLogoutUrl(String postLogoutRedirectUri) {
+        String base = issuer + "/oauth/logout";
+        if (postLogoutRedirectUri != null && !postLogoutRedirectUri.isBlank()) {
+            return base + "?post_logout_redirect_uri=" + enc(postLogoutRedirectUri.trim());
+        }
+        return base;
     }
 
     public String exchangeCodeForUserInfo(String code, String state, String expectedState, String verifier) throws Exception {
@@ -333,13 +427,17 @@ final class WimotekOAuthClient
         private readonly string $redirectUri,
     ) {}
 
-    public function createAuthSession(string $scope = 'openid profile email'): array
-    {
+    /** Pass $prompt = 'login' to force re-authentication and bypass silent SSO. */
+    public function createAuthSession(
+        string $scope = 'openid profile email',
+        ?string $prompt = null,
+        ?int $maxAge = null,
+    ): array {
         $state = $this->b64url(random_bytes(16));
         $verifier = $this->b64url(random_bytes(32));
         $challenge = $this->b64url(hash('sha256', $verifier, true));
 
-        $query = http_build_query([
+        $params = [
             'response_type' => 'code',
             'client_id' => $this->clientId,
             'redirect_uri' => $this->redirectUri,
@@ -347,13 +445,30 @@ final class WimotekOAuthClient
             'state' => $state,
             'code_challenge' => $challenge,
             'code_challenge_method' => 'S256',
-        ]);
+        ];
+        if ($prompt !== null && trim($prompt) !== '') {
+            $params['prompt'] = trim($prompt);
+        }
+        if ($maxAge !== null) {
+            $params['max_age'] = (string) $maxAge;
+        }
+        $query = http_build_query($params);
 
         return [
             'url' => rtrim($this->issuer, '/') . '/oauth/authorize?' . $query,
             'state' => $state,
             'verifier' => $verifier,
         ];
+    }
+
+    /** Builds the OIDC end_session_endpoint URL so logout clears the IdP session and redirects back. */
+    public function buildLogoutUrl(?string $postLogoutRedirectUri = null): string
+    {
+        $base = rtrim($this->issuer, '/') . '/oauth/logout';
+        if ($postLogoutRedirectUri !== null && trim($postLogoutRedirectUri) !== '') {
+            return $base . '?' . http_build_query(['post_logout_redirect_uri' => trim($postLogoutRedirectUri)]);
+        }
+        return $base;
     }
 
     public function handleCallback(string $code, string $state, string $expectedState, string $verifier): array
@@ -402,8 +517,8 @@ export const EMBEDDED_SDKS: Record<SdkLang, EmbeddedSdkSpec> = {
     fileName: 'wimotek_oauth.py',
     path: 'Oauth/sdk/python/wimotek_oauth.py',
     dropInPath: 'wimotek_oauth.py',
-    packageHintEn: 'Drop-in single file (Python 3.9+ stdlib only, zero pip packages). Save the file below as wimotek_oauth.py in your project.',
-    packageHintZh: '零第三方依赖单文件封装（仅用 Python 3.9+ 标准库）。将下方源码保存为 wimotek_oauth.py 即可直接 import。',
+    packageHintEn: 'Drop-in single file (Python 3.9+ stdlib only, zero pip packages). Supports PKCE S256, prompt=login, and post_logout_redirect_uri.',
+    packageHintZh: '零第三方依赖单文件封装（仅用 Python 3.9+ 标准库）。原生支持 PKCE S256、prompt=login 强制重登与 post_logout_redirect_uri 单点登出。',
     source: PYTHON_SDK_SOURCE,
     lineCount: countLines(PYTHON_SDK_SOURCE),
   },
@@ -413,8 +528,8 @@ export const EMBEDDED_SDKS: Record<SdkLang, EmbeddedSdkSpec> = {
     fileName: 'wimotek-oauth.ts',
     path: 'Oauth/sdk/nodejs/wimotek-oauth.ts',
     dropInPath: './wimotek-oauth.ts',
-    packageHintEn: 'Drop-in single file (Node.js 18+ built-in crypto & fetch, zero npm dependencies). Save below as wimotek-oauth.ts.',
-    packageHintZh: '零 npm 依赖单文件封装（仅用 Node.js 18+ 原生 crypto 与 fetch）。将下方源码保存为 wimotek-oauth.ts 即可导入。',
+    packageHintEn: 'Drop-in single file (Node.js 18+ built-in crypto & fetch, zero npm dependencies). Supports PKCE S256, prompt=login, and post_logout_redirect_uri.',
+    packageHintZh: '零 npm 依赖单文件封装（仅用 Node.js 18+ 原生 crypto 与 fetch）。原生支持 PKCE S256、prompt=login 强制重登与 post_logout_redirect_uri 单点登出。',
     source: NODEJS_SDK_SOURCE,
     lineCount: countLines(NODEJS_SDK_SOURCE),
   },
@@ -424,8 +539,8 @@ export const EMBEDDED_SDKS: Record<SdkLang, EmbeddedSdkSpec> = {
     fileName: 'client.go',
     path: 'Oauth/sdk/go/client.go',
     dropInPath: 'pkg/wimotekoauth/client.go',
-    packageHintEn: 'Supports Go Module auto-download (`go get github.com/wimotek/oauth/sdk/go@latest` via standalone Oauth/sdk/go/go.mod with zero server dependencies) OR zero-dependency offline single-file copy into `pkg/wimotekoauth/client.go`. Full beginner tutorial: Oauth/docs/GO_SDK_GUIDE.md.',
-    packageHintZh: '支持 Go Module 自动下载（已独立提供零依赖 Oauth/sdk/go/go.mod，执行 go get github.com/wimotek/oauth/sdk/go@latest 即可自动拉取，不会拖入后端数据库依赖）；无公网/内网环境也可展开下方 93 行源码直接复制为 pkg/wimotekoauth/client.go。完整小白教程见 Oauth/docs/GO_SDK_GUIDE.md。',
+    packageHintEn: 'Supports Go Module auto-download (`go get github.com/wimotek/oauth/sdk/go@latest`) OR zero-dependency single-file copy. Built-in PKCE S256, prompt=login, and BuildLogoutURL (post_logout_redirect_uri).',
+    packageHintZh: '支持 Go Module 自动下载（go get github.com/wimotek/oauth/sdk/go@latest）或离线单文件拷贝。内置 PKCE S256、prompt=login 强制重登与 BuildLogoutURL（post_logout_redirect_uri 单点登出）。',
     source: GO_SDK_SOURCE,
     lineCount: countLines(GO_SDK_SOURCE),
   },
@@ -435,8 +550,8 @@ export const EMBEDDED_SDKS: Record<SdkLang, EmbeddedSdkSpec> = {
     fileName: 'WimotekOAuthClient.java',
     path: 'Oauth/sdk/java/WimotekOAuthClient.java',
     dropInPath: 'src/main/java/com/wimotek/oauth/WimotekOAuthClient.java',
-    packageHintEn: 'Drop-in single class (Java 17+ java.net.http only, zero Maven/Gradle dependencies). Place under com/wimotek/oauth/.',
-    packageHintZh: '零外部依赖单文件封装（仅用 Java 17+ 标准库 java.net.http）。将下方源码放入 com/wimotek/oauth/WimotekOAuthClient.java 即可。',
+    packageHintEn: 'Drop-in single class (Java 17+ java.net.http only, zero Maven/Gradle dependencies). Supports PKCE S256, prompt=login, and buildLogoutUrl.',
+    packageHintZh: '零外部依赖单文件封装（仅用 Java 17+ 标准库 java.net.http）。原生支持 PKCE S256、prompt=login 强制重登与 buildLogoutUrl 单点登出。',
     source: JAVA_SDK_SOURCE,
     lineCount: countLines(JAVA_SDK_SOURCE),
   },
@@ -446,8 +561,8 @@ export const EMBEDDED_SDKS: Record<SdkLang, EmbeddedSdkSpec> = {
     fileName: 'WimotekOAuthClient.php',
     path: 'Oauth/sdk/php/WimotekOAuthClient.php',
     dropInPath: 'WimotekOAuthClient.php',
-    packageHintEn: 'Drop-in single file (PHP 8.1+ stdlib only, zero Composer packages). Save below as WimotekOAuthClient.php and require_once it.',
-    packageHintZh: '零 Composer 依赖单文件封装（PHP 8.1+ 标准库）。将下方源码保存为 WimotekOAuthClient.php 并 require_once 即可调用。',
+    packageHintEn: 'Drop-in single file (PHP 8.1+ stdlib only, zero Composer packages). Supports PKCE S256, prompt=login, and buildLogoutUrl.',
+    packageHintZh: '零 Composer 依赖单文件封装（PHP 8.1+ 标准库）。原生支持 PKCE S256、prompt=login 强制重登与 buildLogoutUrl 单点登出。',
     source: PHP_SDK_SOURCE,
     lineCount: countLines(PHP_SDK_SOURCE),
   },

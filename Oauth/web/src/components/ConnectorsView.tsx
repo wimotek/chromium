@@ -1339,6 +1339,27 @@ export function ConnectorsView({
                   </div>
                 )}
 
+                {selected.provider === 'microsoft' && (
+                  <div>
+                    <label htmlFor="ms-tenant" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                      {isZh ? 'Microsoft Entra 租户 ID (Tenant ID)' : 'Microsoft Entra Tenant ID'}
+                    </label>
+                    <input
+                      id="ms-tenant"
+                      type="text"
+                      value={draftExtra.tenant_id || 'common'}
+                      onChange={(e) => setDraftExtra((prev) => ({ ...prev, tenant_id: e.target.value }))}
+                      placeholder="common / organizations / consumers / <directory-tenant-guid>"
+                      className="w-full min-h-[40px] px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                    />
+                    <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                      {isZh
+                        ? '多租户与个人微软账号填 common，仅限企业工作账号填 organizations，或填写指定目录 GUID。'
+                        : 'Use "common" for both work and personal Microsoft accounts, "organizations" for work accounts only, or a specific Directory (tenant) GUID.'}
+                    </p>
+                  </div>
+                )}
+
                 {/* Validation & Authorize URL Preview Drawer */}
                 {showAuthPreview && (
                   <div className="p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 space-y-2.5 text-xs">

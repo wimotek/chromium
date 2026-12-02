@@ -146,7 +146,7 @@ export interface UserAuthMethods {
   social: boolean;
 }
 
-export type SocialProviderId = 'apple' | 'google' | 'wechat' | 'github' | 'custom_oidc';
+export type SocialProviderId = 'apple' | 'google' | 'wechat' | 'github' | 'microsoft' | 'custom_oidc';
 export type IdentityProviderType = SocialProviderId | 'passkey' | 'email_otp' | 'device_flow';
 
 export interface SocialConnector {

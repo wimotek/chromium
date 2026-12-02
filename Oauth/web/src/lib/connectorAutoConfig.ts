@@ -368,6 +368,51 @@ export function getConnectorSetupGuide(
             ],
       };
 
+    case 'microsoft':
+      return {
+        consoleName: isZh ? 'Microsoft Entra ID（Azure 门户）' : 'Microsoft Entra ID (Azure Portal)',
+        consoleUrl: 'https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade',
+        defaultScopes: 'openid profile email User.Read',
+        acceptFileTypes: '.json,.env,.txt',
+        uploadHint: isZh
+          ? '支持粘贴 JSON 或 .env（MICROSOFT_CLIENT_ID / MICROSOFT_CLIENT_SECRET / MICROSOFT_TENANT_ID）自动填入。'
+          : 'Paste JSON or .env lines (MICROSOFT_CLIENT_ID / MICROSOFT_CLIENT_SECRET / MICROSOFT_TENANT_ID) to auto-fill.',
+        callbackInfo,
+        steps: isZh
+          ? [
+              {
+                title: '在 Azure / Entra ID 中注册应用',
+                detail: '前往「应用注册 -> 新注册」，根据需要选择单租户、多租户或同时支持个人微软账号（对应 Tenant ID 填 common）。',
+              },
+              {
+                title: '配置 Web 重定向 URI（Callback URI）',
+                detail: '在「身份验证 -> 添加平台 -> Web」中填入下方的回调地址并保存。',
+                copyLabel: 'Redirect URI',
+                copyValue: callbackInfo.callbackUri,
+              },
+              {
+                title: '创建客户端密码并复制应用程序 (客户端) ID',
+                detail: '在「证书和密码 -> 新客户端密码」中新建密钥，将“值(Value)”填入 Client Secret（不要填 Secret ID）。',
+              },
+            ]
+          : [
+              {
+                title: 'Register an App in Microsoft Entra ID',
+                detail: 'Go to App registrations -> New registration. Choose account types (use Tenant ID "common" for both work and personal accounts).',
+              },
+              {
+                title: 'Add Web Redirect URI (Callback URI)',
+                detail: 'Under Authentication -> Add a platform -> Web, register the callback URI below.',
+                copyLabel: 'Redirect URI',
+                copyValue: callbackInfo.callbackUri,
+              },
+              {
+                title: 'Create Client Secret & Copy Application (Client) ID',
+                detail: 'Under Certificates & secrets -> New client secret, copy the secret Value (not Secret ID) into Client Secret.',
+              },
+            ],
+      };
+
     case 'custom_oidc':
     default:
       return {
@@ -759,6 +804,17 @@ export function validateAndBuildAuthPreview(params: {
       mode === 'mp'
         ? `https://open.weixin.qq.com/connect/oauth2/authorize?${q.toString()}#wechat_redirect`
         : `https://open.weixin.qq.com/connect/qrconnect?${q.toString()}#wechat_redirect`;
+  } else if (provider === 'microsoft') {
+    const tenant = (extra.tenant_id || 'common').trim() || 'common';
+    const q = new URLSearchParams({
+      client_id: trimmedCid || '<CLIENT_ID>',
+      redirect_uri: callbackUri,
+      response_type: 'code',
+      response_mode: 'query',
+      scope: extra.scope || 'openid profile email User.Read',
+      state: sampleState,
+    });
+    authUrlPreview = `https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/authorize?${q.toString()}`;
   } else {
     const authEp = (extra.authorization_endpoint || '').trim();
     const discovery = (extra.discovery_url || '').trim();
