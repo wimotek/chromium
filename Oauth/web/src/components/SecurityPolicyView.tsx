@@ -2,14 +2,13 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ShieldCheck,
   QrCode,
-  CheckCircle2,
-  AlertCircle,
   Lock,
   Activity,
   Bot,
 } from 'lucide-react';
 import type { AuthPolicyConfig, CaptchaProvider, Locale } from '../types';
 import { TRANSLATIONS } from '../lib/i18n';
+import { toast } from '../lib/toast';
 import { TotpEnrollModal, type TotpEnrollDraft } from './QrCodeSvg';
 import { AdminApiTokensSection } from './AdminApiTokensSection';
 
@@ -33,7 +32,6 @@ export function SecurityPolicyView({
   const draftRef = useRef<AuthPolicyConfig>(policy);
   const pendingSavesRef = useRef(0);
   const [saving, setSaving] = useState(false);
-  const [savedOk, setSavedOk] = useState(false);
 
   useEffect(() => {
     if (pendingSavesRef.current === 0) {
@@ -42,19 +40,23 @@ export function SecurityPolicyView({
     }
   }, [policy]);
 
+  const isZh = locale === 'zh-CN' || locale === 'zh-TW';
+
   async function handleToggleSwitch(key: keyof AuthPolicyConfig, nextValue: boolean) {
     const nextPolicy: AuthPolicyConfig = { ...draftRef.current, [key]: nextValue };
     draftRef.current = nextPolicy;
     setDraft(nextPolicy);
     pendingSavesRef.current += 1;
     setSaving(true);
-    setSavedOk(false);
     try {
       await onSavePolicy(nextPolicy);
       if (pendingSavesRef.current === 1) {
-        setSavedOk(true);
-        window.setTimeout(() => setSavedOk(false), 1800);
+        toast.success(
+          isZh ? '认证策略已保存并实时生效于托管登录页。' : 'Authentication policy saved and applied live.'
+        );
       }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : isZh ? '保存安全策略失败' : 'Failed to save security policy');
     } finally {
       pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
       if (pendingSavesRef.current === 0) {
@@ -63,31 +65,20 @@ export function SecurityPolicyView({
     }
   }
 
-  const isZh = locale === 'zh-CN' || locale === 'zh-TW';
-
   // Live TOTP 2FA Modal Enrollment State
   const [totpEnroll, setTotpEnroll] = useState<TotpEnrollDraft | null>(null);
   const [totpBusy, setTotpBusy] = useState(false);
   const [totpError, setTotpError] = useState<string | null>(null);
   const [totpVerifiedCodes, setTotpVerifiedCodes] = useState<string[] | null>(null);
-  const [totpVerifyMsg, setTotpVerifyMsg] = useState<{ ok: boolean; text: string } | null>(null);
-
-  // Live Risk Control Backoff Probe State
-  const [riskProbe, setRiskProbe] = useState<{
-    attempts: number;
-    backoffSec: number;
-    locked: boolean;
-    cacheBackend: string;
-  } | null>(null);
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
     setSaving(true);
-    setSavedOk(false);
     try {
       await onSavePolicy(draft);
-      setSavedOk(true);
-      setTimeout(() => setSavedOk(false), 2000);
+      toast.success(isZh ? '安全策略与风控参数已保存生效。' : 'Security policy saved and applied.');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : isZh ? '保存安全策略失败' : 'Failed to save security policy');
     } finally {
       setSaving(false);
     }
@@ -103,13 +94,11 @@ export function SecurityPolicyView({
 
   async function handleStartTotpEnroll() {
     if (!draft.enableTotp2fa) {
-      setTotpVerifyMsg({
-        ok: false,
-        text: isZh ? '管理员已在上方策略中全局禁用 TOTP 2FA。' : 'TOTP 2FA is disabled in Security Policy above.',
-      });
+      toast.warning(
+        isZh ? '管理员已在上方策略中全局禁用 TOTP 2FA。' : 'TOTP 2FA is disabled in Security Policy above.'
+      );
       return;
     }
-    setTotpVerifyMsg(null);
     setTotpError(null);
     setTotpVerifiedCodes(null);
     setTotpBusy(true);
@@ -121,7 +110,7 @@ export function SecurityPolicyView({
       });
       const data = await res.json();
       if (!res.ok) {
-        setTotpVerifyMsg({ ok: false, text: data.message || 'Failed to start TOTP enrollment.' });
+        toast.error(data.message || 'Failed to start TOTP enrollment.');
         return;
       }
       setTotpEnroll({
@@ -130,6 +119,8 @@ export function SecurityPolicyView({
         otpauthUri: data.otpauthUri,
         recoveryCodes: Array.isArray(data.recoveryCodes) ? data.recoveryCodes : [],
       });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to start TOTP enrollment.');
     } finally {
       setTotpBusy(false);
     }
@@ -151,21 +142,38 @@ export function SecurityPolicyView({
         return;
       }
       setTotpVerifiedCodes(totpEnroll?.recoveryCodes || []);
-      setTotpVerifyMsg({ ok: true, text: isZh ? 'TOTP 动态验证器已绑定生效。' : data.message || 'TOTP 2FA enabled.' });
+      toast.success(isZh ? 'TOTP 动态验证器已绑定生效。' : data.message || 'TOTP 2FA enabled.');
     } finally {
       setTotpBusy(false);
     }
   }
 
   async function handleSimulateBruteForce() {
-    const res = await fetch('/api/security/risk/test-bruteforce', {
-      method: 'POST',
-      credentials: 'include',
-      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ email: 'bruteforce-probe@acme-corp.com' }),
-    });
-    if (res.ok) {
-      setRiskProbe(await res.json());
+    try {
+      const res = await fetch('/api/security/risk/test-bruteforce', {
+        method: 'POST',
+        credentials: 'include',
+        headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ email: 'bruteforce-probe@acme-corp.com' }),
+      });
+      if (!res.ok) {
+        toast.error(isZh ? '模拟风控探测失败。' : 'Risk control probe failed.');
+        return;
+      }
+      const probe = (await res.json()) as {
+        attempts: number;
+        backoffSec: number;
+        locked: boolean;
+        cacheBackend: string;
+      };
+      const summary = `Attempts: ${probe.attempts} · Backoff: ${probe.backoffSec}s · ${probe.locked ? 'LOCKED' : 'Open'} (${probe.cacheBackend})`;
+      if (probe.locked) {
+        toast.warning(summary);
+      } else {
+        toast.info(summary);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Risk control probe failed.');
     }
   }
 
@@ -234,17 +242,8 @@ export function SecurityPolicyView({
                 Authentication Methods &amp; Rollout Priority
               </h2>
             </div>
-            <span className="text-xs text-slate-500 flex items-center gap-1.5">
-              {savedOk ? (
-                <span className="text-emerald-600 dark:text-emerald-400 inline-flex items-center gap-1 font-medium">
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  {locale === 'zh-CN' || locale === 'zh-TW' ? '已实时生效' : 'Applied live'}
-                </span>
-              ) : (
-                <span>
-                  {locale === 'zh-CN' || locale === 'zh-TW' ? '开关切换即时生效于托管登录页' : 'Immediate effect on Hosted Login'}
-                </span>
-              )}
+            <span className="text-xs text-slate-500">
+              {isZh ? '开关切换即时生效于托管登录页' : 'Immediate effect on Hosted Login'}
             </span>
           </div>
 
@@ -352,36 +351,22 @@ export function SecurityPolicyView({
           </div>
 
           <div className="pt-4 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-4 flex-wrap">
-            <div className="flex items-center gap-3">
-              <button
-                type="button"
-                onClick={handleSimulateBruteForce}
-                className="px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium flex items-center gap-1.5"
-              >
-                <Activity className="w-3.5 h-3.5" />
-                <span>Simulate Failed Login Attempt</span>
-              </button>
-              {riskProbe && (
-                <span className="text-xs font-mono text-slate-600 dark:text-slate-300">
-                  Attempts: {riskProbe.attempts} · Backoff: {riskProbe.backoffSec}s · {riskProbe.locked ? 'LOCKED' : 'Open'} ({riskProbe.cacheBackend})
-                </span>
-              )}
-            </div>
+            <button
+              type="button"
+              onClick={() => void handleSimulateBruteForce()}
+              className="px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium flex items-center gap-1.5"
+            >
+              <Activity className="w-3.5 h-3.5" />
+              <span>Simulate Failed Login Attempt</span>
+            </button>
 
-            <div className="flex items-center gap-3">
-              {savedOk && (
-                <span className="text-xs text-emerald-700 dark:text-emerald-400 flex items-center gap-1">
-                  <CheckCircle2 className="w-4 h-4" /> Policy applied
-                </span>
-              )}
-              <button
-                type="submit"
-                disabled={saving}
-                className="min-h-[38px] px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium transition-colors"
-              >
-                {saving ? '...' : 'Save Policy & Apply'}
-              </button>
-            </div>
+            <button
+              type="submit"
+              disabled={saving}
+              className="min-h-[38px] px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium transition-colors"
+            >
+              {saving ? '...' : 'Save Policy & Apply'}
+            </button>
           </div>
         </section>
       </form>
@@ -418,19 +403,6 @@ export function SecurityPolicyView({
             <span>{isZh ? '扫码添加 TOTP 验证器' : 'Add Authenticator App (QR)'}</span>
           </button>
         </div>
-
-        {totpVerifyMsg && (
-          <div
-            className={`flex items-center gap-2 text-xs rounded-lg px-3.5 py-2.5 border ${
-              totpVerifyMsg.ok
-                ? 'text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900/50'
-                : 'text-red-700 dark:text-red-400 bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-900/50'
-            }`}
-          >
-            {totpVerifyMsg.ok ? <CheckCircle2 className="w-4 h-4 shrink-0" /> : <AlertCircle className="w-4 h-4 shrink-0" />}
-            <span>{totpVerifyMsg.text}</span>
-          </div>
-        )}
       </section>
 
       {/* Admin API Tokens ($WIMOTEK_ADMIN_TOKEN) & MCP Server */}

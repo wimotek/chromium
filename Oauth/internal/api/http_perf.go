@@ -214,9 +214,9 @@ func (c *staticAssetCache) serve(w http.ResponseWriter, r *http.Request, cleanPa
 func (s *appServer) buildPublicBootPayload(r *http.Request) map[string]any {
 	clientID := strings.TrimSpace(r.URL.Query().Get("client_id"))
 	authReqID := strings.TrimSpace(r.URL.Query().Get("auth_req"))
-	hasSession := false
+	hasCookie := false
 	if c, err := r.Cookie(adminSessionCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
-		hasSession = true
+		hasCookie = true
 	}
 
 	s.mu.Lock()
@@ -244,13 +244,27 @@ func (s *appServer) buildPublicBootPayload(r *http.Request) map[string]any {
 	if clientID != "" {
 		for _, a := range s.apps {
 			if a.ClientID == clientID || a.ID == clientID {
-				if a.LoginTheme != nil {
-					theme = normalizeLoginTheme(*a.LoginTheme, a.Name)
-				} else {
-					theme = defaultLoginTheme(a.Name)
-				}
+				theme = s.effectivePublicThemeLocked(a)
 				break
 			}
+		}
+	}
+
+	var initialUser *authUser
+	var initialQuota *appQuotaStatus
+	hasSession := false
+	if hasCookie {
+		if u, found, active := s.resolveConsoleActorLocked(r); found && active && (u.Role == "super_admin" || u.Role == "developer") {
+			uCopy := u
+			initialUser = &uCopy
+			if u.Quota != nil {
+				qCopy := *u.Quota
+				initialQuota = &qCopy
+			} else {
+				q := s.resolveActorQuotaLocked(u)
+				initialQuota = &q
+			}
+			hasSession = true
 		}
 	}
 
@@ -261,6 +275,10 @@ func (s *appServer) buildPublicBootPayload(r *http.Request) map[string]any {
 		"cacheStats": s.cacheStatsLocked(),
 		"theme":      theme,
 		"hasSession": hasSession,
+	}
+	if initialUser != nil {
+		payload["initialUser"] = initialUser
+		payload["initialQuota"] = initialQuota
 	}
 	if oauthReqMeta != nil {
 		payload["oauthRequest"] = oauthReqMeta

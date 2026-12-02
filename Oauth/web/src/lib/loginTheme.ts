@@ -17,6 +17,7 @@ export const DEFAULT_LOGIN_THEME: LoginThemeConfig = {
   socialLayout: 'stack',
   footerText: 'wimotek/Oauth',
   customCss: '',
+  cleanCardMode: false,
 };
 
 export interface LoginThemePreset {
@@ -115,7 +116,7 @@ export function isValidHexColor(value: unknown): value is string {
 export function isSafeAssetUrl(value: unknown): boolean {
   if (typeof value !== 'string') return false;
   const trimmed = value.trim();
-  if (!trimmed) return true;
+  if (!trimmed) return true; // empty = use default BrandMark
   if (trimmed.startsWith('/') && !trimmed.startsWith('//')) return true;
   try {
     const parsed = new URL(trimmed);
@@ -125,6 +126,10 @@ export function isSafeAssetUrl(value: unknown): boolean {
   }
 }
 
+/**
+ * Sanitizes scoped custom CSS so admins or AI assistants can fine-tune login styles
+ * without introducing script execution, remote CSS imports, or tag-breakout injections.
+ */
 export function sanitizeCustomCss(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   const stripped = raw
@@ -163,6 +168,7 @@ export function normalizeLoginTheme(input?: Partial<LoginThemeConfig> | null): L
     socialLayout: src.socialLayout === 'grid' ? 'grid' : 'stack',
     footerText: typeof src.footerText === 'string' ? src.footerText.trim().slice(0, 80) : DEFAULT_LOGIN_THEME.footerText,
     customCss: sanitizeCustomCss(src.customCss),
+    cleanCardMode: Boolean(src.cleanCardMode),
   };
 }
 
@@ -190,7 +196,7 @@ export function getFontFamilyClass(font: LoginThemeFont): string {
   }
 }
 
-export type AiLoginEntryMode = 'direct_redirect' | 'button_trigger';
+export type AiLoginEntryMode = 'button_trigger';
 
 function isLocalHostname(hostname: string): boolean {
   const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
@@ -232,9 +238,11 @@ export function resolveEffectiveIssuerUrl(issuerUrl?: string, browserOrigin?: st
     const parsedIssuer = new URL(rawIssuer);
     const parsedBrowser = new URL(fallbackOrigin);
     if (parsedBrowser.protocol === 'https:') {
+      // If backend still reports localhost while browser is already on a public HTTPS domain, prefer browser origin.
       if (isLocalHostname(parsedIssuer.hostname) && !isLocalHostname(parsedBrowser.hostname)) {
         return fallbackOrigin;
       }
+      // If backend reports http://<same-host> (typical HTTP reverse proxy), upgrade to browser's https:// origin.
       if (
         parsedIssuer.protocol === 'http:' &&
         parsedIssuer.hostname.toLowerCase() === parsedBrowser.hostname.toLowerCase()
@@ -472,20 +480,14 @@ export function buildAiIntegrationPrompt(opts: {
 }): string {
   const issuer = resolveEffectiveIssuerUrl(opts.issuerUrl);
   const isZh = opts.locale === 'zh-CN' || opts.locale === 'zh-TW';
-  const entryMode: AiLoginEntryMode = opts.loginEntryMode || 'direct_redirect';
 
   if (isZh) {
-    const defaultModeLabel =
-      entryMode === 'direct_redirect'
-        ? '方式 A · 直接跳转统一登录页（`direct_redirect`）'
-        : '方式 B · 在原本地登录页增加统一登录入口（`local_button`）';
-
     return `# 任务 2：为当前项目完整集成 wimotek/Oauth 统一登录（OIDC 1.0 + PKCE S256）
 
-你是一名资深全栈安全工程师。请先识别当前项目的技术栈（Next.js / React / Vue / Express / Go / Python / Java / PHP 等），再严格按以下规范落地 **wimotek/Oauth** 统一身份认证、后台配置、入口模式切换以及新用户绑定/注册与解绑功能。
+你是一名资深全栈安全工程师。请先识别当前项目的技术栈（Next.js / React / Vue / Express / Go / Python / Java / PHP 等），再严格按以下规范落地 **wimotek/Oauth** 统一身份认证、后台配置、本地登录页统一认证入口以及新用户绑定/注册与解绑功能。
 
-## 1. 业务系统后台需配置的参数（仅需 5 项，其余全部自动获取）
-请在业务系统后台「认证设置 / OAuth 配置」与 \`.env.example\` 中**只暴露以下 5 个配置项**，不要让管理员手动填写其他 OIDC 端点：
+## 1. 业务系统后台需配置的参数（仅需 4 项，其余全部自动获取）
+请在业务系统后台「认证设置 / OAuth 配置」与 \`.env.example\` 中**只暴露以下 4 个配置项**，不要让管理员手动填写其他 OIDC 端点：
 
 | # | 环境变量 / 后台配置项 | 当前参考值 | 说明 |
 | :- | :--- | :--- | :--- |
@@ -493,23 +495,14 @@ export function buildAiIntegrationPrompt(opts: {
 | 2 | \`OAUTH_CLIENT_ID\`（应用 ID） | \`${opts.clientId}\` | 当前业务站对应的 Client ID（决定托管登录页主题） |
 | 3 | \`OAUTH_CLIENT_SECRET\`（应用密钥） | 后台密文或环境变量读取 | **严禁硬编码到代码仓库或暴露给前端浏览器** |
 | 4 | \`OAUTH_REDIRECT_URI\`（回调地址） | \`${opts.redirectUri}\` | 默认按当前站点域名拼接 \`/auth/callback\`，支持后台修改 |
-| 5 | \`OAUTH_LOGIN_MODE\`（登录入口方式） | \`${entryMode === 'direct_redirect' ? 'direct_redirect' : 'local_button'}\` | 业务后台创建切换设置：**方式 A（直接跳转）** / **方式 B（原本地登录页加入口）** |
 
 > **自动发现规则（必须实现）**：
 > 后端根据 \`OAUTH_ISSUER\` 自动请求 \`\${OAUTH_ISSUER}/.well-known/openid-configuration\`（例如 \`${issuer}/.well-known/openid-configuration\`）并缓存（如 1 小时），自动获取 \`authorization_endpoint\`、\`token_endpoint\`、\`userinfo_endpoint\`、\`jwks_uri\`、\`end_session_endpoint\`；RS256 验签公钥从 \`jwks_uri\` 自动拉取并按 \`kid\` 缓存；\`scope\` 默认 \`openid profile email\`、\`code_challenge_method=S256\`，均无需人工配置。
 
-## 2. 为被集成网站后台创建两种登录入口方式（方式 A / 方式 B 切换设置）
-请在被集成的业务系统后台「认证设置」中**创建「登录入口方式」切换设置**（初始默认可设为 **${defaultModeLabel}**，由业务站管理员在后台自由选择并实时生效），两种方式均需完整实现：
-
-- **方式 A · 直接跳转统一登录页（\`direct_redirect\`）**：
-  1. **禁止生成多余的「点击登录」空白中间页**。未登录访问首页（\`/\`）或任意受保护页面时，服务端中间件 / 路由守卫直接 \`302\`（或前端 \`window.location.replace('/login')\`）发起 OIDC 授权并跳转至 \`\${authorization_endpoint}?client_id=${opts.clientId}&...\`。
-  2. 自动跳转前保存原站内相对路径 \`returnTo\`（严格校验以 \`/\` 开头且非 \`//\`，防止开放重定向），回调成功后自动回跳。
-  3. **防止重定向死循环**：用户主动点击退出登录后停留在静态 \`/logged-out\` 页（或 \`/callback\` 出错时停留在错误提示页），此时不自动跳转，仅提供「重新登录」链接。
-
-- **方式 B · 在原本地登录页增加统一登录链接或按钮（\`local_button\`）**：
-  1. **保留业务系统原有的本地登录页与账号密码登录表单**，不在首页强制跳转。
-  2. 在**原本地登录页**（以及按需在导航栏登录入口）增加一个清晰的「使用统一认证登录 / SSO 登录」按钮或链接，用户点击后跳转 \`/login\` → \`\${authorization_endpoint}?client_id=${opts.clientId}&...\`；原本地账号仍可照常使用本地表单登录。
-  3. 未登录访问受保护页面时跳转至原本地登录页（携带安全相对路径 \`returnTo\`），由用户自主选择本地登录或点击统一认证登录。
+## 2. 在原本地登录页增加统一登录入口（保留原本地登录能力）
+1. **保留业务系统原有的本地登录页与账号密码登录表单**，不在首页强制自动跳转。
+2. 在**原本地登录页**（以及按需在导航栏登录入口）增加一个清晰的「使用统一认证登录 / SSO 登录」按钮或链接，用户点击后跳转 \`/login\` → \`\${authorization_endpoint}?client_id=${opts.clientId}&...\`；原本地账号仍可照常使用本地表单登录，两者无缝共存。
+3. 未登录访问受保护页面时跳转至原本地登录页，并保存经过校验的站内相对路径 \`returnTo\`（严格校验以 \`/\` 开头且非 \`//\`，防止开放重定向），用户点击统一认证登录并在 \`/callback\` 校验通过后自动回跳 \`returnTo\`。
 
 ## 3. 新用户首次登录：绑定已有本地账号 / 注册新账号 & 后台解绑
 请为本地用户建立第三方身份关联表（如 \`user_oauth_identities(id, user_id, provider, provider_sub, email, linked_at)\`，对 \`(provider, provider_sub)\` 建唯一索引），并在 \`/callback\` 验签拿到 \`sub\`、\`email\`、\`email_verified\`、\`name\` 后严格执行以下流程：
@@ -530,24 +523,19 @@ export function buildAiIntegrationPrompt(opts: {
 4. **（可选）即时封禁 Webhook**：若业务需要即时踢下线，新增 \`POST /webhooks/oauth-events\`，使用 \`X-Wimotek-Signature-256\`（HMAC-SHA256 恒定时间比对）验签并在收到 \`user.banned\` 时清理该用户本地会话。
 
 ## 5. 执行交付清单（AI 完成前逐项自检）
-- [ ] 已在后台设置与 \`.env.example\` 中提供上述 **5 个配置项**，其余 OIDC 端点与 JWKS 均通过 \`/.well-known/openid-configuration\` 自动拉取缓存。
-- [ ] 已实现 \`/login\`、\`/callback\`、\`/logout\`、\`/logged-out\` 与 PKCE S256 校验。
-- [ ] 后台设置可实时切换 **方式 A（直接跳转）** 与 **方式 B（原本地登录页增加统一登录按钮/链接）**。
+- [ ] 已在后台设置与 \`.env.example\` 中提供上述 **4 个配置项**，其余 OIDC 端点与 JWKS 均通过 \`/.well-known/openid-configuration\` 自动拉取缓存。
+- [ ] 已实现 \`/login\`、\`/callback\`、\`/logout\` 与 PKCE S256 校验。
+- [ ] 已保留原本地登录页与表单，并在原本地登录页清晰增加统一认证登录按钮/链接。
 - [ ] 首次 OIDC 登录的新用户可选择 **绑定已有本地账号** 或 **注册新账号**，且后台用户管理支持安全 **解绑**。
 - [ ] 全程零硬编码密钥、所有重定向校验站内相对路径、新改动通过构建/类型检查。`;
   }
 
-  const defaultModeLabelEn =
-    entryMode === 'direct_redirect'
-      ? 'Mode A · Direct Auto-Redirect (`direct_redirect`)'
-      : 'Mode B · Add SSO Button/Link on Existing Local Login Page (`local_button`)';
-
   return `# Task 2: Integrate wimotek/Oauth Unified SSO (OIDC 1.0 + PKCE S256)
 
-You are a senior full-stack security engineer. Detect this repository's stack (Next.js / React / Vue / Express / Go / Python / Java / PHP) and implement **wimotek/Oauth** authentication, admin settings, login-mode switching, and new-user bind/register + admin unlink cleanly.
+You are a senior full-stack security engineer. Detect this repository's stack (Next.js / React / Vue / Express / Go / Python / Java / PHP) and implement **wimotek/Oauth** authentication, admin settings, a unified SSO button on the existing local login page, and first-time user bind/register + admin unlink cleanly.
 
-## 1. Backend Admin Settings (Exactly 5 Configurable Parameters — Auto-Discover Everything Else)
-Expose **only these 5 configuration parameters** in the app's admin settings and \`.env.example\`:
+## 1. Backend Admin Settings (Exactly 4 Configurable Parameters — Auto-Discover Everything Else)
+Expose **only these 4 configuration parameters** in the app's admin settings and \`.env.example\`:
 
 | # | Env / Admin Setting | Reference Value | Notes |
 | :- | :--- | :--- | :--- |
@@ -555,24 +543,14 @@ Expose **only these 5 configuration parameters** in the app's admin settings and
 | 2 | \`OAUTH_CLIENT_ID\` | \`${opts.clientId}\` | OAuth Client ID (also selects the hosted login theme) |
 | 3 | \`OAUTH_CLIENT_SECRET\` | Server env / encrypted DB | **Never hardcode in git or expose to browsers** |
 | 4 | \`OAUTH_REDIRECT_URI\` | \`${opts.redirectUri}\` | Defaults to \`<origin>/auth/callback\`, editable in admin |
-| 5 | \`OAUTH_LOGIN_MODE\` | \`${entryMode === 'direct_redirect' ? 'direct_redirect' : 'local_button'}\` | Admin toggle between **Mode A** and **Mode B** |
 
 > **Mandatory OIDC Auto-Discovery**:
 > Automatically fetch and cache \`\${OAUTH_ISSUER}/.well-known/openid-configuration\` (e.g., \`${issuer}/.well-known/openid-configuration\`) to resolve \`authorization_endpoint\`, \`token_endpoint\`, \`userinfo_endpoint\`, \`jwks_uri\`, and \`end_session_endpoint\`. Fetch RS256 public keys dynamically from \`jwks_uri\` by \`kid\`. Default \`scope\` to \`openid profile email\` and \`code_challenge_method=S256\`. Do **not** ask admins to manually configure individual endpoints.
 
-## 2. Create Two Login Entry Modes in the Integrated Website's Admin Settings
-Build a live **Login Entry Mode** selector in the integrated application's Admin Settings so site admins can freely switch between **Mode A** and **Mode B** at runtime (initial default: **${defaultModeLabelEn}**):
-
-- **Mode A · Direct Auto-Redirect (\`direct_redirect\`)**:
-  1. **Do NOT create an unnecessary blank splash page with only a single "Sign in" button.**
-  2. When an unauthenticated visitor opens \`/\` or any protected route, immediately redirect (\`302\` or \`window.location.replace('/login')\`) to \`\${authorization_endpoint}?client_id=${opts.clientId}&...\`.
-  3. Preserve a validated relative \`returnTo\` path (must start with \`/\` and not \`//\`) and restore it after \`/callback\`.
-  4. Prevent redirect loops: after explicit \`/logout\` or on callback error, render a static \`/logged-out\` or error screen with a "Sign in again" link.
-
-- **Mode B · Add SSO Button / Link on Existing Local Login Page (\`local_button\`)**:
-  1. **Preserve the application's existing local login page and username/password form** without forcing an auto-redirect.
-  2. Add a clear **"Sign in with SSO / ${opts.appName}"** button or link directly on the **existing local login page** (and optionally in the header) pointing to \`/login\` -> \`\${authorization_endpoint}?client_id=${opts.clientId}&...\`, allowing existing local-password users and SSO users to coexist seamlessly.
-  3. Unauthenticated visits to protected routes redirect to the local login page with a validated relative \`returnTo\` path.
+## 2. Add Unified SSO Login Entry on the Existing Local Login Page
+1. **Preserve the application's existing local login page and username/password form** without forcing an auto-redirect on the home page.
+2. Add a clear **"Sign in with SSO / ${opts.appName}"** button or link directly on the **existing local login page** (and optionally in the header) pointing to \`/login\` -> \`\${authorization_endpoint}?client_id=${opts.clientId}&...\`, allowing existing local-password users and SSO users to coexist seamlessly.
+3. Unauthenticated visits to protected routes redirect to the existing local login page while preserving a validated relative \`returnTo\` path (must start with \`/\` and not \`//\`) to redirect back after \`/callback\`.
 
 ## 3. First-Time OIDC Users: Bind Existing Local Account / Register New Account & Admin Unlink
 Create an identity link table \`user_oauth_identities(id, user_id, provider, provider_sub, email, linked_at)\` with a unique index on \`(provider, provider_sub)\`. After \`/callback\` verifies the ID token and fetches \`sub\`, \`email\`, \`email_verified\`, \`name\`:
@@ -587,10 +565,10 @@ Create an identity link table \`user_oauth_identities(id, user_id, provider, pro
    - **Lockout safeguard**: Refuse unlinking (HTTP \`400\`) if it would remove the user's sole remaining login method (must retain a local password, another identity, passkey, or email OTP). After unlinking, the next OIDC login prompts bind/register again.
 
 ## 4. Security & Verification Checklist
-- [ ] Exactly **5 admin config parameters** exposed; all OIDC endpoints & JWKS auto-discovered from \`/.well-known/openid-configuration\`.
+- [ ] Exactly **4 admin config parameters** exposed; all OIDC endpoints & JWKS auto-discovered from \`/.well-known/openid-configuration\`.
 - [ ] Authorization Code + **PKCE (\`S256\`)** + random \`state\` & \`nonce\` stored in \`HttpOnly\` cookie/session (5m TTL, single-use).
 - [ ] RS256 ID Token signature, \`iss\`, \`aud\`, \`exp\`, and \`nonce\` verified server-side.
-- [ ] Admin settings switch seamlessly between **Mode A** and **Mode B** (existing local login page + SSO link/button).
+- [ ] Existing local login page preserved with a clear SSO login button/link pointing to \`/login\`.
 - [ ] First-time OIDC bind/register flow and safe admin unlink implemented with zero hardcoded secrets.`;
 }
 
@@ -677,6 +655,7 @@ const KNOWN_THEME_KEYS: ReadonlyArray<keyof LoginThemeConfig> = [
   'socialLayout',
   'footerText',
   'customCss',
+  'cleanCardMode',
 ];
 
 export type ThemeJsonImportResult =
@@ -696,11 +675,13 @@ export function parseImportedLoginThemeJson(raw: string, baseTheme?: LoginThemeC
 
   const candidates: string[] = [trimmed];
 
+  // Extract fenced ```json ... ``` or ``` ... ``` block if present
   const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
   if (fenceMatch && fenceMatch[1]) {
     candidates.unshift(fenceMatch[1].trim());
   }
 
+  // Extract outermost { ... } block (handles curl -d '{...}' or surrounding prose)
   const firstBrace = trimmed.indexOf('{');
   const lastBrace = trimmed.lastIndexOf('}');
   if (firstBrace !== -1 && lastBrace > firstBrace) {
@@ -741,7 +722,9 @@ export function parseImportedLoginThemeJson(raw: string, baseTheme?: LoginThemeC
   const merged: Partial<LoginThemeConfig> = { ...(baseTheme || DEFAULT_LOGIN_THEME) };
   for (const key of matchedKeys) {
     const val = obj[key];
-    if (typeof val === 'string') {
+    if (key === 'cleanCardMode' && typeof val === 'boolean') {
+      merged.cleanCardMode = val;
+    } else if (typeof val === 'string') {
       (merged as Record<string, unknown>)[key] = val;
     }
   }

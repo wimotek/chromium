@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from 'react';
 import {
-  CheckCircle2,
   Download,
   HardDrive,
   RefreshCw,
@@ -8,6 +7,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import type { BackupRecord, BackupSettings, Locale } from '../types';
+import { toast } from '../lib/toast';
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -30,7 +30,6 @@ export function DatabaseBackupSection({ locale }: { locale: Locale }) {
   const [runningNow, setRunningNow] = useState<boolean>(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
-  const [notice, setNotice] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
 
   async function loadBackups() {
     setLoading(true);
@@ -56,14 +55,12 @@ export function DatabaseBackupSection({ locale }: { locale: Locale }) {
   async function handleSaveSettings(nextEnabled?: boolean, overrideDays?: number) {
     const parsedDays = overrideDays ?? Math.floor(Number(retentionInput));
     if (!Number.isFinite(parsedDays) || parsedDays < 1 || parsedDays > 365) {
-      setNotice({
-        kind: 'error',
-        text: isZh ? '备份保留天数须在 1 到 365 天之间。' : 'Retention days must be between 1 and 365.',
-      });
+      toast.warning(
+        isZh ? '备份保留天数须在 1 到 365 天之间。' : 'Retention days must be between 1 and 365.'
+      );
       return;
     }
     setSavingSettings(true);
-    setNotice(null);
     try {
       const res = await fetch('/api/system/backups/settings', {
         method: 'PUT',
@@ -76,18 +73,19 @@ export function DatabaseBackupSection({ locale }: { locale: Locale }) {
       });
       const data = await res.json();
       if (!res.ok) {
-        setNotice({ kind: 'error', text: data.message || 'Failed to update backup settings.' });
+        toast.error(data.message || 'Failed to update backup settings.');
         return;
       }
       setSettings(data.settings);
       setRetentionInput(String(data.settings.retentionDays));
       if (Array.isArray(data.backups)) setBackups(data.backups);
-      setNotice({
-        kind: 'ok',
-        text: isZh
+      toast.success(
+        isZh
           ? `备份策略已保存：自动备份${data.settings.enabled ? '已开启' : '已暂停'}，保留最近 ${data.settings.retentionDays} 天。`
-          : `Backup policy saved: auto-backup ${data.settings.enabled ? 'ON' : 'OFF'}, retaining last ${data.settings.retentionDays} day(s).`,
-      });
+          : `Backup policy saved: auto-backup ${data.settings.enabled ? 'ON' : 'OFF'}, retaining last ${data.settings.retentionDays} day(s).`
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to update backup settings.');
     } finally {
       setSavingSettings(false);
     }
@@ -95,21 +93,21 @@ export function DatabaseBackupSection({ locale }: { locale: Locale }) {
 
   async function handleBackupNow() {
     setRunningNow(true);
-    setNotice(null);
     try {
       const res = await fetch('/api/system/backups/now', { method: 'POST' });
       const data = await res.json();
       if (!res.ok) {
-        setNotice({ kind: 'error', text: data.message || 'Backup failed.' });
+        toast.error(data.message || 'Backup failed.');
         return;
       }
       if (Array.isArray(data.backups)) setBackups(data.backups);
-      setNotice({
-        kind: 'ok',
-        text: isZh
+      toast.success(
+        isZh
           ? `已立即创建备份快照 ${data.backup?.filename || ''}。`
-          : `Backup snapshot created: ${data.backup?.filename || ''}`,
-      });
+          : `Backup snapshot created: ${data.backup?.filename || ''}`
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Backup failed.');
     } finally {
       setRunningNow(false);
     }
@@ -117,16 +115,18 @@ export function DatabaseBackupSection({ locale }: { locale: Locale }) {
 
   async function handleDeleteBackup(id: string) {
     setDeletingId(id);
-    setNotice(null);
     try {
       const res = await fetch(`/api/system/backups/${encodeURIComponent(id)}`, { method: 'DELETE' });
       const data = await res.json();
       if (!res.ok) {
-        setNotice({ kind: 'error', text: data.message || 'Delete failed.' });
+        toast.error(data.message || 'Delete failed.');
         return;
       }
       if (Array.isArray(data.backups)) setBackups(data.backups);
       setConfirmDeleteId(null);
+      toast.success(isZh ? '已删除备份快照。' : 'Backup snapshot deleted.');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Delete failed.');
     } finally {
       setDeletingId(null);
     }
@@ -151,6 +151,7 @@ export function DatabaseBackupSection({ locale }: { locale: Locale }) {
       </div>
 
       <div className="p-6 space-y-5">
+        {/* Policy Controls Row */}
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-5 border-b border-slate-100 dark:border-slate-800">
           <div className="flex flex-wrap items-center gap-4 text-xs">
             <label className="inline-flex items-center gap-2 cursor-pointer select-none">
@@ -220,20 +221,7 @@ export function DatabaseBackupSection({ locale }: { locale: Locale }) {
           </button>
         </div>
 
-        {notice && (
-          <div
-            role="status"
-            className={`flex items-center gap-2 text-xs rounded-lg px-3.5 py-2.5 border ${
-              notice.kind === 'error'
-                ? 'text-red-700 dark:text-red-400 bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900/50'
-                : 'text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900/50'
-            }`}
-          >
-            <CheckCircle2 className="w-4 h-4 shrink-0" />
-            <span>{notice.text}</span>
-          </div>
-        )}
-
+        {/* Backup Archive Table */}
         <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-lg">
           <table className="w-full text-left border-collapse text-xs">
             <thead>

@@ -79,6 +79,7 @@ type authPolicyConfig struct {
 type loginThemeConfig struct {
 	Layout          string `json:"layout"`
 	SurfaceMode     string `json:"surfaceMode"`
+	CleanCardMode   bool   `json:"cleanCardMode"`
 	BrandTitle      string `json:"brandTitle"`
 	BrandSubtitle   string `json:"brandSubtitle"`
 	HeroTitle       string `json:"heroTitle"`
@@ -96,20 +97,22 @@ type loginThemeConfig struct {
 }
 
 type oauthApplication struct {
-	ID           string            `json:"id"`
-	Name         string            `json:"name"`
-	Description  string            `json:"description"`
-	ClientID     string            `json:"clientId"`
-	ClientSecret string            `json:"clientSecret"`
-	RedirectUris []string          `json:"redirectUris"`
-	Scopes       []string          `json:"scopes"`
-	OwnerID      string            `json:"ownerId,omitempty"`
-	OwnerEmail   string            `json:"ownerEmail,omitempty"`
-	OwnerName    string            `json:"ownerName,omitempty"`
-	Locked       bool              `json:"locked"`
-	Disabled     bool              `json:"disabled"`
-	CreatedAt    string            `json:"createdAt"`
-	LoginTheme   *loginThemeConfig `json:"loginTheme,omitempty"`
+	ID                  string            `json:"id"`
+	Name                string            `json:"name"`
+	Description         string            `json:"description"`
+	ClientID            string            `json:"clientId"`
+	ClientSecret        string            `json:"clientSecret"`
+	RedirectUris        []string          `json:"redirectUris"`
+	Scopes              []string          `json:"scopes"`
+	OwnerID             string            `json:"ownerId,omitempty"`
+	OwnerEmail          string            `json:"ownerEmail,omitempty"`
+	OwnerName           string            `json:"ownerName,omitempty"`
+	Locked              bool              `json:"locked"`
+	Disabled            bool              `json:"disabled"`
+	CleanCardAuthorized bool              `json:"cleanCardAuthorized"`
+	CleanCardEligible   bool              `json:"cleanCardEligible"`
+	CreatedAt           string            `json:"createdAt"`
+	LoginTheme          *loginThemeConfig `json:"loginTheme,omitempty"`
 }
 
 type storedConnector struct {
@@ -330,7 +333,9 @@ func NewRouter(cfgMgr *config.Manager, keys *crypto.KeyManager, certSources ...s
 	cfg := cfgMgr.Get()
 	if cfg.Initialized {
 		if repo, err := store.Open(cfg.Database.Driver, cfg.Database.DSN); err == nil {
-			_ = repo.Migrate(context.Background())
+			if migErr := repo.Migrate(context.Background()); migErr != nil {
+				log.Printf("[WARN] database migration failed: %v", migErr)
+			}
 			s.repo = repo
 			var rdb *redis.Client
 			if cfg.Redis.Enabled && cfg.Redis.Addr != "" && !cfg.Redis.SimulatedDown {
@@ -439,6 +444,7 @@ func NewRouter(cfgMgr *config.Manager, keys *crypto.KeyManager, certSources ...s
 	mux.HandleFunc("PUT /api/applications/{id}", s.requireConsoleAuth(s.handleUpdateApp))
 	mux.HandleFunc("POST /api/applications/{id}/lock", s.requireConsoleAuth(s.handleToggleAppLock))
 	mux.HandleFunc("POST /api/applications/{id}/disable", s.requireConsoleAuth(s.handleToggleAppDisable))
+	mux.HandleFunc("POST /api/applications/{id}/clean-card", s.requireAdmin(s.handleToggleAppCleanCard))
 	mux.HandleFunc("POST /api/applications/{id}/reset-secret", s.requireConsoleAuth(s.handleResetAppSecret))
 	mux.HandleFunc("DELETE /api/applications/{id}", s.requireConsoleAuth(s.handleDeleteApp))
 	mux.HandleFunc("GET /api/applications/{clientId}/theme", s.requireConsoleAuth(s.handleGetAppTheme))
@@ -1101,6 +1107,21 @@ func (s *appServer) resolveActiveBrowserSessionLocked(r *http.Request) (authUser
 			}
 		}
 		if !found {
+			for _, pu := range s.platformUsers {
+				if pu.ID == u.Sub {
+					if pu.Status != "active" {
+						delete(s.sessions, tok)
+						if s.repo != nil {
+							_ = s.repo.DeleteSession(r.Context(), tok)
+						}
+						return authUser{}, false, fromCookie
+					}
+					u.Email = pu.Email
+					u.Name = defaultStr(pu.DisplayName, pu.Email)
+					u.Role = pu.Role
+					return u, true, false
+				}
+			}
 			delete(s.sessions, tok)
 			if s.repo != nil {
 				_ = s.repo.DeleteSession(r.Context(), tok)
@@ -1683,6 +1704,7 @@ func (s *appServer) handleLogout(w http.ResponseWriter, r *http.Request) {
 // ============================================================================
 
 func (s *appServer) handleSetupStatus(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store, private")
 	writeJSON(w, http.StatusOK, s.buildPublicBootPayload(r))
 }
 
@@ -2653,10 +2675,11 @@ func (s *appServer) handleCreateApp(w http.ResponseWriter, r *http.Request) {
 func (s *appServer) handleUpdateApp(w http.ResponseWriter, r *http.Request) {
 	key := strings.TrimSpace(r.PathValue("id"))
 	var body struct {
-		Name         string   `json:"name"`
-		Description  string   `json:"description"`
-		RedirectUris string   `json:"redirectUris"`
-		Scopes       []string `json:"scopes"`
+		Name                string   `json:"name"`
+		Description         string   `json:"description"`
+		RedirectUris        string   `json:"redirectUris"`
+		Scopes              []string `json:"scopes"`
+		CleanCardAuthorized *bool    `json:"cleanCardAuthorized"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json", "message": "Invalid JSON payload"})
@@ -2700,6 +2723,13 @@ func (s *appServer) handleUpdateApp(w http.ResponseWriter, r *http.Request) {
 			s.apps[i].RedirectUris = uris
 			if len(body.Scopes) > 0 {
 				s.apps[i].Scopes = body.Scopes
+			}
+			if body.CleanCardAuthorized != nil && actor.Role == "super_admin" {
+				s.apps[i].CleanCardAuthorized = *body.CleanCardAuthorized
+				if !s.isAppCleanCardEligibleLocked(s.apps[i]) && s.apps[i].LoginTheme != nil && s.apps[i].LoginTheme.CleanCardMode {
+					s.apps[i].LoginTheme.CleanCardMode = false
+				}
+				s.persistAppCleanCardAuthorizedLocked()
 			}
 			s.persistAppLocked(s.apps[i])
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -2760,6 +2790,7 @@ func (s *appServer) handleDeleteApp(w http.ResponseWriter, r *http.Request) {
 			s.persistDeleteAppLocked(id)
 			s.persistAppLocksLocked()
 			s.persistAppDisabledLocked()
+			s.persistAppCleanCardAuthorizedLocked()
 			writeJSON(w, http.StatusOK, map[string]any{
 				"deleted":      true,
 				"applications": s.listAppsForActorLocked(actor),
@@ -2852,6 +2883,7 @@ func normalizeLoginTheme(in loginThemeConfig, fallbackBrand string) loginThemeCo
 	case "auto", "light", "dark":
 		base.SurfaceMode = in.SurfaceMode
 	}
+	base.CleanCardMode = in.CleanCardMode
 	if strings.TrimSpace(in.BrandTitle) != "" {
 		base.BrandTitle = truncateRunes(in.BrandTitle, 80)
 	}
@@ -2901,22 +2933,21 @@ func (s *appServer) handlePublicTheme(w http.ResponseWriter, r *http.Request) {
 	defer s.mu.RUnlock()
 	for _, a := range s.apps {
 		if clientID != "" && (a.ClientID == clientID || a.ID == clientID) {
-			theme := defaultLoginTheme(a.Name)
-			if a.LoginTheme != nil {
-				theme = normalizeLoginTheme(*a.LoginTheme, a.Name)
-			}
+			theme := s.effectivePublicThemeLocked(a)
 			writeJSON(w, http.StatusOK, map[string]any{
-				"clientId": a.ClientID,
-				"appName":  a.Name,
-				"theme":    theme,
+				"clientId":          a.ClientID,
+				"appName":           a.Name,
+				"cleanCardEligible": s.isAppCleanCardEligibleLocked(a),
+				"theme":             theme,
 			})
 			return
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"clientId": "default",
-		"appName":  "wimotek/Oauth",
-		"theme":    defaultLoginTheme("wimotek/Oauth"),
+		"clientId":          "default",
+		"appName":           "wimotek/Oauth",
+		"cleanCardEligible": false,
+		"theme":             defaultLoginTheme("wimotek/Oauth"),
 	})
 }
 
@@ -2931,14 +2962,12 @@ func (s *appServer) handleGetAppTheme(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden", "message": "You do not have permission to view this application theme."})
 				return
 			}
-			theme := defaultLoginTheme(a.Name)
-			if a.LoginTheme != nil {
-				theme = normalizeLoginTheme(*a.LoginTheme, a.Name)
-			}
+			theme := s.effectivePublicThemeLocked(a)
 			writeJSON(w, http.StatusOK, map[string]any{
-				"clientId": a.ClientID,
-				"appName":  a.Name,
-				"theme":    theme,
+				"clientId":          a.ClientID,
+				"appName":           a.Name,
+				"cleanCardEligible": s.isAppCleanCardEligibleLocked(a),
+				"theme":             theme,
 			})
 			return
 		}
@@ -2967,14 +2996,27 @@ func (s *appServer) handleUpdateAppTheme(w http.ResponseWriter, r *http.Request)
 				return
 			}
 			normalized := normalizeLoginTheme(payload, s.apps[i].Name)
+			if normalized.CleanCardMode && !s.isAppCleanCardEligibleLocked(s.apps[i]) {
+				if actor.Role == "super_admin" {
+					s.apps[i].CleanCardAuthorized = true
+					s.persistAppCleanCardAuthorizedLocked()
+				} else {
+					writeJSON(w, http.StatusForbidden, map[string]any{
+						"error":   "clean_card_requires_upgrade",
+						"message": "纯净卡片页（去掉顶栏）仅限专业版/高级用户或由管理员特批的应用开启，请升级商业等级或联系管理员授权。",
+					})
+					return
+				}
+			}
 			s.apps[i].LoginTheme = &normalized
 			s.persistAppLocked(s.apps[i])
 			writeJSON(w, http.StatusOK, map[string]any{
-				"ok":          true,
-				"clientId":    s.apps[i].ClientID,
-				"appName":     s.apps[i].Name,
-				"theme":       normalized,
-				"application": s.serializeAppForActorLocked(s.apps[i], actor),
+				"ok":                true,
+				"clientId":          s.apps[i].ClientID,
+				"appName":           s.apps[i].Name,
+				"cleanCardEligible": s.isAppCleanCardEligibleLocked(s.apps[i]),
+				"theme":             normalized,
+				"application":       s.serializeAppForActorLocked(s.apps[i], actor),
 			})
 			return
 		}

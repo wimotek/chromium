@@ -14,52 +14,67 @@ import (
 )
 
 type platformTierConfig struct {
-	ID            string `json:"id"`
-	Name          string `json:"name"`
-	NameZh        string `json:"nameZh"`
-	Description   string `json:"description"`
-	DescriptionZh string `json:"descriptionZh"`
-	MaxApps       int    `json:"maxApps"` // 0 means unlimited
-	SortOrder     int    `json:"sortOrder"`
+	ID                 string `json:"id"`
+	Name               string `json:"name"`
+	NameZh             string `json:"nameZh"`
+	Description        string `json:"description"`
+	DescriptionZh      string `json:"descriptionZh"`
+	MaxApps            int    `json:"maxApps"` // 0 means unlimited
+	AllowCleanCardPage bool   `json:"allowCleanCardPage"`
+	SortOrder          int    `json:"sortOrder"`
+}
+
+type platformTierInput struct {
+	ID                 string `json:"id"`
+	Name               string `json:"name"`
+	NameZh             string `json:"nameZh"`
+	Description        string `json:"description"`
+	DescriptionZh      string `json:"descriptionZh"`
+	MaxApps            int    `json:"maxApps"`
+	AllowCleanCardPage *bool  `json:"allowCleanCardPage"`
+	SortOrder          int    `json:"sortOrder"`
 }
 
 type appQuotaStatus struct {
-	Used           int    `json:"used"`
-	Limit          int    `json:"limit"` // 0 means unlimited
-	Unlimited      bool   `json:"unlimited"`
-	Remaining      *int   `json:"remaining"`
-	CanCreate      bool   `json:"canCreate"`
-	TierID         string `json:"tierId"`
-	TierName       string `json:"tierName"`
-	TierNameZh     string `json:"tierNameZh"`
-	OverrideActive bool   `json:"overrideActive"`
+	Used            int    `json:"used"`
+	Limit           int    `json:"limit"` // 0 means unlimited
+	Unlimited       bool   `json:"unlimited"`
+	Remaining       *int   `json:"remaining"`
+	CanCreate       bool   `json:"canCreate"`
+	CanUseCleanCard bool   `json:"canUseCleanCard"`
+	TierID          string `json:"tierId"`
+	TierName        string `json:"tierName"`
+	TierNameZh      string `json:"tierNameZh"`
+	OverrideActive  bool   `json:"overrideActive"`
 }
 
 type platformUser struct {
-	ID              string
-	Email           string
-	DisplayName     string
-	Role            string // "super_admin" | "developer"
-	TierID          string
-	MaxAppsOverride *int
-	PasswordHash    string
-	Status          string // "active" | "banned"
-	CreatedAt       string
-	LastLoginAt     string
+	ID                     string
+	Email                  string
+	DisplayName            string
+	Role                   string // "super_admin" | "developer"
+	TierID                 string
+	MaxAppsOverride        *int
+	AllowCleanCardOverride *bool
+	PasswordHash           string
+	Status                 string // "active" | "banned"
+	CreatedAt              string
+	LastLoginAt            string
 }
 
 type platformUserDTO struct {
-	ID              string         `json:"id"`
-	Email           string         `json:"email"`
-	DisplayName     string         `json:"displayName"`
-	Role            string         `json:"role"`
-	TierID          string         `json:"tierId"`
-	MaxAppsOverride *int           `json:"maxAppsOverride"`
-	Status          string         `json:"status"`
-	AppCount        int            `json:"appCount"`
-	Quota           appQuotaStatus `json:"quota"`
-	CreatedAt       string         `json:"createdAt"`
-	LastLoginAt     string         `json:"lastLoginAt"`
+	ID                     string         `json:"id"`
+	Email                  string         `json:"email"`
+	DisplayName            string         `json:"displayName"`
+	Role                   string         `json:"role"`
+	TierID                 string         `json:"tierId"`
+	MaxAppsOverride        *int           `json:"maxAppsOverride"`
+	AllowCleanCardOverride *bool          `json:"allowCleanCardOverride"`
+	Status                 string         `json:"status"`
+	AppCount               int            `json:"appCount"`
+	Quota                  appQuotaStatus `json:"quota"`
+	CreatedAt              string         `json:"createdAt"`
+	LastLoginAt            string         `json:"lastLoginAt"`
 }
 
 var tierIDSanitizeRe = regexp.MustCompile(`[^a-z0-9_-]`)
@@ -67,45 +82,49 @@ var tierIDSanitizeRe = regexp.MustCompile(`[^a-z0-9_-]`)
 func defaultPlatformTiers() []platformTierConfig {
 	return []platformTierConfig{
 		{
-			ID:            "free",
-			Name:          "Free",
-			NameZh:        "免费版",
-			Description:   "Starter tier for personal projects & testing",
-			DescriptionZh: "个人开发与基础测试接入",
-			MaxApps:       2,
-			SortOrder:     1,
+			ID:                 "free",
+			Name:               "Free",
+			NameZh:             "免费版",
+			Description:        "Starter tier for personal projects & testing",
+			DescriptionZh:      "个人开发与基础测试接入",
+			MaxApps:            2,
+			AllowCleanCardPage: false,
+			SortOrder:          1,
 		},
 		{
-			ID:            "pro",
-			Name:          "Pro",
-			NameZh:        "专业版",
-			Description:   "Production teams running multiple OAuth apps",
-			DescriptionZh: "成长型团队与多应用生产接入",
-			MaxApps:       10,
-			SortOrder:     2,
+			ID:                 "pro",
+			Name:               "Pro",
+			NameZh:             "专业版",
+			Description:        "Production teams running multiple OAuth apps",
+			DescriptionZh:      "成长型团队与多应用生产接入",
+			MaxApps:            10,
+			AllowCleanCardPage: true,
+			SortOrder:          2,
 		},
 		{
-			ID:            "business",
-			Name:          "Business",
-			NameZh:        "商业版",
-			Description:   "Commercial multi-product suites & SaaS tenants",
-			DescriptionZh: "商业多产品矩阵与高并发租户",
-			MaxApps:       50,
-			SortOrder:     3,
+			ID:                 "business",
+			Name:               "Business",
+			NameZh:             "商业版",
+			Description:        "Commercial multi-product suites & SaaS tenants",
+			DescriptionZh:      "商业多产品矩阵与高并发租户",
+			MaxApps:            50,
+			AllowCleanCardPage: true,
+			SortOrder:          3,
 		},
 		{
-			ID:            "enterprise",
-			Name:          "Enterprise",
-			NameZh:        "企业版",
-			Description:   "Unlimited OAuth client applications for enterprise scale",
-			DescriptionZh: "大型企业不限应用创建配额",
-			MaxApps:       0,
-			SortOrder:     4,
+			ID:                 "enterprise",
+			Name:               "Enterprise",
+			NameZh:             "企业版",
+			Description:        "Unlimited OAuth client applications for enterprise scale",
+			DescriptionZh:      "大型企业不限应用创建配额",
+			MaxApps:            0,
+			AllowCleanCardPage: true,
+			SortOrder:          4,
 		},
 	}
 }
 
-func sanitizePlatformTiers(in []platformTierConfig) []platformTierConfig {
+func sanitizePlatformTierInputs(in []platformTierInput) []platformTierConfig {
 	defaults := defaultPlatformTiers()
 	if len(in) == 0 {
 		return defaults
@@ -166,14 +185,22 @@ func sanitizePlatformTiers(in []platformTierConfig) []platformTierConfig {
 		if order <= 0 {
 			order = idx + 1
 		}
+		allowClean := id != "free"
+		if hasFb {
+			allowClean = fb.AllowCleanCardPage
+		}
+		if raw.AllowCleanCardPage != nil {
+			allowClean = *raw.AllowCleanCardPage
+		}
 		out = append(out, platformTierConfig{
-			ID:            id,
-			Name:          truncateRunes(name, 48),
-			NameZh:        truncateRunes(nameZh, 48),
-			Description:   truncateRunes(desc, 200),
-			DescriptionZh: truncateRunes(descZh, 200),
-			MaxApps:       maxApps,
-			SortOrder:     order,
+			ID:                 id,
+			Name:               truncateRunes(name, 48),
+			NameZh:             truncateRunes(nameZh, 48),
+			Description:        truncateRunes(desc, 200),
+			DescriptionZh:      truncateRunes(descZh, 200),
+			MaxApps:            maxApps,
+			AllowCleanCardPage: allowClean,
+			SortOrder:          order,
 		})
 	}
 	if len(out) == 0 {
@@ -208,10 +235,14 @@ func (s *appServer) loadPlatformStateLocked(ctx context.Context) {
 		return
 	}
 	if rawTiers, ok, err := s.repo.GetSetting(ctx, "platform_tiers"); err == nil && ok && rawTiers != "" {
-		var parsed []platformTierConfig
+		var parsed []platformTierInput
 		if json.Unmarshal([]byte(rawTiers), &parsed) == nil && len(parsed) > 0 {
-			s.platformTiers = sanitizePlatformTiers(parsed)
+			s.platformTiers = sanitizePlatformTierInputs(parsed)
 		}
+	}
+	cleanOverrides := make(map[string]bool)
+	if rawOv, ok, err := s.repo.GetSetting(ctx, "platform_user_clean_card_overrides"); err == nil && ok && rawOv != "" {
+		_ = json.Unmarshal([]byte(rawOv), &cleanOverrides)
 	}
 	if recs, err := s.repo.ListPlatformUsers(ctx); err == nil {
 		users := make([]platformUser, 0, len(recs))
@@ -220,17 +251,23 @@ func (s *appServer) loadPlatformStateLocked(ctx context.Context) {
 			if role != "super_admin" {
 				role = "developer"
 			}
+			var cleanOv *bool
+			if v, exists := cleanOverrides[rec.ID]; exists {
+				vc := v
+				cleanOv = &vc
+			}
 			users = append(users, platformUser{
-				ID:              rec.ID,
-				Email:           strings.ToLower(strings.TrimSpace(rec.Email)),
-				DisplayName:     defaultStr(strings.TrimSpace(rec.DisplayName), rec.Email),
-				Role:            role,
-				TierID:          s.normalizePlatformTierIDLocked(rec.TierID),
-				MaxAppsOverride: rec.MaxAppsOverride,
-				PasswordHash:    rec.PasswordHash,
-				Status:          defaultStr(rec.Status, "active"),
-				CreatedAt:       formatUnixISO(rec.CreatedAt),
-				LastLoginAt:     formatUnixISO(rec.LastLoginAt),
+				ID:                     rec.ID,
+				Email:                  strings.ToLower(strings.TrimSpace(rec.Email)),
+				DisplayName:            defaultStr(strings.TrimSpace(rec.DisplayName), rec.Email),
+				Role:                   role,
+				TierID:                 s.normalizePlatformTierIDLocked(rec.TierID),
+				MaxAppsOverride:        rec.MaxAppsOverride,
+				AllowCleanCardOverride: cleanOv,
+				PasswordHash:           rec.PasswordHash,
+				Status:                 defaultStr(rec.Status, "active"),
+				CreatedAt:              formatUnixISO(rec.CreatedAt),
+				LastLoginAt:            formatUnixISO(rec.LastLoginAt),
 			})
 		}
 		s.platformUsers = users
@@ -302,11 +339,27 @@ func (s *appServer) persistPlatformUserLocked(u platformUser) error {
 	})
 }
 
+func (s *appServer) persistPlatformUserCleanCardOverridesLocked() {
+	if s.repo == nil {
+		return
+	}
+	out := make(map[string]bool)
+	for _, u := range s.platformUsers {
+		if u.AllowCleanCardOverride != nil {
+			out[u.ID] = *u.AllowCleanCardOverride
+		}
+	}
+	if raw, err := json.Marshal(out); err == nil {
+		_ = s.repo.SetSetting(context.Background(), "platform_user_clean_card_overrides", string(raw))
+	}
+}
+
 func (s *appServer) persistDeletePlatformUserLocked(id string) {
 	if s.repo == nil {
 		return
 	}
 	_ = s.repo.DeletePlatformUser(context.Background(), id)
+	s.persistPlatformUserCleanCardOverridesLocked()
 }
 
 func (s *appServer) countActivePlatformAdminsLocked() int {
@@ -333,7 +386,7 @@ func (s *appServer) countOwnedAppsLocked(userID string) int {
 	return n
 }
 
-func (s *appServer) computeQuotaLocked(role, tierID string, maxAppsOverride *int, status string, used int) appQuotaStatus {
+func (s *appServer) computeQuotaLocked(role, tierID string, maxAppsOverride *int, allowCleanCardOverride *bool, status string, used int) appQuotaStatus {
 	if len(s.platformTiers) == 0 {
 		s.platformTiers = defaultPlatformTiers()
 	}
@@ -349,15 +402,16 @@ func (s *appServer) computeQuotaLocked(role, tierID string, maxAppsOverride *int
 			}
 		}
 		return appQuotaStatus{
-			Used:           used,
-			Limit:          0,
-			Unlimited:      true,
-			Remaining:      nil,
-			CanCreate:      status != "banned",
-			TierID:         ent.ID,
-			TierName:       ent.Name,
-			TierNameZh:     ent.NameZh,
-			OverrideActive: false,
+			Used:            used,
+			Limit:           0,
+			Unlimited:       true,
+			Remaining:       nil,
+			CanCreate:       status != "banned",
+			CanUseCleanCard: status != "banned",
+			TierID:          ent.ID,
+			TierName:        ent.Name,
+			TierNameZh:      ent.NameZh,
+			OverrideActive:  false,
 		}
 	}
 	resolvedID := s.normalizePlatformTierIDLocked(tierID)
@@ -384,34 +438,72 @@ func (s *appServer) computeQuotaLocked(role, tierID string, maxAppsOverride *int
 		rem = &r
 	}
 	canCreate := status != "banned" && (unlimited || used < limit)
-	return appQuotaStatus{
-		Used:           used,
-		Limit:          limit,
-		Unlimited:      unlimited,
-		Remaining:      rem,
-		CanCreate:      canCreate,
-		TierID:         tier.ID,
-		TierName:       tier.Name,
-		TierNameZh:     tier.NameZh,
-		OverrideActive: overrideActive,
+	canUseCleanCard := false
+	if status != "banned" {
+		if allowCleanCardOverride != nil {
+			canUseCleanCard = *allowCleanCardOverride
+		} else {
+			canUseCleanCard = tier.AllowCleanCardPage
+		}
 	}
+	return appQuotaStatus{
+		Used:            used,
+		Limit:           limit,
+		Unlimited:       unlimited,
+		Remaining:       rem,
+		CanCreate:       canCreate,
+		CanUseCleanCard: canUseCleanCard,
+		TierID:          tier.ID,
+		TierName:        tier.Name,
+		TierNameZh:      tier.NameZh,
+		OverrideActive:  overrideActive,
+	}
+}
+
+func (s *appServer) isAppCleanCardEligibleLocked(app oauthApplication) bool {
+	if app.CleanCardAuthorized {
+		return true
+	}
+	ownerID := app.OwnerID
+	if ownerID == "" || ownerID == "usr_super_admin" {
+		return true
+	}
+	for _, pu := range s.platformUsers {
+		if pu.ID == ownerID {
+			q := s.computeQuotaLocked(pu.Role, pu.TierID, pu.MaxAppsOverride, pu.AllowCleanCardOverride, pu.Status, s.countOwnedAppsLocked(pu.ID))
+			return q.CanUseCleanCard
+		}
+	}
+	return false
+}
+
+func (s *appServer) effectivePublicThemeLocked(app oauthApplication) loginThemeConfig {
+	theme := defaultLoginTheme(app.Name)
+	if app.LoginTheme != nil {
+		theme = normalizeLoginTheme(*app.LoginTheme, app.Name)
+	}
+	if theme.CleanCardMode && !s.isAppCleanCardEligibleLocked(app) {
+		theme.CleanCardMode = false
+	}
+	return theme
 }
 
 func (s *appServer) serializePlatformUserLocked(u platformUser) platformUserDTO {
 	appCount := s.countOwnedAppsLocked(u.ID)
-	q := s.computeQuotaLocked(u.Role, u.TierID, u.MaxAppsOverride, u.Status, appCount)
+	q := s.computeQuotaLocked(u.Role, u.TierID, u.MaxAppsOverride, u.AllowCleanCardOverride, u.Status, appCount)
 	return platformUserDTO{
-		ID:              u.ID,
-		Email:           u.Email,
-		DisplayName:     u.DisplayName,
-		Role:            u.Role,
-		TierID:          q.TierID,
-		MaxAppsOverride: u.MaxAppsOverride,
-		Status:          u.Status,
-		AppCount:        appCount,
-		Quota:           q,
-		CreatedAt:       u.CreatedAt,
-		LastLoginAt:     u.LastLoginAt,
+		ID:                     u.ID,
+		Email:                  u.Email,
+		DisplayName:            u.DisplayName,
+		Role:                   u.Role,
+		TierID:                 q.TierID,
+		MaxAppsOverride:        u.MaxAppsOverride,
+		AllowCleanCardOverride: u.AllowCleanCardOverride,
+		Status:                 u.Status,
+		AppCount:               appCount,
+		Quota:                  q,
+		CreatedAt:              u.CreatedAt,
+		LastLoginAt:            u.LastLoginAt,
 	}
 }
 
@@ -424,7 +516,7 @@ func (s *appServer) serializeAllPlatformUsersLocked() []platformUserDTO {
 }
 
 func (s *appServer) buildConsoleAuthUserLocked(pUser platformUser, provider string) authUser {
-	q := s.computeQuotaLocked(pUser.Role, pUser.TierID, pUser.MaxAppsOverride, pUser.Status, s.countOwnedAppsLocked(pUser.ID))
+	q := s.computeQuotaLocked(pUser.Role, pUser.TierID, pUser.MaxAppsOverride, pUser.AllowCleanCardOverride, pUser.Status, s.countOwnedAppsLocked(pUser.ID))
 	return authUser{
 		Sub:      pUser.ID,
 		Email:    pUser.Email,
@@ -440,10 +532,10 @@ func (s *appServer) buildConsoleAuthUserLocked(pUser platformUser, provider stri
 func (s *appServer) resolveActorQuotaLocked(actor authUser) appQuotaStatus {
 	for _, pu := range s.platformUsers {
 		if pu.ID == actor.Sub {
-			return s.computeQuotaLocked(pu.Role, pu.TierID, pu.MaxAppsOverride, pu.Status, s.countOwnedAppsLocked(pu.ID))
+			return s.computeQuotaLocked(pu.Role, pu.TierID, pu.MaxAppsOverride, pu.AllowCleanCardOverride, pu.Status, s.countOwnedAppsLocked(pu.ID))
 		}
 	}
-	return s.computeQuotaLocked(actor.Role, actor.TierID, nil, "active", s.countOwnedAppsLocked(actor.Sub))
+	return s.computeQuotaLocked(actor.Role, actor.TierID, nil, nil, "active", s.countOwnedAppsLocked(actor.Sub))
 }
 
 func (s *appServer) canManageAppLocked(actor authUser, app oauthApplication) bool {
@@ -460,6 +552,13 @@ func (s *appServer) serializeAppForActorLocked(app oauthApplication, actor authU
 	cp := app
 	if cp.OwnerID == "" {
 		cp.OwnerID = "usr_super_admin"
+	}
+	cp.CleanCardAuthorized = app.CleanCardAuthorized
+	cp.CleanCardEligible = s.isAppCleanCardEligibleLocked(app)
+	if cp.LoginTheme != nil && cp.LoginTheme.CleanCardMode && !cp.CleanCardEligible {
+		tCopy := *cp.LoginTheme
+		tCopy.CleanCardMode = false
+		cp.LoginTheme = &tCopy
 	}
 	if actor.Role == "super_admin" {
 		for _, pu := range s.platformUsers {
@@ -590,7 +689,7 @@ func (s *appServer) handleListPlatformTiers(w http.ResponseWriter, _ *http.Reque
 
 func (s *appServer) handleUpdatePlatformTiers(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Tiers []platformTierConfig `json:"tiers"`
+		Tiers []platformTierInput `json:"tiers"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.Tiers) == 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_tiers", "message": "At least one platform tier configuration is required."})
@@ -598,7 +697,7 @@ func (s *appServer) handleUpdatePlatformTiers(w http.ResponseWriter, r *http.Req
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.platformTiers = sanitizePlatformTiers(body.Tiers)
+	s.platformTiers = sanitizePlatformTierInputs(body.Tiers)
 	s.persistPlatformTiersLocked()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":    true,
@@ -618,12 +717,13 @@ func (s *appServer) handleListPlatformUsers(w http.ResponseWriter, _ *http.Reque
 
 func (s *appServer) handleCreatePlatformUser(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Email           string `json:"email"`
-		DisplayName     string `json:"displayName"`
-		Password        string `json:"password"`
-		Role            string `json:"role"`
-		TierID          string `json:"tierId"`
-		MaxAppsOverride *int   `json:"maxAppsOverride"`
+		Email                  string `json:"email"`
+		DisplayName            string `json:"displayName"`
+		Password               string `json:"password"`
+		Role                   string `json:"role"`
+		TierID                 string `json:"tierId"`
+		MaxAppsOverride        *int   `json:"maxAppsOverride"`
+		AllowCleanCardOverride *bool  `json:"allowCleanCardOverride"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json", "message": "Invalid JSON payload"})
@@ -663,11 +763,16 @@ func (s *appServer) handleCreatePlatformUser(w http.ResponseWriter, r *http.Requ
 	}
 	tierID := "enterprise"
 	var overridePtr *int
+	var cleanCardOverridePtr *bool
 	if role != "super_admin" {
 		tierID = s.normalizePlatformTierIDLocked(body.TierID)
 		if body.MaxAppsOverride != nil {
 			v := *body.MaxAppsOverride
 			overridePtr = &v
+		}
+		if body.AllowCleanCardOverride != nil {
+			vc := *body.AllowCleanCardOverride
+			cleanCardOverridePtr = &vc
 		}
 	}
 	displayName := strings.TrimSpace(body.DisplayName)
@@ -676,22 +781,24 @@ func (s *appServer) handleCreatePlatformUser(w http.ResponseWriter, r *http.Requ
 	}
 	nowISO := time.Now().UTC().Format(time.RFC3339)
 	created := platformUser{
-		ID:              "pusr_" + randomHex(5),
-		Email:           normEmail,
-		DisplayName:     truncateRunes(displayName, 64),
-		Role:            role,
-		TierID:          tierID,
-		MaxAppsOverride: overridePtr,
-		PasswordHash:    hash,
-		Status:          "active",
-		CreatedAt:       nowISO,
-		LastLoginAt:     nowISO,
+		ID:                     "pusr_" + randomHex(5),
+		Email:                  normEmail,
+		DisplayName:            truncateRunes(displayName, 64),
+		Role:                   role,
+		TierID:                 tierID,
+		MaxAppsOverride:        overridePtr,
+		AllowCleanCardOverride: cleanCardOverridePtr,
+		PasswordHash:           hash,
+		Status:                 "active",
+		CreatedAt:              nowISO,
+		LastLoginAt:            nowISO,
 	}
 	if err := s.persistPlatformUserLocked(created); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "db_write_error", "message": err.Error()})
 		return
 	}
 	s.platformUsers = append(s.platformUsers, created)
+	s.persistPlatformUserCleanCardOverridesLocked()
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"user":  s.serializePlatformUserLocked(created),
 		"users": s.serializeAllPlatformUsersLocked(),
@@ -701,11 +808,12 @@ func (s *appServer) handleCreatePlatformUser(w http.ResponseWriter, r *http.Requ
 func (s *appServer) handleUpdatePlatformUser(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	var body struct {
-		Email           *string         `json:"email"`
-		DisplayName     *string         `json:"displayName"`
-		Role            *string         `json:"role"`
-		TierID          *string         `json:"tierId"`
-		MaxAppsOverride json.RawMessage `json:"maxAppsOverride"`
+		Email                  *string         `json:"email"`
+		DisplayName            *string         `json:"displayName"`
+		Role                   *string         `json:"role"`
+		TierID                 *string         `json:"tierId"`
+		MaxAppsOverride        json.RawMessage `json:"maxAppsOverride"`
+		AllowCleanCardOverride json.RawMessage `json:"allowCleanCardOverride"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json", "message": "Invalid JSON payload"})
@@ -765,6 +873,7 @@ func (s *appServer) handleUpdatePlatformUser(w http.ResponseWriter, r *http.Requ
 	if s.platformUsers[idx].Role == "super_admin" {
 		s.platformUsers[idx].TierID = "enterprise"
 		s.platformUsers[idx].MaxAppsOverride = nil
+		s.platformUsers[idx].AllowCleanCardOverride = nil
 	} else {
 		if body.TierID != nil {
 			s.platformUsers[idx].TierID = s.normalizePlatformTierIDLocked(*body.TierID)
@@ -782,12 +891,26 @@ func (s *appServer) handleUpdatePlatformUser(w http.ResponseWriter, r *http.Requ
 				s.platformUsers[idx].MaxAppsOverride = &parsed
 			}
 		}
+		if len(body.AllowCleanCardOverride) > 0 {
+			trimmed := strings.TrimSpace(string(body.AllowCleanCardOverride))
+			if trimmed == "null" || trimmed == `""` {
+				s.platformUsers[idx].AllowCleanCardOverride = nil
+			} else {
+				var parsed bool
+				if err := json.Unmarshal(body.AllowCleanCardOverride, &parsed); err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_clean_card_override", "message": "Clean card override must be boolean or null."})
+					return
+				}
+				s.platformUsers[idx].AllowCleanCardOverride = &parsed
+			}
+		}
 	}
 
 	if err := s.persistPlatformUserLocked(s.platformUsers[idx]); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "db_write_error", "message": err.Error()})
 		return
 	}
+	s.persistPlatformUserCleanCardOverridesLocked()
 	if s.platformUsers[idx].ID == "usr_super_admin" {
 		cfg := s.cfgMgr.Get()
 		if !strings.EqualFold(cfg.AdminEmail, s.platformUsers[idx].Email) {

@@ -11,11 +11,11 @@ import {
   EyeOff,
   KeyRound,
   ShieldAlert,
-  CheckCircle2,
   Trash2,
 } from 'lucide-react';
 import type { Locale, SigningKeyStatus, SystemConfig } from '../types';
 import { TRANSLATIONS } from '../lib/i18n';
+import { toast } from '../lib/toast';
 import { DatabaseBackupSection } from './DatabaseBackupSection';
 
 interface OverviewViewProps {
@@ -53,10 +53,6 @@ export function OverviewView({
   const [graceMinutes, setGraceMinutes] = useState<number>(120);
   const [rotatingMode, setRotatingMode] = useState<'graceful' | 'emergency' | 'purge' | null>(null);
   const [confirmEmergency, setConfirmEmergency] = useState(false);
-  const [rotationNotice, setRotationNotice] = useState<{
-    kind: 'graceful' | 'emergency' | 'purge' | 'error';
-    text: string;
-  } | null>(null);
 
   const retiringKeys = signingKeyStatus?.retiringKeys || [];
   const jwksKeyCount = signingKeyStatus?.jwksKeyCount || 1;
@@ -88,9 +84,25 @@ export function OverviewView({
   }
 
   async function handleToggleRedis() {
+    const nextSimulatedDown = !config.redisSimulatedDown;
     setTogglingCache(true);
     try {
-      await onSimulateCacheFailover(!config.redisSimulatedDown);
+      await onSimulateCacheFailover(nextSimulatedDown);
+      if (nextSimulatedDown) {
+        toast.warning(
+          locale === 'zh-CN' || locale === 'zh-TW'
+            ? '已模拟 Redis 故障，缓存已无感降级至 SQL sys_caches。'
+            : 'Simulated Redis outage: cache automatically failed over to SQL sys_caches.'
+        );
+      } else {
+        toast.success(
+          locale === 'zh-CN' || locale === 'zh-TW'
+            ? '已恢复 Redis 主缓存连接。'
+            : 'Restored primary Redis cache connection.'
+        );
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to toggle cache failover');
     } finally {
       setTogglingCache(false);
     }
@@ -98,21 +110,16 @@ export function OverviewView({
 
   async function handleGracefulRotate() {
     setRotatingMode('graceful');
-    setRotationNotice(null);
     setConfirmEmergency(false);
     try {
       const res = await onRotateSigningKey('graceful', graceMinutes);
       if (res) {
-        setRotationNotice({
-          kind: 'graceful',
-          text: `Graceful rotation complete. New RSA-2048 key is active; previous public key remains in JWKS for ${graceMinutes} min (${res.signingKeyStatus.jwksKeyCount} keys published).`,
-        });
+        toast.success(
+          `Graceful rotation complete. New RSA-2048 key is active; previous public key remains in JWKS for ${graceMinutes} min (${res.signingKeyStatus.jwksKeyCount} keys published).`
+        );
       }
     } catch (err) {
-      setRotationNotice({
-        kind: 'error',
-        text: err instanceof Error ? err.message : 'Graceful rotation failed',
-      });
+      toast.error(err instanceof Error ? err.message : 'Graceful rotation failed');
     } finally {
       setRotatingMode(null);
     }
@@ -120,21 +127,16 @@ export function OverviewView({
 
   async function handleEmergencyRotate() {
     setRotatingMode('emergency');
-    setRotationNotice(null);
     try {
       const res = await onRotateSigningKey('emergency');
       setConfirmEmergency(false);
       if (res) {
-        setRotationNotice({
-          kind: 'emergency',
-          text: `Emergency revocation complete. Previous key removed immediately from JWKS (1 active key) and refresh tokens invalidated. Clear downstream JWKS caches to kick compromised sessions immediately.`,
-        });
+        toast.warning(
+          `Emergency revocation complete. Previous key removed immediately from JWKS (1 active key) and refresh tokens invalidated. Clear downstream JWKS caches to kick compromised sessions immediately.`
+        );
       }
     } catch (err) {
-      setRotationNotice({
-        kind: 'error',
-        text: err instanceof Error ? err.message : 'Emergency revocation failed',
-      });
+      toast.error(err instanceof Error ? err.message : 'Emergency revocation failed');
     } finally {
       setRotatingMode(null);
     }
@@ -142,13 +144,13 @@ export function OverviewView({
 
   async function handlePurgeRetiring() {
     setRotatingMode('purge');
-    setRotationNotice(null);
     try {
       await onPurgeRetiringKeys();
-      setRotationNotice({
-        kind: 'purge',
-        text: 'All retiring public keys purged from /.well-known/jwks.json. Only the active RS256 key is now trusted.',
-      });
+      toast.success(
+        'All retiring public keys purged from /.well-known/jwks.json. Only the active RS256 key is now trusted.'
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to purge retiring keys');
     } finally {
       setRotatingMode(null);
     }
@@ -524,22 +526,6 @@ export function OverviewView({
               </div>
             </div>
           </div>
-
-          {rotationNotice && (
-            <div
-              role="status"
-              className={`flex items-start gap-2 text-xs rounded-lg px-3.5 py-2.5 border ${
-                rotationNotice.kind === 'error'
-                  ? 'text-red-700 dark:text-red-400 bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900/60'
-                  : rotationNotice.kind === 'emergency'
-                    ? 'text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-900/60'
-                    : 'text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900/60'
-              }`}
-            >
-              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
-              <span>{rotationNotice.text}</span>
-            </div>
-          )}
         </div>
       </section>
 

@@ -9,7 +9,7 @@
 无需向 AI 暴露长期管理员密钥（`$WIMOTEK_ADMIN_TOKEN`）：
 
 1. 登录 `wimotek/Oauth` 后台 → 进入 **「登录页预览 & 主题工坊」→「AI 提示词 & API」**。
-2. 选择目标应用后直接点击 **「生成用后即焚 AI 链接」**（方式 A / 方式 B 切换开关会由 AI 直接创建在被集成网站的后台中）。
+2. 选择目标应用后直接点击 **「生成用后即焚 AI 链接」**。
 3. 后台将生成临时链接 `https://<your-issuer>/api/ai/handoff/wmk_tmp_<random>`（默认 30 分钟有效）：
    - **读取全部提示词**：AI 访问 `GET /api/ai/handoff/<token>` 即可直接读取完整的 Markdown 提示词（含下方任务 2 与任务 1 以及当前主题快照），读取不会消耗密钥，且绝不泄露 `client_secret`。
    - **提交站点样式（用后即焚）**：AI 提取当前站点视觉风格后，向 `POST /api/ai/handoff/<token>/theme`（或 `PUT /api/applications/<client_id>/theme` 携带 `Authorization: Bearer <token>`）提交主题 JSON。
@@ -17,9 +17,9 @@
 
 ---
 
-## 1. 业务系统后台需配置的参数（仅需 5 项，其余全部自动获取）
+## 1. 业务系统后台需配置的参数（仅需 4 项，其余全部自动获取）
 
-接入 `wimotek/Oauth` 的业务系统在后台「认证设置」与 `.env.example` 中**只需要提供以下 5 个配置项**：
+接入 `wimotek/Oauth` 的业务系统在后台「认证设置」与 `.env.example` 中**只需要提供以下 4 个配置项**：
 
 | # | 环境变量 / 后台配置项 | 说明 |
 | :- | :--- | :--- |
@@ -27,23 +27,17 @@
 | 2 | `OAUTH_CLIENT_ID` | 当前业务站对应的 OAuth Client ID（同时决定托管登录页主题） |
 | 3 | `OAUTH_CLIENT_SECRET` | 应用密钥（仅存服务端环境变量或密文库，严禁硬编码或暴露给前端） |
 | 4 | `OAUTH_REDIRECT_URI` | 业务系统回调地址（默认 `<当前域名>/auth/callback`，后台可调） |
-| 5 | `OAUTH_LOGIN_MODE` | 登录入口方式开关：`direct_redirect`（方式 A）或 `local_button`（方式 B） |
 
 > **OIDC 自动发现（无需人工配置其他端点）**：  
 > 后端根据 `OAUTH_ISSUER` 自动请求 `${OAUTH_ISSUER}/.well-known/openid-configuration` 并缓存，自动获取 `authorization_endpoint`、`token_endpoint`、`userinfo_endpoint`、`jwks_uri`、`end_session_endpoint`；RS256 验签公钥从 `jwks_uri` 自动拉取并按 `kid` 缓存；`scope` 默认 `openid profile email`、`code_challenge_method=S256`。
 
 ---
 
-## 2. 两种登录入口方式（后台提供实时切换）
+## 2. 登录入口集成方式（在原本地登录页增加统一登录入口）
 
-业务系统后台需提供 **方式 A / 方式 B** 切换开关，两种模式均需完整实现：
-
-- **方式 A · 直接跳转统一登录页（`direct_redirect`）**：
-  - 未登录访问首页或受保护路由时直接 `302` / 守卫跳转至 `${authorization_endpoint}?client_id=...`，**禁止生成多余的空白「点击登录」中间页**。
-  - 跳转前保存已校验的站内相对路径 `returnTo`（必须以 `/` 开头且非 `//`），并在 `/logged-out` 与错误页停止自动跳转防止死循环。
-- **方式 B · 在原本地登录页增加统一登录链接或按钮（`local_button`）**：
-  - **保留业务系统原有的本地登录页与账号密码表单**，不强制自动跳转。
-  - 在原本地登录页（及按需在导航栏）增加清晰的「使用统一认证登录 / SSO 登录」按钮或链接，让原本地账号与统一认证无缝共存。
+- **保留业务系统原有的本地登录页与账号密码表单**，不强制首页自动跳转。
+- 在原本地登录页（及按需在导航栏）增加清晰的「使用统一认证登录 / SSO 登录」按钮或链接，点击后发起 OIDC 授权并跳转至 `${authorization_endpoint}?client_id=...`，让原本地账号与统一认证无缝共存。
+- 未登录访问受保护页面时跳转至原本地登录页，并保存已校验的站内相对路径 `returnTo`（必须以 `/` 开头且非 `//`），回调成功后自动回跳。
 
 ---
 

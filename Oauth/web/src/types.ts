@@ -55,6 +55,7 @@ export interface LoginThemeConfig {
   socialLayout: 'stack' | 'grid';
   footerText: string;
   customCss: string;
+  cleanCardMode?: boolean;
 }
 
 export interface OAuthApplication {
@@ -70,6 +71,8 @@ export interface OAuthApplication {
   ownerName?: string;
   locked?: boolean;
   disabled?: boolean;
+  cleanCardAuthorized?: boolean;
+  cleanCardEligible?: boolean;
   loginTheme?: LoginThemeConfig;
   createdAt: string;
 }
@@ -84,6 +87,7 @@ export interface PlatformTierConfig {
   descriptionZh: string;
   /** 0 means unlimited */
   maxApps: number;
+  allowCleanCardPage?: boolean;
   sortOrder: number;
 }
 
@@ -94,6 +98,7 @@ export interface AppQuotaStatus {
   unlimited: boolean;
   remaining: number | null;
   canCreate: boolean;
+  canUseCleanCard?: boolean;
   tierId: string;
   tierName: string;
   tierNameZh: string;
@@ -107,6 +112,7 @@ export interface PlatformUser {
   role: PlatformRole;
   tierId: string;
   maxAppsOverride: number | null;
+  allowCleanCardOverride?: boolean | null;
   status: 'active' | 'banned';
   appCount: number;
   quota?: AppQuotaStatus;
@@ -280,4 +286,12 @@ export interface OidcFlowTrace {
   };
   userInfo: Record<string, unknown>;
   elapsedMs: number;
+}
+
+export interface RepoFileNode {
+  path: string;
+  name: string;
+  type: 'file' | 'dir';
+  size?: number;
+  children?: RepoFileNode[];
 }

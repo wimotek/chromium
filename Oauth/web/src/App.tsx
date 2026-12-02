@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useCallback, useEffect, useState, useTransition } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState, useTransition } from 'react';
 import {
   LayoutDashboard,
   UserCog,
@@ -42,6 +42,7 @@ import { DEFAULT_LOGIN_THEME, normalizeLoginTheme, resolveEffectiveIssuerUrl } f
 import { createTabPreloader, markTabVisited } from './lib/consolePreload';
 import { canAccessConsoleTab, defaultConsoleTabForRole } from './lib/tenantQuota';
 import { registerBrowserPasskey } from './lib/webauthn';
+import { toast } from './lib/toast';
 import { BrandMark } from './components/ProviderIcons';
 import { HostedLoginCard } from './components/HostedLoginCard';
 
@@ -99,6 +100,8 @@ interface PublicBootPayload {
   cacheStats?: { mode: string; redisKeys: number; sqlFallbackKeys: number };
   theme?: LoginThemeConfig;
   hasSession?: boolean;
+  initialUser?: AuthUser | null;
+  initialQuota?: AppQuotaStatus | null;
   oauthRequest?: { authReq: string; clientId: string; appName: string; scope?: string };
   initialized?: boolean;
   db_driver?: string;
@@ -190,19 +193,35 @@ export default function App() {
     typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : new URLSearchParams();
   const initialClientId = (initialParams.get('client_id') || '').trim();
   const initialAuthReq = (initialParams.get('auth_req') || '').trim();
+  const initialPreview = initialParams.get('preview') === '1';
+  const initialSocialPending = (initialParams.get('social_pending') || '').trim();
+  const initialAuthedUser =
+    !initialAuthReq &&
+    !initialPreview &&
+    !initialSocialPending &&
+    initialBoot?.initialUser &&
+    (initialBoot.initialUser.role === 'super_admin' || initialBoot.initialUser.role === 'developer')
+      ? initialBoot.initialUser
+      : null;
+  const initialLandingTab: ConsoleTab = initialAuthedUser
+    ? (defaultConsoleTabForRole(initialAuthedUser.role) as ConsoleTab)
+    : 'overview';
 
   const [bootLoading, setBootLoading] = useState(!initialBoot);
   const [bootError, setBootError] = useState<string | null>(null);
   const [config, setConfig] = useState<SystemConfig | null>(initialConfig);
-  const [sessionToken, setSessionToken] = useState<string | null>(null);
-  const [user, setUser] = useState<AuthUser | null>(null);
+  const [sessionToken, setSessionToken] = useState<string | null>(() =>
+    initialAuthedUser ? 'cookie_session' : null
+  );
+  const [user, setUser] = useState<AuthUser | null>(() => initialAuthedUser);
+  const userRoleRef = useRef<string | undefined>(initialAuthedUser?.role);
   const [oauthAuthReq, setOauthAuthReq] = useState<string | null>(initialAuthReq || null);
   const [oauthAppName, setOauthAppName] = useState<string | null>(
     () => initialBoot?.oauthRequest?.appName || null
   );
 
-  const [activeTab, setActiveTab] = useState<ConsoleTab>('overview');
-  const [visitedTabs, setVisitedTabs] = useState<Set<ConsoleTab>>(() => new Set<ConsoleTab>(['overview']));
+  const [activeTab, setActiveTab] = useState<ConsoleTab>(initialLandingTab);
+  const [visitedTabs, setVisitedTabs] = useState<Set<ConsoleTab>>(() => new Set<ConsoleTab>([initialLandingTab]));
   const [pendingTab, setPendingTab] = useState<ConsoleTab | null>(null);
   const [isTabPending, startTabTransition] = useTransition();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -210,7 +229,9 @@ export default function App() {
   const [applications, setApplications] = useState<OAuthApplication[]>([]);
   const [platformUsers, setPlatformUsers] = useState<PlatformUser[]>([]);
   const [platformTiers, setPlatformTiers] = useState<PlatformTierConfig[]>([]);
-  const [appQuota, setAppQuota] = useState<AppQuotaStatus | null>(null);
+  const [appQuota, setAppQuota] = useState<AppQuotaStatus | null>(
+    () => initialBoot?.initialQuota || initialAuthedUser?.quota || null
+  );
   const [connectors, setConnectors] = useState<SocialConnector[]>(() =>
     Array.isArray(initialBoot?.connectors) ? initialBoot.connectors : []
   );
@@ -238,7 +259,6 @@ export default function App() {
   );
   const [latestTrace, setLatestTrace] = useState<OidcFlowTrace | null>(null);
   const [authError, setAuthError] = useState<string | null>(() => (initialParams.get('auth_error') || '').trim() || null);
-  const [socialNotice, setSocialNotice] = useState<string | null>(null);
   const [pendingSocialToken, setPendingSocialToken] = useState<string | null>(
     () => (initialParams.get('social_pending') || '').trim() || null
   );
@@ -288,6 +308,10 @@ export default function App() {
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
   }, [darkMode]);
+
+  useEffect(() => {
+    userRoleRef.current = user?.role;
+  }, [user?.role]);
 
   const authFetch = useCallback(
     async (url: string, init?: RequestInit, tokenOverride?: string) => {
@@ -343,7 +367,7 @@ export default function App() {
         headers.Authorization = `Bearer ${token}`;
       }
       const fetchOpts: RequestInit = { headers, credentials: 'include', cache: 'no-store' };
-      const effectiveRole = roleOverride ?? user?.role;
+      const effectiveRole = roleOverride ?? userRoleRef.current;
       const isSuperAdmin = effectiveRole === 'super_admin';
 
       if (!isSuperAdmin) {
@@ -429,7 +453,7 @@ export default function App() {
         if (Array.isArray(data.tiers)) setPlatformTiers(data.tiers);
       }
     },
-    [user?.role]
+    []
   );
 
   // Initial boot: use server-injected window.__WIMOTEK_BOOT__ for 0ms hosted login render,
@@ -442,6 +466,7 @@ export default function App() {
         const params = new URLSearchParams(window.location.search);
         const queryClientId = (params.get('client_id') || '').trim();
         const queryAuthReq = (params.get('auth_req') || '').trim();
+        const isPreviewMode = params.get('preview') === '1';
         const callbackAuthError = (params.get('auth_error') || '').trim();
         const callbackSocialPending = (params.get('social_pending') || '').trim();
         if (queryAuthReq) {
@@ -467,7 +492,7 @@ export default function App() {
           if (queryAuthReq) statusQuery.set('auth_req', queryAuthReq);
           const qs = statusQuery.toString();
           const statusUrl = `/api/setup/status${qs ? `?${qs}` : ''}`;
-          const res = await fetch(statusUrl, { cache: 'no-store' });
+          const res = await fetch(statusUrl, { credentials: 'include', cache: 'no-store' });
           if (!res.ok) {
             throw new Error(`Setup status returned HTTP ${res.status}`);
           }
@@ -492,11 +517,30 @@ export default function App() {
           setPortalTheme(normalizeLoginTheme(data.theme));
         }
 
-        // Unblock hosted login page render immediately; only check /api/auth/me when a session cookie exists
-        // and we are NOT serving an interactive OAuth client authorization request (auth_req).
-        if (mounted) setBootLoading(false);
+        const allowConsoleHydration =
+          normalizedConfig.initialized && !callbackSocialPending && !queryAuthReq && !isPreviewMode;
 
-        if (normalizedConfig.initialized && !callbackSocialPending && !queryAuthReq && data.hasSession !== false) {
+        const bootUser = data.initialUser;
+        if (
+          allowConsoleHydration &&
+          bootUser &&
+          (bootUser.role === 'super_admin' || bootUser.role === 'developer')
+        ) {
+          const landingTab = defaultConsoleTabForRole(bootUser.role) as ConsoleTab;
+          setActiveTab(landingTab);
+          setVisitedTabs(new Set<ConsoleTab>([landingTab]));
+          setAppQuota(data.initialQuota || bootUser.quota || null);
+          setUser(bootUser);
+          setSessionToken('cookie_session');
+          if (mounted) setBootLoading(false);
+          await fetchProtectedData('cookie_session', bootUser.role);
+          return;
+        }
+
+        if (allowConsoleHydration) {
+          if (data.hasSession === false && mounted) {
+            setBootLoading(false);
+          }
           try {
             const meRes = await fetch('/api/auth/me', {
               credentials: 'include',
@@ -513,13 +557,16 @@ export default function App() {
                 setAppQuota(meData.quota || meData.user.quota || null);
                 setUser(meData.user);
                 setSessionToken('cookie_session');
+                setBootLoading(false);
                 await fetchProtectedData('cookie_session', role);
+                return;
               }
             }
           } catch {
             // Not signed in yet; remain on login screen
           }
         }
+        if (mounted) setBootLoading(false);
       } catch (err) {
         if (mounted) {
           setBootError(err instanceof Error ? err.message : 'Unable to reach wimotek/Oauth backend API');
@@ -639,7 +686,6 @@ export default function App() {
     }
     setMobileMenuOpen(false);
     setPendingSocialToken(null);
-    setSocialNotice(null);
     setAuthError(null);
     setActiveTab('overview');
     setPendingTab(null);
@@ -658,7 +704,6 @@ export default function App() {
 
   async function handleSocialSignIn(provider: string) {
     setAuthError(null);
-    setSocialNotice(null);
     setBusyAuthProvider(provider);
     const params = new URLSearchParams();
     if (selectedLabClientId) params.set('client_id', selectedLabClientId);
@@ -691,14 +736,13 @@ export default function App() {
       return;
     }
     if (result.user.role === 'super_admin') {
-      setSocialNotice(null);
       setUser(result.user);
       setSessionToken(result.sessionToken);
       await fetchProtectedData(result.sessionToken);
       return;
     }
     const isZh = locale === 'zh-CN' || locale === 'zh-TW';
-    setSocialNotice(
+    toast.success(
       result.action === 'bound_existing_account'
         ? isZh
           ? `已成功将社交账号绑定到本地账号 ${result.user.email}。普通成员账号已登录应用会话（管理控制台仅限超级管理员进入，管理员可在「用户目录」中查看或解绑该社交账号）。`
@@ -851,6 +895,23 @@ export default function App() {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new Error(data.message || 'Failed to toggle application status');
+    }
+    if (Array.isArray(data.applications)) {
+      setApplications(data.applications);
+    } else if (data.application) {
+      setApplications((prev) => prev.map((a) => (a.id === id ? data.application : a)));
+    }
+  }
+
+  async function handleToggleAppCleanCard(id: string, authorized: boolean) {
+    const res = await authFetch(`/api/applications/${encodeURIComponent(id)}/clean-card`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ authorized }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.message || 'Failed to update clean card authorization');
     }
     if (Array.isArray(data.applications)) {
       setApplications(data.applications);
@@ -1284,6 +1345,7 @@ export default function App() {
     role: PlatformRole;
     tierId: string;
     maxAppsOverride: number | null;
+    allowCleanCardOverride?: boolean | null;
   }) {
     const res = await authFetch('/api/platform-users', {
       method: 'POST',
@@ -1302,6 +1364,7 @@ export default function App() {
       role: PlatformRole;
       tierId: string;
       maxAppsOverride: number | null;
+      allowCleanCardOverride?: boolean | null;
     }
   ) {
     const res = await authFetch(`/api/platform-users/${encodeURIComponent(userId)}`, {
@@ -1354,10 +1417,11 @@ export default function App() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(next),
     });
-    if (res.ok) {
-      const data = await res.json();
-      if (data.policy) setAuthPolicy(data.policy);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.message || 'Failed to save security policy');
     }
+    if (data.policy) setAuthPolicy(data.policy);
   }
 
   function handleAuthCompleted(result: { user: AuthUser; sessionToken: string; trace: OidcFlowTrace }) {
@@ -1437,57 +1501,84 @@ export default function App() {
 
   // Screen 2: Hosted Sign-In Portal (when initialized but signed out)
   if (!sessionToken || !user) {
+    const isCleanCardPage = Boolean((initialClientId || oauthAuthReq) && portalTheme.cleanCardMode);
+    const cleanSurfaceDark =
+      portalTheme.surfaceMode === 'dark' || (portalTheme.surfaceMode === 'auto' && darkMode);
+    const cleanBgStyle: React.CSSProperties | undefined = isCleanCardPage
+      ? {
+          backgroundColor:
+            portalTheme.surfaceMode === 'light'
+              ? portalTheme.backgroundColor || '#F8FAFC'
+              : portalTheme.surfaceMode === 'dark'
+                ? portalTheme.backgroundColor && portalTheme.backgroundColor.toLowerCase() !== '#f8fafc'
+                  ? portalTheme.backgroundColor
+                  : '#0B0F19'
+                : undefined,
+        }
+      : undefined;
+
     return (
-      <div className="min-h-screen bg-slate-50 dark:bg-[#0B0F19] text-slate-900 dark:text-slate-100 flex flex-col">
-        <header className="w-full border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] px-6 py-3.5">
-          <div className="max-w-5xl mx-auto flex items-center justify-between gap-6">
-            <div className="flex items-center gap-2.5 shrink-0">
-              <BrandMark className="w-7 h-7" />
-              <span className="font-display text-base font-bold tracking-tight whitespace-nowrap">
-                wimotek/Oauth
-              </span>
+      <div
+        className={`min-h-screen flex flex-col ${
+          isCleanCardPage
+            ? cleanSurfaceDark
+              ? 'bg-[#0B0F19] text-slate-100'
+              : 'bg-slate-50 text-slate-900'
+            : 'bg-slate-50 dark:bg-[#0B0F19] text-slate-900 dark:text-slate-100'
+        }`}
+        style={cleanBgStyle}
+        data-clean-card-page={isCleanCardPage ? 'true' : undefined}
+      >
+        {!isCleanCardPage && (
+          <header className="w-full border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] px-6 py-3.5">
+            <div className="max-w-5xl mx-auto flex items-center justify-between gap-6">
+              <div className="flex items-center gap-2.5 shrink-0">
+                <BrandMark className="w-7 h-7" />
+                <span className="font-display text-base font-bold tracking-tight whitespace-nowrap">
+                  wimotek/Oauth
+                </span>
+              </div>
+
+              <div className="flex items-center gap-3">
+                <label className="sr-only" htmlFor="login-locale-select">Language</label>
+                <select
+                  id="login-locale-select"
+                  value={locale}
+                  onChange={(e) => setLocale(e.target.value as Locale)}
+                  className="text-xs font-medium px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                >
+                  {SUPPORTED_LOCALES.map((item) => (
+                    <option key={item.code} value={item.code}>
+                      {item.nativeLabel}
+                    </option>
+                  ))}
+                </select>
+
+                <button
+                  type="button"
+                  onClick={() => setDarkMode((v) => !v)}
+                  aria-label="Toggle color theme"
+                  className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+                </button>
+              </div>
             </div>
+          </header>
+        )}
 
-            <div className="flex items-center gap-3">
-              <label className="sr-only" htmlFor="login-locale-select">Language</label>
-              <select
-                id="login-locale-select"
-                value={locale}
-                onChange={(e) => setLocale(e.target.value as Locale)}
-                className="text-xs font-medium px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-              >
-                {SUPPORTED_LOCALES.map((item) => (
-                  <option key={item.code} value={item.code}>
-                    {item.nativeLabel}
-                  </option>
-                ))}
-              </select>
-
-              <button
-                type="button"
-                onClick={() => setDarkMode((v) => !v)}
-                aria-label="Toggle color theme"
-                className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
-              >
-                {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-              </button>
-            </div>
-          </div>
-        </header>
-
-        <main className="flex-1 flex flex-col items-center justify-center px-4 py-12 gap-4">
-          {oauthAuthReq && (
+        <main
+          className={`flex-1 flex flex-col items-center justify-center px-4 gap-4 ${
+            isCleanCardPage ? 'py-6 sm:py-10' : 'py-12'
+          }`}
+        >
+          {oauthAuthReq && !isCleanCardPage && (
             <div className="w-full max-w-md rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50/90 dark:bg-indigo-950/30 px-4 py-2.5 text-xs text-indigo-800 dark:text-indigo-200 flex items-center justify-between gap-3">
               <span>
                 {locale === 'zh-CN' || locale === 'zh-TW'
                   ? `请验证身份以授权登录至 ${oauthAppName || selectedLabClientId}`
                   : `Sign in to continue to ${oauthAppName || selectedLabClientId}`}
               </span>
-            </div>
-          )}
-          {socialNotice && !pendingSocialToken && (
-            <div className="w-full max-w-md rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50 dark:bg-emerald-950/30 px-4 py-3 text-xs text-emerald-800 dark:text-emerald-200 leading-relaxed">
-              {socialNotice}
             </div>
           )}
           {pendingSocialToken ? (
@@ -1803,6 +1894,7 @@ export default function App() {
                         onDeleteApp={handleDeleteApp}
                         onToggleLock={handleToggleAppLock}
                         onToggleDisable={handleToggleAppDisable}
+                        onToggleCleanCard={isSuperAdmin ? handleToggleAppCleanCard : undefined}
                         onTestAppFlow={(clientId) => {
                           setSelectedLabClientId(clientId);
                           handleSelectTab('login_lab');
@@ -1886,6 +1978,8 @@ export default function App() {
                         connectors={connectors}
                         applications={applications}
                         authPolicy={authPolicy}
+                        isSuperAdmin={isSuperAdmin}
+                        quota={appQuota}
                         selectedClientId={selectedLabClientId}
                         onSelectClientId={setSelectedLabClientId}
                         onSaveTheme={handleSaveAppTheme}

@@ -8,7 +8,8 @@ export type ConsoleTabId =
   | 'users'
   | 'security'
   | 'login_lab'
-  | 'sdks';
+  | 'sdks'
+  | 'repo';
 
 export const DEVELOPER_ALLOWED_TABS: ReadonlyArray<ConsoleTabId> = [
   'applications',
@@ -24,6 +25,7 @@ export const DEFAULT_PLATFORM_TIERS: PlatformTierConfig[] = [
     description: 'Starter tier for personal projects & testing',
     descriptionZh: '个人开发与基础测试接入',
     maxApps: 2,
+    allowCleanCardPage: false,
     sortOrder: 1,
   },
   {
@@ -33,6 +35,7 @@ export const DEFAULT_PLATFORM_TIERS: PlatformTierConfig[] = [
     description: 'Production teams running multiple OAuth apps',
     descriptionZh: '成长型团队与多应用生产接入',
     maxApps: 10,
+    allowCleanCardPage: true,
     sortOrder: 2,
   },
   {
@@ -42,6 +45,7 @@ export const DEFAULT_PLATFORM_TIERS: PlatformTierConfig[] = [
     description: 'Commercial multi-product suites & SaaS tenants',
     descriptionZh: '商业多产品矩阵与高并发租户',
     maxApps: 50,
+    allowCleanCardPage: true,
     sortOrder: 3,
   },
   {
@@ -51,6 +55,7 @@ export const DEFAULT_PLATFORM_TIERS: PlatformTierConfig[] = [
     description: 'Unlimited OAuth client applications for enterprise scale',
     descriptionZh: '大型企业不限应用创建配额',
     maxApps: 0,
+    allowCleanCardPage: true,
     sortOrder: 4,
   },
 ];
@@ -59,6 +64,7 @@ export interface QuotaActorInput {
   role: PlatformRole | 'member';
   tierId?: string;
   maxAppsOverride?: number | null;
+  allowCleanCardOverride?: boolean | null;
   status?: 'active' | 'banned';
 }
 
@@ -95,6 +101,10 @@ export function sanitizePlatformTiers(input: unknown): PlatformTierConfig[] {
         : (fallback?.maxApps ?? 2);
     const parsedOrder = Number(raw.sortOrder);
     const sortOrder = Number.isFinite(parsedOrder) && parsedOrder > 0 ? Math.floor(parsedOrder) : i + 1;
+    const allowCleanCardPage =
+      typeof raw.allowCleanCardPage === 'boolean'
+        ? raw.allowCleanCardPage
+        : (fallback?.allowCleanCardPage ?? rawId !== 'free');
 
     normalized.push({
       id: rawId,
@@ -103,6 +113,7 @@ export function sanitizePlatformTiers(input: unknown): PlatformTierConfig[] {
       description,
       descriptionZh,
       maxApps,
+      allowCleanCardPage,
       sortOrder,
     });
   }
@@ -139,6 +150,7 @@ export function computeQuotaStatus(
       unlimited: true,
       remaining: null,
       canCreate: actor.status !== 'banned',
+      canUseCleanCard: actor.status !== 'banned',
       tierId: enterprise?.id || 'enterprise',
       tierName: enterprise?.name || 'Enterprise',
       tierNameZh: enterprise?.nameZh || '企业版',
@@ -158,6 +170,14 @@ export function computeQuotaStatus(
   const unlimited = limit === 0;
   const remaining = unlimited ? null : Math.max(0, limit - used);
   const canCreate = actor.status !== 'banned' && (unlimited || used < limit);
+  const tierCleanCard = Boolean(tier.allowCleanCardPage);
+  const canUseCleanCard =
+    actor.status !== 'banned' &&
+    (actor.allowCleanCardOverride === true
+      ? true
+      : actor.allowCleanCardOverride === false
+        ? false
+        : tierCleanCard);
 
   return {
     used,
@@ -165,11 +185,26 @@ export function computeQuotaStatus(
     unlimited,
     remaining,
     canCreate,
+    canUseCleanCard,
     tierId: tier.id,
     tierName: tier.name,
     tierNameZh: tier.nameZh,
     overrideActive: hasOverride,
   };
+}
+
+export function canApplicationUseCleanCard(
+  app: { ownerId?: string; cleanCardAuthorized?: boolean } | null | undefined,
+  owner: QuotaActorInput | null | undefined,
+  tiers: PlatformTierConfig[]
+): boolean {
+  if (!app) return false;
+  if (app.cleanCardAuthorized) return true;
+  if (!owner) {
+    // Legacy system apps without an explicit owner belong to super_admin
+    return !app.ownerId || app.ownerId === 'usr_super_admin';
+  }
+  return Boolean(computeQuotaStatus(owner, tiers, 0).canUseCleanCard);
 }
 
 export function canCreateApplication(

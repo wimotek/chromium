@@ -655,24 +655,35 @@ func isHTTPSRequest(r *http.Request) bool {
 	return detectRequestScheme(r) == "https"
 }
 
-func (s *appServer) isPublicHTTPS(r *http.Request) bool {
-	if isHTTPSRequest(r) {
+func isEmbeddedCrossSiteRequest(r *http.Request) bool {
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest")), "iframe") {
 		return true
 	}
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(s.cfgMgr.Get().IssuerURL)), "https://")
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+		return true
+	}
+	return false
 }
 
 func (s *appServer) setSessionCookie(w http.ResponseWriter, r *http.Request, tok string) {
-	if s.isPublicHTTPS(r) {
-		w.Header().Add("Set-Cookie", adminSessionCookieName+"="+tok+"; Path=/; Max-Age=604800; HttpOnly; Secure; SameSite=None; Partitioned")
+	if isHTTPSRequest(r) {
+		if isEmbeddedCrossSiteRequest(r) {
+			w.Header().Add("Set-Cookie", adminSessionCookieName+"="+tok+"; Path=/; Max-Age=604800; HttpOnly; Secure; SameSite=None; Partitioned")
+			return
+		}
+		w.Header().Add("Set-Cookie", adminSessionCookieName+"="+tok+"; Path=/; Max-Age=604800; HttpOnly; Secure; SameSite=Lax")
 		return
 	}
 	w.Header().Add("Set-Cookie", adminSessionCookieName+"="+tok+"; Path=/; Max-Age=604800; HttpOnly; SameSite=Lax")
 }
 
 func (s *appServer) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
-	if s.isPublicHTTPS(r) {
-		w.Header().Add("Set-Cookie", adminSessionCookieName+"=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned")
+	if isHTTPSRequest(r) {
+		if isEmbeddedCrossSiteRequest(r) {
+			w.Header().Add("Set-Cookie", adminSessionCookieName+"=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned")
+			return
+		}
+		w.Header().Add("Set-Cookie", adminSessionCookieName+"=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax")
 		return
 	}
 	w.Header().Add("Set-Cookie", adminSessionCookieName+"=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")

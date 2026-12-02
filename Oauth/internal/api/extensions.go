@@ -133,6 +133,17 @@ func (s *appServer) loadExtensionSettingsLocked(ctx context.Context) {
 			}
 		}
 	}
+	// Load application clean-card admin authorization overrides
+	if raw, ok, err := s.repo.GetSetting(ctx, "app_clean_card_authorized"); err == nil && ok && raw != "" {
+		var cleanMap map[string]bool
+		if json.Unmarshal([]byte(raw), &cleanMap) == nil {
+			for i := range s.apps {
+				if authorized, exists := cleanMap[s.apps[i].ID]; exists {
+					s.apps[i].CleanCardAuthorized = authorized
+				}
+			}
+		}
+	}
 	// Load per-user allowed methods
 	if raw, ok, err := s.repo.GetSetting(ctx, "user_allowed_methods"); err == nil && ok && raw != "" {
 		var mapMethods map[string]userAuthMethods
@@ -201,6 +212,21 @@ func (s *appServer) persistAppDisabledLocked() {
 	}
 }
 
+func (s *appServer) persistAppCleanCardAuthorizedLocked() {
+	if s.repo == nil {
+		return
+	}
+	cleanMap := make(map[string]bool, len(s.apps))
+	for _, a := range s.apps {
+		if a.CleanCardAuthorized {
+			cleanMap[a.ID] = true
+		}
+	}
+	if raw, err := json.Marshal(cleanMap); err == nil {
+		_ = s.repo.SetSetting(context.Background(), "app_clean_card_authorized", string(raw))
+	}
+}
+
 func (s *appServer) persistUserAllowedMethodsLocked() {
 	if s.repo == nil {
 		return
@@ -257,6 +283,46 @@ func (s *appServer) handleToggleAppLock(w http.ResponseWriter, r *http.Request) 
 				"locked":       s.apps[i].Locked,
 				"application":  s.serializeAppForActorLocked(s.apps[i], actor),
 				"applications": s.listAppsForActorLocked(actor),
+			})
+			return
+		}
+	}
+	writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found", "message": "Application not found"})
+}
+
+func (s *appServer) handleToggleAppCleanCard(w http.ResponseWriter, r *http.Request) {
+	key := strings.TrimSpace(r.PathValue("id"))
+	var body struct {
+		Authorized *bool `json:"authorized"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	actor, _, _ := s.resolveConsoleActorLocked(r)
+	if actor.Role != "super_admin" {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden", "message": "Only super administrators can authorize Clean Card Page access for applications."})
+		return
+	}
+
+	for i := range s.apps {
+		if s.apps[i].ID == key || s.apps[i].ClientID == key {
+			if body.Authorized != nil {
+				s.apps[i].CleanCardAuthorized = *body.Authorized
+			} else {
+				s.apps[i].CleanCardAuthorized = !s.apps[i].CleanCardAuthorized
+			}
+			if !s.isAppCleanCardEligibleLocked(s.apps[i]) && s.apps[i].LoginTheme != nil && s.apps[i].LoginTheme.CleanCardMode {
+				s.apps[i].LoginTheme.CleanCardMode = false
+				s.persistAppLocked(s.apps[i])
+			}
+			s.persistAppCleanCardAuthorizedLocked()
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":                  true,
+				"cleanCardAuthorized": s.apps[i].CleanCardAuthorized,
+				"cleanCardEligible":   s.isAppCleanCardEligibleLocked(s.apps[i]),
+				"application":         s.serializeAppForActorLocked(s.apps[i], actor),
+				"applications":        s.listAppsForActorLocked(actor),
 			})
 			return
 		}

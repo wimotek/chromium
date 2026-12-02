@@ -12,7 +12,6 @@ import {
   Layers,
   X,
   AlertTriangle,
-  AlertCircle,
   ArrowRight,
   Infinity as InfinityIcon,
 } from 'lucide-react';
@@ -24,6 +23,7 @@ import type {
   PlatformUser,
 } from '../types';
 import { TRANSLATIONS } from '../lib/i18n';
+import { toast } from '../lib/toast';
 
 interface PlatformUsersViewProps {
   locale: Locale;
@@ -38,6 +38,7 @@ interface PlatformUsersViewProps {
     role: PlatformRole;
     tierId: string;
     maxAppsOverride: number | null;
+    allowCleanCardOverride?: boolean | null;
   }) => Promise<void>;
   onUpdatePlatformUser: (
     userId: string,
@@ -46,6 +47,7 @@ interface PlatformUsersViewProps {
       role: PlatformRole;
       tierId: string;
       maxAppsOverride: number | null;
+      allowCleanCardOverride?: boolean | null;
     }
   ) => Promise<void>;
   onResetPlatformUserPassword: (userId: string, password: string) => Promise<void>;
@@ -87,7 +89,6 @@ export function PlatformUsersView({
   const [searchQuery, setSearchQuery] = useState('');
   const [tierFilter, setTierFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'banned'>('all');
-  const [notice, setNotice] = useState<{ text: string; isError?: boolean } | null>(null);
 
   // Create modal
   const [showCreate, setShowCreate] = useState(false);
@@ -97,6 +98,7 @@ export function PlatformUsersView({
   const [newRole, setNewRole] = useState<PlatformRole>('developer');
   const [newTierId, setNewTierId] = useState<string>('free');
   const [newOverride, setNewOverride] = useState<string>('');
+  const [newCleanCardOverride, setNewCleanCardOverride] = useState<'default' | 'allow' | 'deny'>('default');
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
 
@@ -106,6 +108,7 @@ export function PlatformUsersView({
   const [editRole, setEditRole] = useState<PlatformRole>('developer');
   const [editTierId, setEditTierId] = useState('free');
   const [editOverride, setEditOverride] = useState('');
+  const [editCleanCardOverride, setEditCleanCardOverride] = useState<'default' | 'allow' | 'deny'>('default');
   const [savingEdit, setSavingEdit] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
 
@@ -180,6 +183,7 @@ export function PlatformUsersView({
     setNewRole('developer');
     setNewTierId(platformTiers[0]?.id || 'free');
     setNewOverride('');
+    setNewCleanCardOverride('default');
     setCreateError(null);
     setShowCreate(true);
   }
@@ -190,6 +194,9 @@ export function PlatformUsersView({
     setEditRole(u.role);
     setEditTierId(u.tierId || platformTiers[0]?.id || 'free');
     setEditOverride(u.maxAppsOverride !== null && u.maxAppsOverride !== undefined ? String(u.maxAppsOverride) : '');
+    setEditCleanCardOverride(
+      u.allowCleanCardOverride === true ? 'allow' : u.allowCleanCardOverride === false ? 'deny' : 'default'
+    );
     setEditError(null);
   }
 
@@ -222,13 +229,21 @@ export function PlatformUsersView({
         role: newRole,
         tierId: newRole === 'super_admin' ? 'enterprise' : newTierId,
         maxAppsOverride: newRole === 'super_admin' ? null : parsedOverride.value,
+        allowCleanCardOverride:
+          newRole === 'super_admin'
+            ? null
+            : newCleanCardOverride === 'allow'
+              ? true
+              : newCleanCardOverride === 'deny'
+                ? false
+                : null,
       });
       setShowCreate(false);
-      setNotice({
-        text: isZh
+      toast.success(
+        isZh
           ? `已创建平台用户「${newEmail.trim()}」（等级：${getTierLabel(newRole === 'super_admin' ? 'enterprise' : newTierId)}）。`
-          : `Created platform user ${newEmail.trim()}.`,
-      });
+          : `Created platform user ${newEmail.trim()}.`
+      );
     } catch (err) {
       setCreateError(err instanceof Error ? err.message : 'Failed to create platform user');
     } finally {
@@ -254,12 +269,20 @@ export function PlatformUsersView({
         role: editRole,
         tierId: editRole === 'super_admin' ? 'enterprise' : editTierId,
         maxAppsOverride: editRole === 'super_admin' ? null : parsedOverride.value,
+        allowCleanCardOverride:
+          editRole === 'super_admin'
+            ? null
+            : editCleanCardOverride === 'allow'
+              ? true
+              : editCleanCardOverride === 'deny'
+                ? false
+                : null,
       });
-      setNotice({
-        text: isZh
+      toast.success(
+        isZh
           ? `已更新平台用户「${editingUser.email}」的等级与配额策略。`
-          : `Updated tier and quota policy for ${editingUser.email}.`,
-      });
+          : `Updated tier and quota policy for ${editingUser.email}.`
+      );
       setEditingUser(null);
     } catch (err) {
       setEditError(err instanceof Error ? err.message : 'Failed to update platform user');
@@ -283,11 +306,11 @@ export function PlatformUsersView({
     setSavingPwd(true);
     try {
       await onResetPlatformUserPassword(resetPwdUser.id, resetPwd);
-      setNotice({
-        text: isZh
+      toast.success(
+        isZh
           ? `已重置「${resetPwdUser.email}」的登录密码。`
-          : `Reset password for ${resetPwdUser.email}.`,
-      });
+          : `Reset password for ${resetPwdUser.email}.`
+      );
       setResetPwdUser(null);
       setResetPwd('');
       setResetPwdConfirm('');
@@ -301,24 +324,19 @@ export function PlatformUsersView({
   async function handleToggleStatus(u: PlatformUser) {
     const next = u.status === 'active' ? 'banned' : 'active';
     setTogglingId(u.id);
-    setNotice(null);
     try {
       await onTogglePlatformUserStatus(u.id, next);
-      setNotice({
-        text:
-          next === 'banned'
-            ? isZh
-              ? `已停用平台用户「${u.email}」，其控制台会话已立即失效。`
-              : `Suspended ${u.email} and revoked active console sessions.`
-            : isZh
-              ? `已恢复平台用户「${u.email}」的控制台访问权限。`
-              : `Restored console access for ${u.email}.`,
-      });
+      toast.success(
+        next === 'banned'
+          ? isZh
+            ? `已停用平台用户「${u.email}」，其控制台会话已立即失效。`
+            : `Suspended ${u.email} and revoked active console sessions.`
+          : isZh
+            ? `已恢复平台用户「${u.email}」的控制台访问权限。`
+            : `Restored console access for ${u.email}.`
+      );
     } catch (err) {
-      setNotice({
-        text: err instanceof Error ? err.message : 'Failed to update user status',
-        isError: true,
-      });
+      toast.error(err instanceof Error ? err.message : 'Failed to update user status');
     } finally {
       setTogglingId(null);
     }
@@ -327,21 +345,17 @@ export function PlatformUsersView({
   async function handleConfirmDelete() {
     if (!deleteUser) return;
     setDeleting(true);
-    setNotice(null);
     try {
       await onDeletePlatformUser(deleteUser.id, deleteCascade);
-      setNotice({
-        text: isZh
+      toast.success(
+        isZh
           ? `已删除平台用户「${deleteUser.email}」${deleteCascade && deleteUser.appCount > 0 ? `及其名下 ${deleteUser.appCount} 个应用` : ''}。`
-          : `Deleted platform user ${deleteUser.email}.`,
-      });
+          : `Deleted platform user ${deleteUser.email}.`
+      );
       setDeleteUser(null);
       setDeleteCascade(false);
     } catch (err) {
-      setNotice({
-        text: err instanceof Error ? err.message : 'Failed to delete platform user',
-        isError: true,
-      });
+      toast.error(err instanceof Error ? err.message : 'Failed to delete platform user');
       setDeleteUser(null);
     } finally {
       setDeleting(false);
@@ -355,11 +369,11 @@ export function PlatformUsersView({
     try {
       await onUpdateTiers(draftTiers);
       setShowTiersModal(false);
-      setNotice({
-        text: isZh
+      toast.success(
+        isZh
           ? '商业等级应用创建配额已更新，所有对应等级的平台用户实时生效。'
-          : 'Commercial tier quotas updated and applied immediately.',
-      });
+          : 'Commercial tier quotas updated and applied immediately.'
+      );
     } catch (err) {
       setTiersError(err instanceof Error ? err.message : 'Failed to update tier quotas');
     } finally {
@@ -425,35 +439,6 @@ export function PlatformUsersView({
         )}
       </div>
 
-      {/* Feedback Notice */}
-      {notice && (
-        <div
-          role={notice.isError ? 'alert' : 'status'}
-          className={`flex items-center justify-between gap-3 px-4 py-3 rounded-xl border text-xs ${
-            notice.isError
-              ? 'bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-900/60 text-red-700 dark:text-red-300'
-              : 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900/60 text-emerald-800 dark:text-emerald-300'
-          }`}
-        >
-          <div className="flex items-center gap-2 min-w-0">
-            {notice.isError ? (
-              <AlertCircle className="w-4 h-4 shrink-0" />
-            ) : (
-              <CheckCircle2 className="w-4 h-4 shrink-0" />
-            )}
-            <span className="leading-relaxed">{notice.text}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setNotice(null)}
-            aria-label="Dismiss notice"
-            className="p-1 opacity-70 hover:opacity-100 shrink-0"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      )}
-
       {/* Commercial Tier Quota Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         {platformTiers.map((tier) => {
@@ -503,6 +488,15 @@ export function PlatformUsersView({
                 <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
                   {isZh ? `${usersInTier} 位用户` : `${usersInTier} user(s)`}
                 </span>
+              </div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                {tier.allowCleanCardPage
+                  ? isZh
+                    ? '纯净卡片页（无顶栏）：支持'
+                    : 'Clean Card Page: Included'
+                  : isZh
+                    ? '纯净卡片页（无顶栏）：需升级或特批'
+                    : 'Clean Card Page: Upgrade / Admin only'}
               </div>
             </div>
           );
@@ -646,6 +640,16 @@ export function PlatformUsersView({
                               {isZh
                                 ? `特批配额: ${u.maxAppsOverride === 0 ? '不限' : u.maxAppsOverride}`
                                 : `Override: ${u.maxAppsOverride === 0 ? 'Unlimited' : u.maxAppsOverride}`}
+                            </span>
+                          )}
+                          {u.role !== 'super_admin' && u.allowCleanCardOverride === true && (
+                            <span className="text-[11px] text-indigo-700 dark:text-indigo-400 font-medium">
+                              {isZh ? '特批：纯净卡片页' : 'Override: Clean Card'}
+                            </span>
+                          )}
+                          {u.role !== 'super_admin' && u.allowCleanCardOverride === false && (
+                            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                              {isZh ? '已禁：纯净卡片页' : 'Clean Card Disabled'}
                             </span>
                           )}
                         </div>
@@ -895,20 +899,37 @@ export function PlatformUsersView({
               </div>
 
               {newRole === 'developer' && (
-                <div>
-                  <label htmlFor="pu-override" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                    {isZh ? '单用户特批配额覆盖（可选）' : 'Custom App Limit Override (Optional)'}
-                  </label>
-                  <input
-                    id="pu-override"
-                    type="number"
-                    min={0}
-                    max={100000}
-                    value={newOverride}
-                    onChange={(e) => setNewOverride(e.target.value)}
-                    placeholder={isZh ? '留空沿用等级默认，填 0 表示不限' : 'Leave blank for tier default; 0 = unlimited'}
-                    className="w-full min-h-[40px] px-3.5 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
-                  />
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label htmlFor="pu-override" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                      {isZh ? '单用户特批配额覆盖（可选）' : 'Custom App Limit Override'}
+                    </label>
+                    <input
+                      id="pu-override"
+                      type="number"
+                      min={0}
+                      max={100000}
+                      value={newOverride}
+                      onChange={(e) => setNewOverride(e.target.value)}
+                      placeholder={isZh ? '留空沿用默认，0 表示不限' : 'Blank = default; 0 = ∞'}
+                      className="w-full min-h-[40px] px-3.5 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="pu-clean-card" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                      {isZh ? '纯净卡片页（无顶栏）权限' : 'Clean Card Page Access'}
+                    </label>
+                    <select
+                      id="pu-clean-card"
+                      value={newCleanCardOverride}
+                      onChange={(e) => setNewCleanCardOverride(e.target.value as 'default' | 'allow' | 'deny')}
+                      className="w-full min-h-[40px] px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
+                    >
+                      <option value="default">{isZh ? '跟随商业等级默认' : 'Follow Tier Default'}</option>
+                      <option value="allow">{isZh ? '管理员特批允许' : 'Admin Override: Allow'}</option>
+                      <option value="deny">{isZh ? '禁止使用' : 'Admin Override: Deny'}</option>
+                    </select>
+                  </div>
                 </div>
               )}
 
@@ -1024,20 +1045,37 @@ export function PlatformUsersView({
               </div>
 
               {editRole === 'developer' && (
-                <div>
-                  <label htmlFor="edit-pu-override" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                    {isZh ? '自定义应用上限覆盖（留空则沿用等级默认）' : 'Custom App Limit Override (blank = tier default)'}
-                  </label>
-                  <input
-                    id="edit-pu-override"
-                    type="number"
-                    min={0}
-                    max={100000}
-                    value={editOverride}
-                    onChange={(e) => setEditOverride(e.target.value)}
-                    placeholder={isZh ? '留空沿用等级默认，0 表示不限' : 'Blank = tier default, 0 = unlimited'}
-                    className="w-full min-h-[40px] px-3.5 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
-                  />
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label htmlFor="edit-pu-override" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                      {isZh ? '自定义应用上限覆盖' : 'Custom App Limit Override'}
+                    </label>
+                    <input
+                      id="edit-pu-override"
+                      type="number"
+                      min={0}
+                      max={100000}
+                      value={editOverride}
+                      onChange={(e) => setEditOverride(e.target.value)}
+                      placeholder={isZh ? '留空沿用默认，0 表示不限' : 'Blank = default; 0 = ∞'}
+                      className="w-full min-h-[40px] px-3.5 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="edit-pu-clean-card" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                      {isZh ? '纯净卡片页（无顶栏）权限' : 'Clean Card Page Access'}
+                    </label>
+                    <select
+                      id="edit-pu-clean-card"
+                      value={editCleanCardOverride}
+                      onChange={(e) => setEditCleanCardOverride(e.target.value as 'default' | 'allow' | 'deny')}
+                      className="w-full min-h-[40px] px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
+                    >
+                      <option value="default">{isZh ? '跟随商业等级默认' : 'Follow Tier Default'}</option>
+                      <option value="allow">{isZh ? '管理员特批允许' : 'Admin Override: Allow'}</option>
+                      <option value="deny">{isZh ? '禁止使用' : 'Admin Override: Deny'}</option>
+                    </select>
+                  </div>
                 </div>
               )}
 
@@ -1285,6 +1323,26 @@ export function PlatformUsersView({
                       }}
                       className="w-full min-h-[34px] px-2.5 py-1 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
                     />
+                  </div>
+                  <div className="sm:col-span-12 pt-1 border-t border-slate-200/70 dark:border-slate-800/80">
+                    <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(tier.allowCleanCardPage)}
+                        onChange={(e) => {
+                          const checked = e.target.checked;
+                          setDraftTiers((prev) =>
+                            prev.map((item, i) => (i === idx ? { ...item, allowCleanCardPage: checked } : item))
+                          );
+                        }}
+                        className="rounded border-slate-300 dark:border-slate-700 text-indigo-600 focus:ring-indigo-500"
+                      />
+                      <span>
+                        {isZh
+                          ? '允许该等级用户开启「纯净卡片页（去掉顶栏）」'
+                          : 'Allow Clean Card Page (no header) for this tier'}
+                      </span>
+                    </label>
                   </div>
                 </div>
               ))}

@@ -22,8 +22,12 @@ import {
   Link2,
   RefreshCw,
   Trash2,
+  Lock,
+  LayoutTemplate,
+  ExternalLink,
 } from 'lucide-react';
 import type {
+  AppQuotaStatus,
   AuthPolicyConfig,
   Locale,
   LoginThemeConfig,
@@ -47,6 +51,7 @@ import {
 } from '../lib/loginTheme';
 import { HostedLoginCard } from './HostedLoginCard';
 import { CollapsibleCodeBlock } from './CollapsibleCodeBlock';
+import { toast } from '../lib/toast';
 
 type LabRightTab = 'theme' | 'ai_api' | 'trace';
 
@@ -62,9 +67,11 @@ interface LoginLabViewProps {
   selectedClientId: string;
   onSelectClientId: (clientId: string) => void;
   onSaveTheme: (clientId: string, theme: LoginThemeConfig) => Promise<void>;
+  isSuperAdmin?: boolean;
+  quota?: AppQuotaStatus | null;
   onUpdateIssuerUrl?: (nextIssuerUrl: string, autoDetect?: boolean) => Promise<void>;
-  onPasswordSignIn: (email: string, password: string) => Promise<void>;
-  onSocialSignIn: (provider: string) => Promise<void>;
+  onPasswordSignIn?: (email: string, password: string) => Promise<void>;
+  onSocialSignIn?: (provider: string) => Promise<void> | void;
   onAuthCompleted?: (result: { user: any; sessionToken: string; trace: OidcFlowTrace }) => void;
   latestTrace: OidcFlowTrace | null;
 }
@@ -79,6 +86,8 @@ export function LoginLabView({
   selectedClientId,
   onSelectClientId,
   onSaveTheme,
+  isSuperAdmin = false,
+  quota = null,
   onPasswordSignIn,
   onSocialSignIn,
   onAuthCompleted,
@@ -92,6 +101,7 @@ export function LoginLabView({
   const [viewport, setViewport] = useState<'desktop' | 'mobile'>('desktop');
   const [rtl, setRtl] = useState(false);
   const [rightTab, setRightTab] = useState<LabRightTab>('theme');
+  const [busyProvider, setBusyProvider] = useState<string | null>(null);
 
   const selectedApp = useMemo(
     () => applications.find((a) => a.clientId === selectedClientId) || applications[0],
@@ -102,8 +112,6 @@ export function LoginLabView({
     normalizeLoginTheme(selectedApp?.loginTheme || DEFAULT_LOGIN_THEME)
   );
   const [savingTheme, setSavingTheme] = useState(false);
-  const [saveNotice, setSaveNotice] = useState<string | null>(null);
-  const [saveError, setSaveError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [jsonModalOpen, setJsonModalOpen] = useState(false);
   const [jsonInputText, setJsonInputText] = useState('');
@@ -123,8 +131,6 @@ export function LoginLabView({
   } | null>(null);
   const [creatingHandoff, setCreatingHandoff] = useState(false);
   const [checkingHandoff, setCheckingHandoff] = useState(false);
-  const [handoffError, setHandoffError] = useState<string | null>(null);
-  const [handoffNotice, setHandoffNotice] = useState<string | null>(null);
   const jsonFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const prevClientIdRef = useRef<string | undefined>(selectedApp?.clientId);
@@ -132,11 +138,7 @@ export function LoginLabView({
     setDraftTheme(normalizeLoginTheme(selectedApp?.loginTheme || DEFAULT_LOGIN_THEME));
     if (prevClientIdRef.current !== selectedApp?.clientId) {
       prevClientIdRef.current = selectedApp?.clientId;
-      setSaveNotice(null);
-      setSaveError(null);
       setHandoffData(null);
-      setHandoffError(null);
-      setHandoffNotice(null);
     }
   }, [selectedApp?.clientId, selectedApp?.loginTheme]);
 
@@ -144,6 +146,13 @@ export function LoginLabView({
   const activeAppName = selectedApp?.name || 'wimotek/Oauth';
   const activeRedirectUri = selectedApp?.redirectUris?.[0] || 'https://app.example.com/auth/callback';
   const cleanIssuer = resolveEffectiveIssuerUrl(issuerUrl);
+  const canEnableCleanCard = Boolean(
+    isSuperAdmin ||
+      selectedApp?.cleanCardEligible ||
+      selectedApp?.cleanCardAuthorized ||
+      quota?.canUseCleanCard
+  );
+  const effectivePreviewCleanCard = Boolean(draftTheme.cleanCardMode && canEnableCleanCard);
 
   function buildAdminRequestHeaders(withJson = false): Record<string, string> {
     const h: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
@@ -156,8 +165,6 @@ export function LoginLabView({
 
   async function handleGenerateOneTimeHandoff() {
     setCreatingHandoff(true);
-    setHandoffError(null);
-    setHandoffNotice(null);
     try {
       const res = await fetch(`/api/applications/${encodeURIComponent(activeClientId)}/ai-handoff-token`, {
         method: 'POST',
@@ -183,8 +190,13 @@ export function LoginLabView({
         expiresInMinutes: data.expiresInMinutes || 30,
         burned: false,
       });
+      toast.success(
+        isZh
+          ? `已生成一次性 AI 链接（有效期 ${data.expiresInMinutes || 30} 分钟，提交后自动销毁）。`
+          : `Generated one-time AI handoff link (valid for ${data.expiresInMinutes || 30}m, burns on submit).`
+      );
     } catch (err) {
-      setHandoffError(err instanceof Error ? err.message : 'Failed to create one-time AI link');
+      toast.error(err instanceof Error ? err.message : 'Failed to create one-time AI link');
     } finally {
       setCreatingHandoff(false);
     }
@@ -193,7 +205,6 @@ export function LoginLabView({
   async function handleRefreshHandoffStatus() {
     if (!handoffData) return;
     setCheckingHandoff(true);
-    setHandoffError(null);
     try {
       const res = await fetch(`/api/applications/${encodeURIComponent(activeClientId)}/ai-handoff-tokens`, {
         credentials: 'same-origin',
@@ -213,17 +224,20 @@ export function LoginLabView({
               setDraftTheme(normalizeLoginTheme(themeJson.theme));
             }
           }
-          setHandoffNotice(
+          toast.success(
             isZh
               ? 'AI 已提交新样式并自动销毁该临时密钥，左侧实时预览已同步为最新主题。'
               : 'AI submitted the new theme and burned this temporary token. The live preview has been updated.'
           );
         } else if (found && found.expired) {
           setHandoffData((prev) => (prev ? { ...prev, burned: true } : prev));
+          toast.warning(isZh ? '该临时 AI 链接已过期失效。' : 'This temporary AI link has expired.');
+        } else {
+          toast.info(isZh ? '链接仍处于有效等待状态，AI 尚未提交样式。' : 'Link is still active and waiting for AI submission.');
         }
       }
     } catch {
-      // ignore transient poll failures
+      toast.error(isZh ? '检查链接状态失败，请稍后重试。' : 'Failed to check link status.');
     } finally {
       setCheckingHandoff(false);
     }
@@ -231,9 +245,8 @@ export function LoginLabView({
 
   async function handleRevokeHandoff() {
     if (!handoffData) return;
-    setHandoffError(null);
     try {
-      await fetch(
+      const res = await fetch(
         `/api/applications/${encodeURIComponent(activeClientId)}/ai-handoff-token/${encodeURIComponent(handoffData.id)}`,
         {
           method: 'DELETE',
@@ -241,10 +254,14 @@ export function LoginLabView({
           headers: buildAdminRequestHeaders(false),
         }
       );
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.message || 'Failed to revoke token');
+      }
       setHandoffData((prev) => (prev ? { ...prev, burned: true, burnedAt: new Date().toISOString() } : prev));
-      setHandoffNotice(isZh ? '临时链接已手动销毁，不可再读取或提交样式。' : 'Temporary link manually burned.');
+      toast.warning(isZh ? '临时链接已手动销毁，不可再读取或提交样式。' : 'Temporary link manually burned.');
     } catch (err) {
-      setHandoffError(err instanceof Error ? err.message : 'Failed to revoke token');
+      toast.error(err instanceof Error ? err.message : 'Failed to revoke token');
     }
   }
 
@@ -285,15 +302,23 @@ export function LoginLabView({
     ? `[data-wimotek-canvas="${canvasScope}"] { background-color: ${draftTheme.backgroundColor}; }`
     : '';
 
+  async function handleSignIn(provider: string) {
+    if (!onSocialSignIn) return;
+    setBusyProvider(provider);
+    try {
+      await onSocialSignIn(provider);
+    } finally {
+      setBusyProvider(null);
+    }
+  }
+
   async function handleSaveThemeClick() {
     setSavingTheme(true);
-    setSaveNotice(null);
-    setSaveError(null);
     try {
       await onSaveTheme(activeClientId, normalizeLoginTheme(draftTheme));
-      setSaveNotice(isZh ? `已保存到 ${activeClientId} 并实时生效` : `Saved theme for ${activeClientId}`);
+      toast.success(isZh ? `已保存到 ${activeClientId} 并实时生效` : `Saved theme for ${activeClientId}`);
     } catch (err) {
-      setSaveError(err instanceof Error ? err.message : 'Failed to save theme');
+      toast.error(err instanceof Error ? err.message : 'Failed to save theme');
     } finally {
       setSavingTheme(false);
     }
@@ -307,8 +332,7 @@ export function LoginLabView({
         footerText: `${activeAppName} · wimotek/Oauth`,
       })
     );
-    setSaveNotice(null);
-    setSaveError(null);
+    toast.info(isZh ? '已恢复默认主题预览，点击保存即可生效。' : 'Reset preview to default theme. Click Save to apply.');
   }
 
   function handleCopy(id: string, text: string) {
@@ -321,7 +345,6 @@ export function LoginLabView({
 
   function patchTheme<K extends keyof LoginThemeConfig>(key: K, value: LoginThemeConfig[K]) {
     setDraftTheme((prev) => ({ ...prev, [key]: value }));
-    setSaveNotice(null);
   }
 
   const parsedJsonPreview = useMemo(() => {
@@ -355,11 +378,10 @@ export function LoginLabView({
     }
     setDraftTheme(result.theme);
     setJsonImportError(null);
-    setSaveError(null);
     setRightTab('theme');
 
     if (!andSave) {
-      setSaveNotice(
+      toast.info(
         isZh
           ? `已导入 ${result.matchedKeys.length} 个主题字段到实时预览，确认后点击保存即可生效。`
           : `Imported ${result.matchedKeys.length} theme fields into live preview. Click Save to persist.`
@@ -371,7 +393,7 @@ export function LoginLabView({
     setImportingSave(true);
     void onSaveTheme(activeClientId, result.theme)
       .then(() => {
-        setSaveNotice(
+        toast.success(
           isZh
             ? `已导入 JSON 并保存到 ${activeClientId} 实时生效`
             : `Imported JSON and saved theme for ${activeClientId}`
@@ -400,6 +422,7 @@ export function LoginLabView({
 
   return (
     <div className="space-y-6">
+      {/* Header + Toolbar */}
       <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
         <div>
           <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
@@ -478,8 +501,10 @@ export function LoginLabView({
         </div>
       </div>
 
+      {/* Main Workspace: Live Hosted Login Canvas (7 cols) + Studio / AI Prompts / Trace Panel (5 cols) */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
         <div className="xl:col-span-7 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden bg-white dark:bg-[#111827] shadow-xs">
+          {/* Simulated Browser Bar showing per-client_id routing */}
           <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0D1321] flex items-center justify-between gap-3">
             <div className="flex items-center gap-1.5 shrink-0" aria-hidden="true">
               <span className="w-2.5 h-2.5 rounded-full bg-slate-300 dark:bg-slate-700" />
@@ -492,12 +517,38 @@ export function LoginLabView({
                 {cleanIssuer}/oauth/authorize?client_id={activeClientId}
               </span>
             </div>
-            <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 shrink-0 hidden sm:inline">
-              {draftTheme.layout}
-            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 hidden sm:inline">
+                {effectivePreviewCleanCard
+                  ? isZh
+                    ? '纯净卡片页'
+                    : 'clean-card'
+                  : draftTheme.layout}
+              </span>
+              <a
+                href={`/?client_id=${encodeURIComponent(activeClientId)}&preview=1`}
+                target="_blank"
+                rel="noopener noreferrer"
+                title={isZh ? '在新标签页预览此应用的独立托管登录页' : 'Preview standalone hosted login page'}
+                className="p-1 rounded border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-white dark:hover:bg-slate-800 transition-colors"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+              </a>
+            </div>
           </div>
 
           {canvasStyleTag && <style>{canvasStyleTag}</style>}
+          {!effectivePreviewCleanCard && (
+            <div className="px-4 py-2 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+              <div className="flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-200">
+                <span className="w-4 h-4 rounded bg-indigo-600 inline-block" aria-hidden="true" />
+                <span>wimotek/Oauth</span>
+              </div>
+              <div className="flex items-center gap-2 text-[10px] opacity-70">
+                <span>{isZh ? '标准顶栏（开启纯净卡片页可隐藏）' : 'Standard header (hide via Clean Card Page)'}</span>
+              </div>
+            </div>
+          )}
           <div
             data-wimotek-canvas={canvasScope}
             className="bg-slate-100/80 dark:bg-[#0B0F19] p-5 sm:p-8 flex justify-center items-center min-h-[540px] transition-colors"
@@ -520,14 +571,17 @@ export function LoginLabView({
                 rtl={rtl}
                 compact={viewport === 'mobile'}
                 onPasswordSignIn={onPasswordSignIn}
-                onSocialSignIn={onSocialSignIn}
+                onSocialSignIn={handleSignIn}
                 onAuthCompleted={onAuthCompleted}
+                busyProvider={busyProvider}
               />
             </div>
           </div>
         </div>
 
+        {/* Right Panel: Theme Studio / AI Prompts & API / Live OIDC Trace */}
         <section className="xl:col-span-5 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          {/* Mode Tabs */}
           <div
             role="tablist"
             aria-label="Login Lab tools"
@@ -579,8 +633,10 @@ export function LoginLabView({
           </div>
 
           <div className="p-5 space-y-5">
+            {/* TAB 1: THEME STUDIO */}
             {rightTab === 'theme' && (
               <div className="space-y-4 text-xs">
+                {/* Curated Style Presets */}
                 <div>
                   <div className="font-medium text-slate-700 dark:text-slate-300 mb-2">
                     {isZh ? '一键风格预设' : 'Quick Style Presets'}
@@ -605,6 +661,7 @@ export function LoginLabView({
                   </div>
                 </div>
 
+                {/* Layout Selector */}
                 <div>
                   <div className="font-medium text-slate-700 dark:text-slate-300 mb-2">
                     {isZh ? '页面排版结构' : 'Layout Structure'}
@@ -634,6 +691,62 @@ export function LoginLabView({
                   </div>
                 </div>
 
+                {/* Clean Card Page (No Header) — Upgraded Tier / Admin Designated */}
+                <div
+                  className={`rounded-lg border p-3 space-y-2 ${
+                    canEnableCleanCard
+                      ? 'border-indigo-200/80 dark:border-indigo-900/60 bg-indigo-50/40 dark:bg-indigo-950/15'
+                      : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-white">
+                        {canEnableCleanCard ? (
+                          <LayoutTemplate className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                        ) : (
+                          <Lock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                        )}
+                        <span>{isZh ? '纯净卡片页（去掉顶栏）' : 'Clean Card Page (No Header)'}</span>
+                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-amber-100/80 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300">
+                          {isZh ? '高级 / 管理员指定' : 'Pro+ / Admin'}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
+                        {canEnableCleanCard
+                          ? isZh
+                            ? '开启后，该应用的托管登录页隐藏顶部栏与多余提示，仅居中显示登录卡片，体验如同集成网站本地登录页。'
+                            : 'Hides the top header bar and extra chrome on this app’s hosted login page so only the centered login card renders.'
+                          : isZh
+                            ? '仅限高级/升级套餐用户（Pro 及以上）或由管理员在「平台用户 / OAuth 应用」中特批授权后开启。'
+                            : 'Requires an upgraded tier (Pro+) or explicit administrator authorization on your account or application.'}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={effectivePreviewCleanCard}
+                      aria-label={isZh ? '切换纯净卡片页模式' : 'Toggle Clean Card Page mode'}
+                      disabled={!canEnableCleanCard}
+                      onClick={() => patchTheme('cleanCardMode', !draftTheme.cleanCardMode)}
+                      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-500/40 ${
+                        !canEnableCleanCard
+                          ? 'bg-slate-200 dark:bg-slate-800 cursor-not-allowed opacity-60'
+                          : draftTheme.cleanCardMode
+                            ? 'bg-indigo-600 cursor-pointer'
+                            : 'bg-slate-300 dark:bg-slate-700 cursor-pointer'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+                          effectivePreviewCleanCard ? 'translate-x-4.5' : 'translate-x-1'
+                        }`}
+                      />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Surface, Radius, Font, Social Grid */}
                 <div className="grid grid-cols-2 gap-3">
                   <div>
                     <label htmlFor="theme-surface" className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
@@ -699,6 +812,7 @@ export function LoginLabView({
                   </div>
                 </div>
 
+                {/* Color Pickers */}
                 <div>
                   <div className="font-medium text-slate-700 dark:text-slate-300 mb-2">
                     {isZh ? '品牌配色 (HEX)' : 'Brand Palette (HEX)'}
@@ -737,6 +851,7 @@ export function LoginLabView({
                   </div>
                 </div>
 
+                {/* Brand Copy & Logo */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label htmlFor="theme-brand-title" className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
@@ -819,6 +934,7 @@ export function LoginLabView({
                   </div>
                 </div>
 
+                {/* Scoped Custom CSS */}
                 <div>
                   <label htmlFor="theme-custom-css" className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
                     {isZh ? '自定义 CSS（安全过滤，支持选择器微调）' : 'Scoped Custom CSS (sanitized)'}
@@ -833,19 +949,7 @@ export function LoginLabView({
                   />
                 </div>
 
-                {saveNotice && (
-                  <div className="flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900/60 rounded-lg px-3 py-2">
-                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                    <span>{saveNotice}</span>
-                  </div>
-                )}
-
-                {saveError && (
-                  <div className="text-red-700 dark:text-red-400 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 rounded-lg px-3 py-2">
-                    {saveError}
-                  </div>
-                )}
-
+                {/* Save / Reset Actions */}
                 <div className="flex items-center gap-2 pt-1">
                   <button
                     type="button"
@@ -876,8 +980,10 @@ export function LoginLabView({
               </div>
             )}
 
+            {/* TAB 2: AI PROMPTS & THEME REST API */}
             {rightTab === 'ai_api' && (
               <div className="space-y-4 text-xs">
+                {/* Burn-After-Use One-Time AI Handoff Link (Single-Site Theme Scope) */}
                 <div className="border border-indigo-200/80 dark:border-indigo-900/70 rounded-lg overflow-hidden bg-indigo-50/30 dark:bg-indigo-950/15">
                   <div className="px-3.5 py-2.5 bg-indigo-50/70 dark:bg-[#0F172A] border-b border-indigo-200/70 dark:border-indigo-900/60 flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-white">
@@ -894,8 +1000,8 @@ export function LoginLabView({
                   <div className="p-3 space-y-2.5">
                     <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
                       {isZh
-                        ? '生成单个临时链接发给 AI：AI 读取该链接即可获取全部提示词（含 5 项后台配置、在业务站后台创建方式 A/B 切换设置、新用户绑定/注册与解绑），并直接提交当前站点登录页样式（即使该站点已上锁也可修改）；提交成功后密钥立即销毁，无法访问其他应用或用户数据。'
-                        : 'Generate a single temporary link for your AI coding agent: reading it loads all prompts (5 admin settings, creating the Mode A/B switch in the integrated site’s admin backend, first-time bind/register & unlink) and lets the AI POST this site’s login theme once (even when the site is locked)—burning the key immediately on success.'}
+                        ? '生成单个临时链接发给 AI：AI 读取该链接即可获取全部提示词（含 4 项后台配置、在原本地登录页增加统一登录入口、新用户绑定/注册与解绑），并直接提交当前站点登录页样式（即使该站点已上锁也可修改）；提交成功后密钥立即销毁，无法访问其他应用或用户数据。'
+                        : 'Generate a single temporary link for your AI coding agent: reading it loads all prompts (4 admin settings, adding an SSO login button on the existing local login page, first-time bind/register & unlink) and lets the AI POST this site’s login theme once (even when the site is locked)—burning the key immediately on success.'}
                     </p>
 
                     <div className="flex flex-wrap items-center gap-2">
@@ -921,18 +1027,6 @@ export function LoginLabView({
                         </span>
                       </button>
                     </div>
-
-                    {handoffError && (
-                      <div className="p-2 rounded-md bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/60 text-[11px] text-red-700 dark:text-red-400">
-                        {handoffError}
-                      </div>
-                    )}
-
-                    {handoffNotice && (
-                      <div className="p-2 rounded-md bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/60 text-[11px] text-emerald-700 dark:text-emerald-300">
-                        {handoffNotice}
-                      </div>
-                    )}
 
                     {handoffData && handoffData.clientId === activeClientId && (
                       <div className="p-2.5 rounded-lg bg-white dark:bg-[#0B0F19] border border-slate-200 dark:border-slate-800 space-y-2">
@@ -1039,6 +1133,7 @@ export function LoginLabView({
                   </div>
                 </div>
 
+                {/* Prompt 1: AI Auto Style Matching */}
                 <CollapsibleCodeBlock
                   locale={locale}
                   variant="card"
@@ -1059,6 +1154,7 @@ export function LoginLabView({
                   }
                 />
 
+                {/* Prompt 2: AI OIDC Integration */}
                 <CollapsibleCodeBlock
                   locale={locale}
                   variant="card"
@@ -1081,6 +1177,7 @@ export function LoginLabView({
               </div>
             )}
 
+            {/* TAB 3: LIVE OIDC TRACE */}
             {rightTab === 'trace' && (
               <div className="space-y-4">
                 <div className="flex items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
@@ -1099,7 +1196,9 @@ export function LoginLabView({
                   <div className="py-12 text-center space-y-2">
                     <ShieldCheck className="w-8 h-8 mx-auto text-slate-300 dark:text-slate-700" />
                     <p className="text-sm text-slate-600 dark:text-slate-400">
-                      Authenticate using any configured method on the left to inspect the live OIDC Authorization Code + PKCE (S256) trace.
+                      {isZh
+                        ? '在左侧登录卡片中触发任意认证方式，即可查看实时 OIDC 授权码 + PKCE (S256) 签发链路追踪。'
+                        : 'Trigger any authentication method in the hosted login card on the left to execute and inspect a live OIDC Authorization Code + PKCE (S256) flow.'}
                     </p>
                   </div>
                 ) : (

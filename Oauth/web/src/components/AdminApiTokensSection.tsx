@@ -13,6 +13,7 @@ import {
   Cpu,
 } from 'lucide-react';
 import type { Locale } from '../types';
+import { toast } from '../lib/toast';
 import { CollapsibleCodeBlock } from './CollapsibleCodeBlock';
 
 export interface AdminApiTokenDTO {
@@ -64,7 +65,7 @@ function TokenManagerBody({
     return `${base}/api/mcp`;
   });
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
 
   const [name, setName] = useState('');
   const [expiresInDays, setExpiresInDays] = useState<number>(90);
@@ -87,7 +88,6 @@ function TokenManagerBody({
 
   const fetchTokens = useCallback(async () => {
     setLoading(true);
-    setError(null);
     try {
       const res = await fetch('/api/admin/tokens', {
         credentials: 'include',
@@ -95,7 +95,7 @@ function TokenManagerBody({
       });
       const data = await res.json();
       if (!res.ok) {
-        setError(data.message || (isZh ? '加载 Admin API Token 失败' : 'Failed to load Admin API tokens'));
+        toast.error(data.message || (isZh ? '加载 Admin API Token 失败' : 'Failed to load Admin API tokens'));
         return;
       }
       setTokens(Array.isArray(data.tokens) ? data.tokens : []);
@@ -103,7 +103,7 @@ function TokenManagerBody({
         setMcpEndpoint(data.mcpEndpoint);
       }
     } catch {
-      setError(isZh ? '无法连接后端服务' : 'Network error loading API tokens');
+      toast.error(isZh ? '无法连接后端服务' : 'Network error loading API tokens');
     } finally {
       setLoading(false);
     }
@@ -117,11 +117,11 @@ function TokenManagerBody({
     e.preventDefault();
     const clean = name.trim();
     if (!clean) {
-      setError(isZh ? '请先输入 Token 名称（如 Cursor MCP）' : 'Please enter a token name');
+      setFormError(isZh ? '请先输入 Token 名称（如 Cursor MCP）' : 'Please enter a token name');
       return;
     }
     setCreating(true);
-    setError(null);
+    setFormError(null);
     try {
       const res = await fetch('/api/admin/tokens', {
         method: 'POST',
@@ -135,7 +135,7 @@ function TokenManagerBody({
       });
       const data = await res.json();
       if (!res.ok || !data.token) {
-        setError(data.message || (isZh ? '生成 Token 失败' : 'Failed to create token'));
+        setFormError(data.message || (isZh ? '生成 Token 失败' : 'Failed to create token'));
         return;
       }
       setNewlyCreatedToken(data.token);
@@ -145,8 +145,13 @@ function TokenManagerBody({
       }
       setName('');
       onTokenCreated?.(data.token);
+      toast.success(
+        isZh
+          ? `已生成 Admin Token「${clean}」，请及时复制保存。`
+          : `Created Admin Token "${clean}". Copy and store it now.`
+      );
     } catch {
-      setError(isZh ? '生成 Token 时发生网络错误' : 'Network error while creating token');
+      setFormError(isZh ? '生成 Token 时发生网络错误' : 'Network error while creating token');
     } finally {
       setCreating(false);
     }
@@ -154,7 +159,6 @@ function TokenManagerBody({
 
   async function handleRevoke(id: string) {
     setRevokingId(id);
-    setError(null);
     try {
       const res = await fetch(`/api/admin/tokens/${encodeURIComponent(id)}`, {
         method: 'DELETE',
@@ -163,13 +167,14 @@ function TokenManagerBody({
       });
       const data = await res.json();
       if (!res.ok) {
-        setError(data.message || (isZh ? '吊销失败' : 'Failed to revoke token'));
+        toast.error(data.message || (isZh ? '吊销失败' : 'Failed to revoke token'));
         return;
       }
       setTokens(Array.isArray(data.tokens) ? data.tokens : tokens.filter((t) => t.id !== id));
       setConfirmRevokeId(null);
+      toast.success(isZh ? 'Admin Token 已立即吊销失效。' : 'Admin token revoked immediately.');
     } catch {
-      setError(isZh ? '吊销时发生网络错误' : 'Network error revoking token');
+      toast.error(isZh ? '吊销时发生网络错误' : 'Network error revoking token');
     } finally {
       setRevokingId(null);
     }
@@ -241,14 +246,13 @@ function TokenManagerBody({
             <span>{creating ? (isZh ? '生成中...' : 'Minting...') : isZh ? '生成 Admin Token' : 'Generate Token'}</span>
           </button>
         </div>
+        {formError && (
+          <div role="alert" className="sm:col-span-12 flex items-center gap-1.5 text-xs text-red-600 dark:text-red-400">
+            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+            <span>{formError}</span>
+          </div>
+        )}
       </form>
-
-      {error && (
-        <div className="flex items-center gap-2 text-xs rounded-lg px-3.5 py-2.5 border text-red-700 dark:text-red-400 bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-900/50">
-          <AlertCircle className="w-4 h-4 shrink-0" />
-          <span>{error}</span>
-        </div>
-      )}
 
       {/* One-time reveal banner after creating a token */}
       {newlyCreatedToken && (

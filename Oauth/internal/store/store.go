@@ -259,21 +259,16 @@ func (r *SQLRepository) Migrate(ctx context.Context) error {
 			cache_value TEXT NOT NULL,
 			expires_at BIGINT NOT NULL
 		);`,
-		`CREATE INDEX IF NOT EXISTS idx_sys_caches_expires ON sys_caches (expires_at);`,
-		`CREATE INDEX IF NOT EXISTS idx_oauth_apps_owner ON oauth_applications (owner_id);`,
-		`CREATE INDEX IF NOT EXISTS idx_platform_users_tier ON platform_users (tier_id, status);`,
 	}
 
 	for _, q := range stmts {
-		if r.driver == "mysql" && strings.HasPrefix(q, "CREATE INDEX IF NOT EXISTS") {
-			continue
-		}
 		if _, err := r.db.ExecContext(ctx, q); err != nil {
 			return fmt.Errorf("migration failed: %w", err)
 		}
 	}
 
 	// Safe additive migrations for upgrading existing databases created by earlier releases.
+	// Must execute BEFORE creating indexes on newly added columns (e.g. oauth_applications.owner_id).
 	additive := []string{
 		`ALTER TABLE users ADD COLUMN role VARCHAR(32) NOT NULL DEFAULT 'member'`,
 		`ALTER TABLE users ADD COLUMN last_login_at BIGINT NOT NULL DEFAULT 0`,
@@ -294,6 +289,25 @@ func (r *SQLRepository) Migrate(ctx context.Context) error {
 				continue
 			}
 			return fmt.Errorf("additive migration failed (%s): %w", alter, err)
+		}
+	}
+
+	// Backfill legacy OAuth applications created prior to multi-user support to the primary super_admin.
+	if _, err := r.db.ExecContext(ctx, `UPDATE oauth_applications SET owner_id = 'usr_super_admin' WHERE owner_id IS NULL OR owner_id = ''`); err != nil {
+		return fmt.Errorf("owner_id backfill failed: %w", err)
+	}
+
+	indexes := []string{
+		`CREATE INDEX IF NOT EXISTS idx_sys_caches_expires ON sys_caches (expires_at);`,
+		`CREATE INDEX IF NOT EXISTS idx_oauth_apps_owner ON oauth_applications (owner_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_platform_users_tier ON platform_users (tier_id, status);`,
+	}
+	for _, q := range indexes {
+		if r.driver == "mysql" && strings.HasPrefix(q, "CREATE INDEX IF NOT EXISTS") {
+			continue
+		}
+		if _, err := r.db.ExecContext(ctx, q); err != nil {
+			return fmt.Errorf("index migration failed: %w", err)
 		}
 	}
 	return nil

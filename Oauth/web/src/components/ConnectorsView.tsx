@@ -36,6 +36,7 @@ import {
   type OidcDiscoveryResult,
 } from '../lib/connectorAutoConfig';
 import { getIssuerMismatchInfo } from '../lib/loginTheme';
+import { toast } from '../lib/toast';
 import { ProviderIcon } from './ProviderIcons';
 import { CollapsibleCodeBlock } from './CollapsibleCodeBlock';
 
@@ -101,24 +102,18 @@ export function ConnectorsView({
   const [draftSecret, setDraftSecret] = useState('');
   const [draftExtra, setDraftExtra] = useState<Record<string, string>>(selected?.extra || {});
   const [saving, setSaving] = useState(false);
-  const [savedNotice, setSavedNotice] = useState(false);
 
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [discovering, setDiscovering] = useState(false);
   const [showAuthPreview, setShowAuthPreview] = useState(false);
 
+  // Smart Auto-Import state (Logto-style JSON / Google client_secret.json / Apple .p8 / .env)
   const [importText, setImportText] = useState('');
-  const [importFeedback, setImportFeedback] = useState<{
-    ok: boolean;
-    summary: string;
-    warnings: string[];
-  } | null>(null);
   const [exportFormat, setExportFormat] = useState<'json' | 'env'>('json');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [confirmDeleteConn, setConfirmDeleteConn] = useState<SocialConnector | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
-  const [actionNotice, setActionNotice] = useState<{ text: string; isError?: boolean } | null>(null);
 
   // Microsoft Entra ID Graph API Auto-Registration state
   const [showMsAutoReg, setShowMsAutoReg] = useState(false);
@@ -141,6 +136,7 @@ export function ConnectorsView({
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
 
+  // Logto-style Add Connector Catalog + OIDC Discovery
   const [showAddCustom, setShowAddCustom] = useState(false);
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>('feishu');
   const [customName, setCustomName] = useState('Feishu / Lark');
@@ -213,8 +209,6 @@ export function ConnectorsView({
     setDraftClientId(c.clientId);
     setDraftSecret('');
     setDraftExtra({ ...c.extra });
-    setSavedNotice(false);
-    setImportFeedback(null);
     setShowAuthPreview(false);
   }
 
@@ -226,14 +220,20 @@ export function ConnectorsView({
   }
 
   async function handleToggle(c: SocialConnector) {
-    setActionNotice(null);
+    const nextEnabled = !c.enabled;
     try {
-      await onUpdateConnector(c.id, { enabled: !c.enabled });
+      await onUpdateConnector(c.id, { enabled: nextEnabled });
+      toast.success(
+        nextEnabled
+          ? isZh
+            ? `已启用社交连接器「${c.displayName}」。`
+            : `Enabled connector "${c.displayName}".`
+          : isZh
+            ? `已停用社交连接器「${c.displayName}」。`
+            : `Disabled connector "${c.displayName}".`
+      );
     } catch (err) {
-      setActionNotice({
-        text: err instanceof Error ? err.message : isZh ? '切换连接器状态失败' : 'Failed to toggle connector',
-        isError: true,
-      });
+      toast.error(err instanceof Error ? err.message : isZh ? '切换连接器状态失败' : 'Failed to toggle connector');
     }
   }
 
@@ -241,7 +241,6 @@ export function ConnectorsView({
     e.preventDefault();
     if (!selected) return;
     setSaving(true);
-    setActionNotice(null);
     try {
       await onUpdateConnector(selected.id, {
         displayName: selected.provider === 'custom_oidc' ? draftDisplayName.trim() || selected.displayName : undefined,
@@ -250,13 +249,13 @@ export function ConnectorsView({
         extra: draftExtra,
       });
       setDraftSecret('');
-      setSavedNotice(true);
-      setTimeout(() => setSavedNotice(false), 2400);
+      toast.success(
+        isZh
+          ? `连接器「${draftDisplayName.trim() || selected.displayName}」已保存并即时生效。`
+          : `Connector "${draftDisplayName.trim() || selected.displayName}" saved & active immediately.`
+      );
     } catch (err) {
-      setActionNotice({
-        text: err instanceof Error ? err.message : isZh ? '保存连接器失败' : 'Failed to save connector',
-        isError: true,
-      });
+      toast.error(err instanceof Error ? err.message : isZh ? '保存连接器失败' : 'Failed to save connector');
     } finally {
       setSaving(false);
     }
@@ -266,16 +265,14 @@ export function ConnectorsView({
     if (!onAutoProvisionMicrosoft) return;
     const token = msGraphToken.trim();
     if (!token) {
-      setActionNotice({
-        text: isZh
+      toast.warning(
+        isZh
           ? '请先粘贴已授权 Application.ReadWrite.All 的 Microsoft Graph Access Token。'
-          : 'Please paste a Microsoft Graph Access Token with Application.ReadWrite.All scope.',
-        isError: true,
-      });
+          : 'Please paste a Microsoft Graph Access Token with Application.ReadWrite.All scope.'
+      );
       return;
     }
     setMsProvisioning(true);
-    setActionNotice(null);
     try {
       const result = await onAutoProvisionMicrosoft({
         graphAccessToken: token,
@@ -288,21 +285,19 @@ export function ConnectorsView({
       setDraftExtra((prev) => ({ ...prev, tenant_id: result.tenantId || prev.tenant_id || 'common' }));
       setMsGraphToken('');
       setShowMsAutoReg(false);
-      setActionNotice({
-        text: isZh
+      toast.success(
+        isZh
           ? `已在 Microsoft Entra ID 自动创建应用（Client ID: ${result.appId}），自动配置回调地址 ${result.callbackUri} 并加密保存 Client Secret，Microsoft 登录已自动启用。`
-          : `Auto-registered Microsoft Entra ID app (${result.appId}) with callback ${result.callbackUri} and encrypted Client Secret saved.`,
-      });
+          : `Auto-registered Microsoft Entra ID app (${result.appId}) with callback ${result.callbackUri} and encrypted Client Secret saved.`
+      );
     } catch (err) {
-      setActionNotice({
-        text:
-          err instanceof Error
-            ? err.message
-            : isZh
-              ? 'Microsoft Graph 自动注册失败，请检查 Token 权限（需 Application.ReadWrite.All）及有效期。'
-              : 'Microsoft Graph auto-registration failed. Check token scope (Application.ReadWrite.All) and expiration.',
-        isError: true,
-      });
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : isZh
+            ? 'Microsoft Graph 自动注册失败，请检查 Token 权限（需 Application.ReadWrite.All）及有效期。'
+            : 'Microsoft Graph auto-registration failed. Check token scope (Application.ReadWrite.All) and expiration.'
+      );
     } finally {
       setMsProvisioning(false);
     }
@@ -316,15 +311,13 @@ export function ConnectorsView({
         : (draftExtra.discovery_url || '').trim();
 
     if (!rawIssuer) {
-      setActionNotice({
-        text: isZh ? '请先输入 HTTPS Issuer URL 再执行自动发现。' : 'Enter an HTTPS Issuer URL before running Auto-Discover.',
-        isError: true,
-      });
+      toast.warning(
+        isZh ? '请先输入 HTTPS Issuer URL 再执行自动发现。' : 'Enter an HTTPS Issuer URL before running Auto-Discover.'
+      );
       return;
     }
 
     setDiscovering(true);
-    setActionNotice(null);
     try {
       const doc = await onDiscoverOidc(rawIssuer);
       setDraftExtra((prev) => ({
@@ -340,21 +333,19 @@ export function ConnectorsView({
             ? ['openid', 'profile', 'email'].filter((s) => doc.scopes_supported?.includes(s)).join(' ') || 'openid'
             : 'openid profile email'),
       }));
-      setActionNotice({
-        text: isZh
+      toast.success(
+        isZh
           ? `已从 ${doc.issuer} 自动发现 OIDC 端点（Authorization / Token / UserInfo / JWKS），点击「保存连接器」即可生效。`
-          : `Auto-discovered OIDC endpoints from ${doc.issuer}. Click Save Connector to apply.`,
-      });
+          : `Auto-discovered OIDC endpoints from ${doc.issuer}. Click Save Connector to apply.`
+      );
     } catch (err) {
-      setActionNotice({
-        text:
-          err instanceof Error
-            ? err.message
-            : isZh
-              ? '自动发现失败，请检查 Issuer URL 是否可公开访问 /.well-known/openid-configuration。'
-              : 'OIDC discovery failed. Verify the issuer exposes /.well-known/openid-configuration over HTTPS.',
-        isError: true,
-      });
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : isZh
+            ? '自动发现失败，请检查 Issuer URL 是否可公开访问 /.well-known/openid-configuration。'
+            : 'OIDC discovery failed. Verify the issuer exposes /.well-known/openid-configuration over HTTPS.'
+      );
     } finally {
       setDiscovering(false);
     }
@@ -362,14 +353,10 @@ export function ConnectorsView({
 
   async function handleDiscoverForNewCustom() {
     if (!customIssuer.trim()) {
-      setActionNotice({
-        text: isZh ? '请先填写 Issuer URL。' : 'Please enter an Issuer URL first.',
-        isError: true,
-      });
+      toast.warning(isZh ? '请先填写 Issuer URL。' : 'Please enter an Issuer URL first.');
       return;
     }
     setDiscoveringCustom(true);
-    setActionNotice(null);
     try {
       const doc = await onDiscoverOidc(customIssuer.trim());
       setCustomIssuer(doc.issuer || customIssuer.trim());
@@ -384,16 +371,13 @@ export function ConnectorsView({
             ? ['openid', 'profile', 'email'].filter((s) => doc.scopes_supported?.includes(s)).join(' ') || 'openid'
             : prev.scope || 'openid profile email',
       }));
-      setActionNotice({
-        text: isZh
+      toast.success(
+        isZh
           ? `自动发现成功：已补齐 ${doc.issuer} 的全部 OIDC 端点。`
-          : `Auto-discovered all OIDC endpoints for ${doc.issuer}.`,
-      });
+          : `Auto-discovered all OIDC endpoints for ${doc.issuer}.`
+      );
     } catch (err) {
-      setActionNotice({
-        text: err instanceof Error ? err.message : isZh ? '自动发现失败' : 'OIDC discovery failed',
-        isError: true,
-      });
+      toast.error(err instanceof Error ? err.message : isZh ? '自动发现失败' : 'OIDC discovery failed');
     } finally {
       setDiscoveringCustom(false);
     }
@@ -403,8 +387,10 @@ export function ConnectorsView({
     if (!selected) return;
     const guide = getConnectorSetupGuide(selected.provider, issuerUrl, selected.id, isZh);
     const result = parseConnectorAutoImport(rawText, selected.provider, fileName, guide.callbackInfo.callbackUri);
-    setImportFeedback({ ok: result.ok, summary: result.summary, warnings: result.warnings });
-    if (!result.ok) return;
+    if (!result.ok) {
+      toast.error(result.summary);
+      return;
+    }
 
     if (result.clientId) setDraftClientId(result.clientId);
     if (result.clientSecret) setDraftSecret(result.clientSecret);
@@ -412,11 +398,14 @@ export function ConnectorsView({
     if (result.extra) {
       setDraftExtra((prev) => ({ ...prev, ...result.extra }));
     }
-    setActionNotice({
-      text: isZh
+    toast.success(
+      isZh
         ? `智能解析完成：${result.summary} 请核对后点击「保存连接器」。`
-        : `${result.summary} Review the filled fields and click Save Connector.`,
-    });
+        : `${result.summary} Review the filled fields and click Save Connector.`
+    );
+    if (result.warnings.length > 0) {
+      toast.warning(result.warnings.join(' · '));
+    }
   }
 
   async function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
@@ -433,7 +422,6 @@ export function ConnectorsView({
     e.preventDefault();
     if (!customName.trim()) return;
     setAddingCustom(true);
-    setActionNotice(null);
     try {
       await onAddCustomConnector({
         displayName: customName.trim(),
@@ -442,19 +430,16 @@ export function ConnectorsView({
         issuerUrl: customIssuer.trim(),
         extra: customExtra,
       });
-      setActionNotice({
-        text: isZh
+      toast.success(
+        isZh
           ? `已添加连接器「${customName.trim()}」，可复制其专属 Callback URI 填入第三方后台。`
-          : `Added connector "${customName.trim()}". Copy its dedicated Callback URI into your provider console.`,
-      });
+          : `Added connector "${customName.trim()}". Copy its dedicated Callback URI into your provider console.`
+      );
       setCustomClientId('');
       setCustomSecret('');
       setShowAddCustom(false);
     } catch (err) {
-      setActionNotice({
-        text: err instanceof Error ? err.message : isZh ? '添加自定义连接器失败' : 'Failed to add custom connector',
-        isError: true,
-      });
+      toast.error(err instanceof Error ? err.message : isZh ? '添加自定义连接器失败' : 'Failed to add custom connector');
     } finally {
       setAddingCustom(false);
     }
@@ -464,20 +449,16 @@ export function ConnectorsView({
     if (!confirmDeleteConn) return;
     const target = confirmDeleteConn;
     setDeletingId(target.id);
-    setActionNotice(null);
     try {
       await onDeleteConnector(target.id);
       setConfirmDeleteConn(null);
-      setActionNotice({
-        text: isZh
+      toast.success(
+        isZh
           ? `已删除自定义 OIDC 连接器「${target.displayName}」。`
-          : `Deleted custom OIDC connector "${target.displayName}".`,
-      });
+          : `Deleted custom OIDC connector "${target.displayName}".`
+      );
     } catch (err) {
-      setActionNotice({
-        text: err instanceof Error ? err.message : isZh ? '删除连接器失败' : 'Failed to delete connector',
-        isError: true,
-      });
+      toast.error(err instanceof Error ? err.message : isZh ? '删除连接器失败' : 'Failed to delete connector');
     } finally {
       setDeletingId(null);
     }
@@ -546,6 +527,7 @@ export function ConnectorsView({
         </button>
       </div>
 
+      {/* Hidden File Input for Quick Upload (.json / .p8 / .env) */}
       <input
         ref={fileInputRef}
         type="file"
@@ -554,34 +536,7 @@ export function ConnectorsView({
         className="hidden"
       />
 
-      {actionNotice && (
-        <div
-          role={actionNotice.isError ? 'alert' : 'status'}
-          className={`flex items-center justify-between gap-3 px-4 py-3 rounded-xl border text-xs ${
-            actionNotice.isError
-              ? 'bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-900/60 text-red-800 dark:text-red-300'
-              : 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900/60 text-emerald-800 dark:text-emerald-300'
-          }`}
-        >
-          <div className="flex items-center gap-2 min-w-0">
-            {actionNotice.isError ? (
-              <AlertCircle className="w-4 h-4 shrink-0" />
-            ) : (
-              <CheckCircle2 className="w-4 h-4 shrink-0" />
-            )}
-            <span className="leading-relaxed">{actionNotice.text}</span>
-          </div>
-          <button
-            type="button"
-            aria-label="Dismiss notice"
-            onClick={() => setActionNotice(null)}
-            className="p-1 opacity-70 hover:opacity-100 shrink-0"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-      )}
-
+      {/* Inline Delete Custom OIDC Confirmation Banner */}
       {confirmDeleteConn && (
         <div
           role="alertdialog"
@@ -632,6 +587,7 @@ export function ConnectorsView({
         </div>
       )}
 
+      {/* Logto-Style Connector Template Catalog & OIDC Discovery Creator */}
       {showAddCustom && (
         <form
           onSubmit={handleCreateCustom}
@@ -658,6 +614,7 @@ export function ConnectorsView({
             </button>
           </div>
 
+          {/* Preset Templates Grid */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
             {CONNECTOR_TEMPLATES.map((tpl) => {
               const active = selectedTemplateId === tpl.id;
@@ -785,7 +742,9 @@ export function ConnectorsView({
         </form>
       )}
 
+      {/* Split Workspace: Provider List + Logto-style Auto-Config Studio */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {/* Left Draggable List */}
         <div className="lg:col-span-4 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden">
           <div className="px-4 py-3 bg-slate-50/80 dark:bg-slate-900/50 flex items-center justify-between gap-2 text-xs">
             <span className="font-medium text-slate-700 dark:text-slate-300">
@@ -936,8 +895,10 @@ export function ConnectorsView({
           })}
         </div>
 
+        {/* Right Detail Auto-Configuration Workspace */}
         {selected && setupGuide && validation && (
           <div className="lg:col-span-8 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
+            {/* Connector Header + Direct Provider Console Link */}
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100 dark:border-slate-800">
               <div className="flex items-center gap-3 min-w-0">
                 <ProviderIcon provider={selected.provider} className="w-5 h-5 shrink-0" />
@@ -987,6 +948,7 @@ export function ConnectorsView({
               </a>
             </div>
 
+            {/* Auto-Generated Callback URI Bar (Logto-style always-visible copy strip) */}
             {(() => {
               const cbUri = setupGuide.callbackInfo.callbackUri;
               const serverIssuer = (rawServerIssuerUrl || issuerUrl).trim().replace(/\/+$/, '');
@@ -997,24 +959,20 @@ export function ConnectorsView({
               async function submitIssuerUrl(nextUrl: string, autoDetect = false) {
                 if (!onUpdateIssuerUrl) return;
                 setSavingIssuer(true);
-                setActionNotice(null);
                 try {
                   await onUpdateIssuerUrl(nextUrl.trim(), autoDetect);
                   setEditingIssuer(false);
-                  setActionNotice({
-                    text: autoDetect
+                  toast.success(
+                    autoDetect
                       ? isZh
                         ? '已恢复为自动跟随当前反代域名模式，所有连接器 Callback URI 已重新检测生效。'
                         : 'Switched back to automatic reverse-proxy domain detection.'
                       : isZh
                         ? `公开域名已更新为 ${nextUrl.trim()}，所有连接器 Callback URI 已同步生效。`
-                        : `Public Issuer URL updated to ${nextUrl.trim()}. All Callback URIs updated.`,
-                  });
+                        : `Public Issuer URL updated to ${nextUrl.trim()}. All Callback URIs updated.`
+                  );
                 } catch (err) {
-                  setActionNotice({
-                    text: err instanceof Error ? err.message : 'Failed to update Issuer URL',
-                    isError: true,
-                  });
+                  toast.error(err instanceof Error ? err.message : 'Failed to update Issuer URL');
                 } finally {
                   setSavingIssuer(false);
                 }
@@ -1172,6 +1130,7 @@ export function ConnectorsView({
               );
             })()}
 
+            {/* Segmented Mode Tabs: Configuration | Smart Auto-Import / JSON | Setup Guide */}
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="inline-flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900 rounded-lg border border-slate-200/70 dark:border-slate-800">
                 <button
@@ -1234,6 +1193,7 @@ export function ConnectorsView({
               </button>
             </div>
 
+            {/* TAB 1: Main Configuration Form */}
             {editorTab === 'config' && (
               <form onSubmit={handleSave} className="space-y-4">
                 {selected.provider === 'custom_oidc' && (
@@ -1368,6 +1328,7 @@ export function ConnectorsView({
                   )}
                 </div>
 
+                {/* Provider-Specific Fields */}
                 {selected.provider === 'microsoft' && (
                   <div className="space-y-4">
                     <div>
@@ -1614,6 +1575,7 @@ export function ConnectorsView({
                   </div>
                 )}
 
+                {/* Validation & Authorize URL Preview Drawer */}
                 {showAuthPreview && (
                   <div className="p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 space-y-2.5 text-xs">
                     <div className="flex items-center justify-between gap-2">
@@ -1680,12 +1642,6 @@ export function ConnectorsView({
                       </button>
                     )}
 
-                    {savedNotice && (
-                      <div className="text-xs text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5">
-                        <Check className="w-4 h-4" />
-                        <span>{isZh ? '已保存并即时生效' : 'Saved & active immediately'}</span>
-                      </div>
-                    )}
                   </div>
 
                   <button
@@ -1699,6 +1655,7 @@ export function ConnectorsView({
               </form>
             )}
 
+            {/* TAB 2: Smart Auto-Import (JSON / .p8 / .env) + IaC Export */}
             {editorTab === 'import' && (
               <div className="space-y-5">
                 <div className="space-y-2">
@@ -1733,29 +1690,11 @@ export function ConnectorsView({
                     className="w-full px-3 py-2.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
                   />
 
-                  {importFeedback && (
-                    <div
-                      className={`p-3 rounded-lg border text-xs space-y-1.5 ${
-                        importFeedback.ok
-                          ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900/60 text-emerald-800 dark:text-emerald-300'
-                          : 'bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-900/60 text-red-800 dark:text-red-300'
-                      }`}
-                    >
-                      <div className="font-medium">{importFeedback.summary}</div>
-                      {importFeedback.warnings.map((w) => (
-                        <div key={w} className="text-amber-700 dark:text-amber-300">
-                          {w}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
                   <div className="flex items-center justify-end gap-2">
                     <button
                       type="button"
                       onClick={() => {
                         setImportText('');
-                        setImportFeedback(null);
                       }}
                       className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300"
                     >
@@ -1774,6 +1713,7 @@ export function ConnectorsView({
                   </div>
                 </div>
 
+                {/* Export Config as JSON or .env for automated deployments */}
                 <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
                   <div className="flex items-center justify-between gap-2 flex-wrap">
                     <div className="text-xs font-semibold text-slate-900 dark:text-white">
@@ -1825,6 +1765,7 @@ export function ConnectorsView({
               </div>
             )}
 
+            {/* TAB 3: Logto-Style Interactive Step-by-Step Setup Guide */}
             {editorTab === 'guide' && (
               <div className="space-y-4">
                 <div className="flex items-center justify-between gap-3 flex-wrap">

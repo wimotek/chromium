@@ -41,6 +41,7 @@ import type {
   WebhookSubscription,
 } from '../types';
 import { TRANSLATIONS } from '../lib/i18n';
+import { toast } from '../lib/toast';
 import { TotpEnrollModal, type TotpEnrollDraft } from './QrCodeSvg';
 import { CollapsibleCodeBlock } from './CollapsibleCodeBlock';
 
@@ -224,7 +225,6 @@ export function IdentityDirectoryView({
 
   const [searchQuery, setSearchQuery] = useState('');
   const [roleFilter, setRoleFilter] = useState<RoleFilter>('all');
-  const [actionNotice, setActionNotice] = useState<{ text: string; isError?: boolean } | null>(null);
   const [showFactorsHelp, setShowFactorsHelp] = useState(false);
 
   // Create User Modal
@@ -234,6 +234,7 @@ export function IdentityDirectoryView({
   const [newPassword, setNewPassword] = useState('');
   const [newRole, setNewRole] = useState<'super_admin' | 'member'>('member');
   const [newVerified, setNewVerified] = useState(true);
+  const [createUserError, setCreateUserError] = useState<string | null>(null);
   const [creatingUser, setCreatingUser] = useState(false);
 
   // Edit User Modal
@@ -242,6 +243,7 @@ export function IdentityDirectoryView({
   const [editName, setEditName] = useState('');
   const [editRole, setEditRole] = useState<'super_admin' | 'member'>('member');
   const [editVerified, setEditVerified] = useState(true);
+  const [editUserError, setEditUserError] = useState<string | null>(null);
   const [savingUser, setSavingUser] = useState(false);
 
   // Unified per-user Security Factors Modal
@@ -283,7 +285,6 @@ export function IdentityDirectoryView({
   const [jitName, setJitName] = useState('');
   const [jitProvider, setJitProvider] = useState<IdentityProviderType>('microsoft');
   const [jitEmailVerified, setJitEmailVerified] = useState(true);
-  const [jitResult, setJitResult] = useState<string | null>(null);
   const [simulating, setSimulating] = useState(false);
 
   // Webhook form & beginner guide state
@@ -340,6 +341,7 @@ export function IdentityDirectoryView({
     setEditingUser(null);
     setFactorUserId(null);
     setConfirmDeleteUser(null);
+    setCreateUserError(null);
     setShowCreateUser(true);
   }
 
@@ -347,6 +349,7 @@ export function IdentityDirectoryView({
     setShowCreateUser(false);
     setFactorUserId(null);
     setConfirmDeleteUser(null);
+    setEditUserError(null);
     setEditingUser(u);
     setEditEmail(u.email);
     setEditName(u.displayName);
@@ -381,6 +384,7 @@ export function IdentityDirectoryView({
       return;
     }
     const next: UserAuthMethods = { ...draftMethods, [key]: !draftMethods[key] };
+    // Enforce minimum 1 primary method
     if (key !== 'totp' && !next[key] && countEnabledPrimaryMethods(next) < 1) {
       setFactorInlineWarning(
         isZh
@@ -406,11 +410,11 @@ export function IdentityDirectoryView({
     setSavingMethods(true);
     try {
       await onUpdateUserFactors(factorUser.id, draftMethods);
-      setActionNotice({
-        text: isZh
+      toast.success(
+        isZh
           ? `已保存「${factorUser.email}」的个性化认证方式策略。`
-          : `Saved personalized authentication methods for ${factorUser.email}.`,
-      });
+          : `Saved personalized authentication methods for ${factorUser.email}.`
+      );
     } catch (err) {
       setFactorInlineWarning(
         err instanceof Error ? err.message : isZh ? '保存认证策略失败' : 'Failed to save authentication methods'
@@ -422,22 +426,18 @@ export function IdentityDirectoryView({
 
   async function handleCreateUserSubmit(e: React.FormEvent) {
     e.preventDefault();
-    setActionNotice(null);
+    setCreateUserError(null);
     if (!newEmail.trim()) return;
     if (newRole === 'super_admin' && newPassword.length < 8) {
-      setActionNotice({
-        text: isZh
+      setCreateUserError(
+        isZh
           ? '系统管理员账号必须设置至少 8 位密码。'
-          : 'Super Admin accounts require a password of at least 8 characters.',
-        isError: true,
-      });
+          : 'Super Admin accounts require a password of at least 8 characters.'
+      );
       return;
     }
     if (newPassword && newPassword.length < 8) {
-      setActionNotice({
-        text: isZh ? '密码长度至少 8 位。' : 'Password must be at least 8 characters.',
-        isError: true,
-      });
+      setCreateUserError(isZh ? '密码长度至少 8 位。' : 'Password must be at least 8 characters.');
       return;
     }
     setCreatingUser(true);
@@ -449,21 +449,19 @@ export function IdentityDirectoryView({
         role: newRole,
         emailVerified: newVerified,
       });
-      setActionNotice({
-        text: isZh
+      toast.success(
+        isZh
           ? `已创建用户「${newEmail.trim()}」（角色：${newRole === 'super_admin' ? '系统管理员' : '普通成员'}）。`
-          : `Created user ${newEmail.trim()} (${newRole}).`,
-      });
+          : `Created user ${newEmail.trim()} (${newRole}).`
+      );
       setNewEmail('');
       setNewName('');
       setNewPassword('');
       setNewRole('member');
+      setCreateUserError(null);
       setShowCreateUser(false);
     } catch (err) {
-      setActionNotice({
-        text: err instanceof Error ? err.message : isZh ? '创建用户失败' : 'Failed to create user',
-        isError: true,
-      });
+      setCreateUserError(err instanceof Error ? err.message : isZh ? '创建用户失败' : 'Failed to create user');
     } finally {
       setCreatingUser(false);
     }
@@ -472,7 +470,7 @@ export function IdentityDirectoryView({
   async function handleUpdateUserSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!editingUser) return;
-    setActionNotice(null);
+    setEditUserError(null);
     setSavingUser(true);
     try {
       await onUpdateUser(editingUser.id, {
@@ -481,15 +479,11 @@ export function IdentityDirectoryView({
         role: editRole,
         emailVerified: editVerified,
       });
-      setActionNotice({
-        text: isZh ? `已更新用户「${editEmail.trim()}」信息。` : `Updated user ${editEmail.trim()}.`,
-      });
+      toast.success(isZh ? `已更新用户「${editEmail.trim()}」信息。` : `Updated user ${editEmail.trim()}.`);
+      setEditUserError(null);
       setEditingUser(null);
     } catch (err) {
-      setActionNotice({
-        text: err instanceof Error ? err.message : isZh ? '更新用户失败' : 'Failed to update user',
-        isError: true,
-      });
+      setEditUserError(err instanceof Error ? err.message : isZh ? '更新用户失败' : 'Failed to update user');
     } finally {
       setSavingUser(false);
     }
@@ -498,7 +492,7 @@ export function IdentityDirectoryView({
   async function handleResetPasswordSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!factorUser) return;
-    setActionNotice(null);
+    setFactorInlineWarning(null);
     if (resetPwd.length < 8) {
       setFactorInlineWarning(isZh ? '新密码长度至少 8 位。' : 'New password must be at least 8 characters.');
       return;
@@ -510,11 +504,11 @@ export function IdentityDirectoryView({
     setSavingPwd(true);
     try {
       await onResetUserPassword(factorUser.id, resetPwd);
-      setActionNotice({
-        text: isZh
+      toast.success(
+        isZh
           ? `已更新「${factorUser.email}」的 Argon2id 登录密码。`
-          : `Password updated for ${factorUser.email}.`,
-      });
+          : `Password updated for ${factorUser.email}.`
+      );
       setResetPwd('');
       setResetPwdConfirm('');
     } catch (err) {
@@ -533,11 +527,11 @@ export function IdentityDirectoryView({
     try {
       await onClearUserPassword(factorUser.id);
       setConfirmClearPwd(false);
-      setActionNotice({
-        text: isZh
+      toast.warning(
+        isZh
           ? `已清除「${factorUser.email}」的本地密码（该用户将通过 Passkey、邮箱验证码或第三方账号登录）。`
-          : `Cleared local password for ${factorUser.email}.`,
-      });
+          : `Cleared local password for ${factorUser.email}.`
+      );
     } catch (err) {
       setFactorInlineWarning(
         err instanceof Error ? err.message : isZh ? '清除密码失败' : 'Failed to clear password'
@@ -586,11 +580,11 @@ export function IdentityDirectoryView({
       await onVerifyUserTotp(factorUser.id, code);
       setTotpVerifiedCodes(totpModalDraft.recoveryCodes);
       setDraftMethods((prev) => ({ ...prev, totp: true }));
-      setActionNotice({
-        text: isZh
+      toast.success(
+        isZh
           ? `已为「${factorUser.email}」开启 TOTP 动态口令（2FA）。`
-          : `Enabled TOTP 2FA for ${factorUser.email}.`,
-      });
+          : `Enabled TOTP 2FA for ${factorUser.email}.`
+      );
     } catch (err) {
       setTotpModalError(
         err instanceof Error ? err.message : isZh ? '6 位动态验证码不正确，请检查手机时间后重试。' : 'Invalid 6-digit TOTP code.'
@@ -607,11 +601,11 @@ export function IdentityDirectoryView({
     try {
       await onDisableUserTotp(factorUser.id);
       setConfirmDisableTotp(false);
-      setActionNotice({
-        text: isZh
+      toast.warning(
+        isZh
           ? `已禁用并重置「${factorUser.email}」的 TOTP 动态口令。`
-          : `Disabled TOTP 2FA for ${factorUser.email}.`,
-      });
+          : `Disabled TOTP 2FA for ${factorUser.email}.`
+      );
     } catch (err) {
       setFactorInlineWarning(
         err instanceof Error ? err.message : isZh ? '禁用 TOTP 失败' : 'Failed to disable TOTP'
@@ -632,11 +626,11 @@ export function IdentityDirectoryView({
         userId: factorUser.id,
         label,
       });
-      setActionNotice({
-        text: isZh
+      toast.success(
+        isZh
           ? `Passkey「${label}」已绑定到 ${factorUser.email} 并持久化保存。`
-          : `Passkey "${label}" registered for ${factorUser.email}.`,
-      });
+          : `Passkey "${label}" registered for ${factorUser.email}.`
+      );
       setPasskeyLabel(isZh ? `${factorUser.displayName} 新设备通行密钥` : `${factorUser.displayName} Passkey`);
     } catch (err) {
       setFactorInlineWarning(
@@ -655,9 +649,7 @@ export function IdentityDirectoryView({
     try {
       await onDeletePasskey(target.id);
       setConfirmDeletePasskey(null);
-      setActionNotice({
-        text: isZh ? `已删除 Passkey「${target.label}」。` : `Deleted Passkey "${target.label}".`,
-      });
+      toast.success(isZh ? `已删除 Passkey「${target.label}」。` : `Deleted Passkey "${target.label}".`);
     } catch (err) {
       setFactorInlineWarning(
         err instanceof Error ? err.message : isZh ? '删除 Passkey 失败' : 'Failed to delete Passkey'
@@ -671,19 +663,15 @@ export function IdentityDirectoryView({
     if (!confirmDeleteUser) return;
     const target = confirmDeleteUser;
     setDeletingUserId(target.id);
-    setActionNotice(null);
     try {
       await onDeleteUser(target.id);
       if (factorUserId === target.id) setFactorUserId(null);
       setConfirmDeleteUser(null);
-      setActionNotice({
-        text: isZh ? `已删除用户「${target.email}」及其关联凭据。` : `Deleted user ${target.email}.`,
-      });
+      toast.success(
+        isZh ? `已删除用户「${target.email}」及其关联凭据。` : `Deleted user ${target.email}.`
+      );
     } catch (err) {
-      setActionNotice({
-        text: err instanceof Error ? err.message : isZh ? '删除用户失败' : 'Failed to delete user',
-        isError: true,
-      });
+      toast.error(err instanceof Error ? err.message : isZh ? '删除用户失败' : 'Failed to delete user');
     } finally {
       setDeletingUserId(null);
     }
@@ -691,49 +679,39 @@ export function IdentityDirectoryView({
 
   async function handleToggleStatus(u: IdentityUser) {
     setTogglingUserId(u.id);
-    setActionNotice(null);
     try {
       const next = u.status === 'active' ? 'banned' : 'active';
       await onToggleUserStatus(u.id, next);
-      setActionNotice({
-        text:
-          next === 'banned'
-            ? isZh
-              ? `已封禁用户「${u.email}」并触发 Webhook 通知。`
-              : `Banned ${u.email} and dispatched revocation webhook.`
-            : isZh
-              ? `已恢复用户「${u.email}」的登录权限。`
-              : `Restored access for ${u.email}.`,
-      });
+      if (next === 'banned') {
+        toast.warning(
+          isZh
+            ? `已封禁用户「${u.email}」并触发 Webhook 通知。`
+            : `Banned ${u.email} and dispatched revocation webhook.`
+        );
+      } else {
+        toast.success(
+          isZh ? `已恢复用户「${u.email}」的登录权限。` : `Restored access for ${u.email}.`
+        );
+      }
     } catch (err) {
-      setActionNotice({
-        text: err instanceof Error ? err.message : isZh ? '操作失败' : 'Failed to update status',
-        isError: true,
-      });
+      toast.error(err instanceof Error ? err.message : isZh ? '操作失败' : 'Failed to update status');
     } finally {
       setTogglingUserId(null);
     }
   }
 
   async function handleUnlink(u: IdentityUser, identityId: string, label: string) {
-    setActionNotice(null);
     try {
       await onUnlinkIdentity(u.id, identityId);
-      setActionNotice({
-        text: isZh ? `已解除「${u.email}」的 ${label} 绑定。` : `Unlinked ${label} from ${u.email}.`,
-      });
+      toast.success(isZh ? `已解除「${u.email}」的 ${label} 绑定。` : `Unlinked ${label} from ${u.email}.`);
     } catch (err) {
-      setActionNotice({
-        text: err instanceof Error ? err.message : isZh ? '解绑失败' : 'Failed to unlink identity',
-        isError: true,
-      });
+      toast.error(err instanceof Error ? err.message : isZh ? '解绑失败' : 'Failed to unlink identity');
     }
   }
 
   async function handleRunJit(e: React.FormEvent) {
     e.preventDefault();
     setSimulating(true);
-    setJitResult(null);
     try {
       const res = await onSimulateJit({
         email: jitEmail.trim(),
@@ -743,20 +721,17 @@ export function IdentityDirectoryView({
       });
       if (res) {
         if (res.action === 'linked_existing_verified_email') {
-          setJitResult(
+          toast.success(
             `Smoothly linked ${jitProvider} onto existing verified account ${res.user.email} (${res.user.id}) — zero duplicate users.`
           );
         } else if (res.action === 'provisioned_new_user') {
-          setJitResult(`JIT provisioned new lightweight identity ${res.user.email} (${res.user.id}).`);
+          toast.success(`JIT provisioned new lightweight identity ${res.user.email} (${res.user.id}).`);
         } else {
-          setJitResult(`Matched existing identity link on ${res.user.email}.`);
+          toast.info(`Matched existing identity link on ${res.user.email}.`);
         }
       }
     } catch (err) {
-      setActionNotice({
-        text: err instanceof Error ? err.message : 'JIT simulation failed',
-        isError: true,
-      });
+      toast.error(err instanceof Error ? err.message : 'JIT simulation failed');
     } finally {
       setSimulating(false);
     }
@@ -771,7 +746,7 @@ export function IdentityDirectoryView({
       setWhName('');
       setWhUrl('');
       setWhSecret('');
-      setActionNotice({ text: isZh ? 'Webhook 接收端已添加。' : 'Webhook endpoint added.' });
+      toast.success(isZh ? 'Webhook 接收端已添加。' : 'Webhook endpoint added.');
     } catch (err) {
       setWhError(err instanceof Error ? err.message : 'Failed to create webhook');
     } finally {
@@ -783,23 +758,18 @@ export function IdentityDirectoryView({
     if (!confirmDeleteWebhook) return;
     const target = confirmDeleteWebhook;
     setDeletingWebhookId(target.id);
-    setActionNotice(null);
     try {
       await onDeleteWebhook(target.id);
       setConfirmDeleteWebhook(null);
-      setActionNotice({
-        text: isZh ? `已删除 Webhook「${target.name}」。` : `Deleted webhook "${target.name}".`,
-      });
+      toast.success(isZh ? `已删除 Webhook「${target.name}」。` : `Deleted webhook "${target.name}".`);
     } catch (err) {
-      setActionNotice({
-        text: err instanceof Error ? err.message : isZh ? '删除 Webhook 失败' : 'Failed to delete webhook',
-        isError: true,
-      });
+      toast.error(err instanceof Error ? err.message : isZh ? '删除 Webhook 失败' : 'Failed to delete webhook');
     } finally {
       setDeletingWebhookId(null);
     }
   }
 
+  // Build unified list of ALL auth methods synced with Admin Global Policy + Social Connectors
   const factorSwitchItems: {
     key: keyof UserAuthMethods;
     title: string;
@@ -933,35 +903,6 @@ export function IdentityDirectoryView({
         )}
       </div>
 
-      {/* Action Feedback Notice */}
-      {actionNotice && (
-        <div
-          role={actionNotice.isError ? 'alert' : 'status'}
-          className={`flex items-center justify-between gap-3 px-4 py-3 rounded-xl border text-xs ${
-            actionNotice.isError
-              ? 'bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-900/60 text-red-800 dark:text-red-300'
-              : 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900/60 text-emerald-800 dark:text-emerald-300'
-          }`}
-        >
-          <div className="flex items-center gap-2 min-w-0">
-            {actionNotice.isError ? (
-              <AlertCircle className="w-4 h-4 shrink-0" />
-            ) : (
-              <CheckCircle2 className="w-4 h-4 shrink-0" />
-            )}
-            <span className="leading-relaxed">{actionNotice.text}</span>
-          </div>
-          <button
-            type="button"
-            aria-label="Dismiss notice"
-            onClick={() => setActionNotice(null)}
-            className="p-1 opacity-70 hover:opacity-100 shrink-0"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-      )}
-
       {/* Security Factors Inline Explanation Popover */}
       {showFactorsHelp && (
         <div className="bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 rounded-xl p-4 text-xs space-y-2.5">
@@ -986,7 +927,7 @@ export function IdentityDirectoryView({
         </div>
       )}
 
-      {/* Unified User Management Directory Table */}
+      {/* Unified User Management Directory Table (zero layout shift: all editors open in Modal Dialogs) */}
       <section className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
         <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-3">
           <div className="space-y-0.5">
@@ -1152,6 +1093,7 @@ export function IdentityDirectoryView({
                         })()}
                       </td>
 
+                      {/* Unified Security Factors Summary + Modal Trigger */}
                       <td className="py-3 px-4 align-top">
                         <div className="space-y-1.5">
                           <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
@@ -1351,13 +1293,6 @@ export function IdentityDirectoryView({
             </button>
           </div>
         </form>
-
-        {jitResult && (
-          <div className="flex items-center gap-2 text-xs text-emerald-700 dark:text-emerald-400 bg-emerald-50/80 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/50 rounded-lg px-3.5 py-2.5">
-            <CheckCircle2 className="w-4 h-4 shrink-0" />
-            <span>{jitResult}</span>
-          </div>
-        )}
       </section>
 
       {/* Account Ban / Session Revocation Webhooks + Beginner Interactive Guide */}
@@ -1740,6 +1675,16 @@ export function IdentityDirectoryView({
               <span>{isZh ? '标记邮箱已验证（email_verified = true）' : 'Mark email as verified (email_verified = true)'}</span>
             </label>
 
+            {createUserError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 px-3 py-2 rounded-lg bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/60 text-xs text-red-700 dark:text-red-300"
+              >
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{createUserError}</span>
+              </div>
+            )}
+
             <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
               <button
                 type="button"
@@ -1841,6 +1786,16 @@ export function IdentityDirectoryView({
               />
               <span>{isZh ? '邮箱已验证（email_verified）' : 'Email verified'}</span>
             </label>
+
+            {editUserError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 px-3 py-2 rounded-lg bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/60 text-xs text-red-700 dark:text-red-300"
+              >
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{editUserError}</span>
+              </div>
+            )}
 
             <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
               <button

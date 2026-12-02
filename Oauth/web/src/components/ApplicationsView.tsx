@@ -10,7 +10,6 @@ import {
   Pencil,
   KeyRound,
   AlertTriangle,
-  CheckCircle2,
   Lock,
   Unlock,
   Ban,
@@ -18,9 +17,11 @@ import {
   PowerOff,
   Layers,
   User,
+  LayoutTemplate,
 } from 'lucide-react';
 import type { AppQuotaStatus, AuthUser, Locale, OAuthApplication } from '../types';
 import { TRANSLATIONS } from '../lib/i18n';
+import { toast } from '../lib/toast';
 
 interface ApplicationsViewProps {
   locale: Locale;
@@ -35,6 +36,7 @@ interface ApplicationsViewProps {
   ) => Promise<void>;
   onToggleLock: (id: string, locked: boolean) => Promise<void>;
   onToggleDisable: (id: string, disabled: boolean) => Promise<void>;
+  onToggleCleanCard?: (id: string, authorized: boolean) => Promise<void>;
   onResetSecret: (id: string) => Promise<string | null>;
   onDeleteApp: (id: string) => Promise<void>;
   onTestAppFlow?: (clientId: string) => void;
@@ -50,6 +52,7 @@ export function ApplicationsView({
   onUpdateApp,
   onToggleLock,
   onToggleDisable,
+  onToggleCleanCard,
   onResetSecret,
   onDeleteApp,
 }: ApplicationsViewProps) {
@@ -63,6 +66,7 @@ export function ApplicationsView({
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Edit Application Modal state
   const [editingApp, setEditingApp] = useState<OAuthApplication | null>(null);
   const [editName, setEditName] = useState('');
   const [editDescription, setEditDescription] = useState('');
@@ -70,13 +74,14 @@ export function ApplicationsView({
   const [savingEdit, setSavingEdit] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
 
+  // Lock / Disable / Clean Card / Reset Secret / Delete modal state
   const [lockingId, setLockingId] = useState<string | null>(null);
   const [disablingId, setDisablingId] = useState<string | null>(null);
+  const [cleanCardBusyId, setCleanCardBusyId] = useState<string | null>(null);
   const [confirmResetApp, setConfirmResetApp] = useState<OAuthApplication | null>(null);
   const [resettingId, setResettingId] = useState<string | null>(null);
   const [confirmDeleteApp, setConfirmDeleteApp] = useState<OAuthApplication | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
-  const [actionNotice, setActionNotice] = useState<{ text: string; secret?: string; isError?: boolean } | null>(null);
 
   const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -101,9 +106,7 @@ export function ApplicationsView({
       setDescription('');
       setRedirectUris('https://app.example.com/auth/callback');
       setShowCreate(false);
-      setActionNotice({
-        text: isZh ? '新 OIDC 客户端应用已创建。' : 'New OIDC client application created.',
-      });
+      toast.success(isZh ? '新 OIDC 客户端应用已创建。' : 'New OIDC client application created.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create application');
     } finally {
@@ -113,10 +116,9 @@ export function ApplicationsView({
 
   function startEdit(app: OAuthApplication) {
     if (app.locked) {
-      setActionNotice({
-        text: isZh ? '该应用已锁定，请先解锁后再修改。' : 'This application is locked. Unlock it before editing.',
-        isError: true,
-      });
+      toast.warning(
+        isZh ? '该应用已锁定，请先解锁后再修改。' : 'This application is locked. Unlock it before editing.'
+      );
       return;
     }
     setEditingApp(app);
@@ -138,9 +140,9 @@ export function ApplicationsView({
         redirectUris: editRedirectUris,
         scopes: editingApp.scopes,
       });
-      setActionNotice({
-        text: isZh ? `已更新应用「${editName.trim()}」。` : `Updated application "${editName.trim()}".`,
-      });
+      toast.success(
+        isZh ? `已更新应用「${editName.trim()}」。` : `Updated application "${editName.trim()}".`
+      );
       setEditingApp(null);
     } catch (err) {
       setEditError(err instanceof Error ? err.message : 'Failed to update application');
@@ -152,23 +154,19 @@ export function ApplicationsView({
   async function handleToggleLock(app: OAuthApplication) {
     const nextLocked = !app.locked;
     setLockingId(app.id);
-    setActionNotice(null);
     try {
       await onToggleLock(app.id, nextLocked);
-      setActionNotice({
-        text: nextLocked
+      toast.success(
+        nextLocked
           ? isZh
             ? `已锁定应用「${app.name}」，防误删、防修改配置及密钥（不影响正常 OAuth 登录）。`
             : `Locked "${app.name}". Editing, secret reset, and deletion are blocked (OAuth sign-in stays active).`
           : isZh
             ? `已解锁应用「${app.name}」，现在可以编辑或删除。`
-            : `Unlocked "${app.name}".`,
-      });
+            : `Unlocked "${app.name}".`
+      );
     } catch (err) {
-      setActionNotice({
-        text: err instanceof Error ? err.message : 'Failed to toggle lock',
-        isError: true,
-      });
+      toast.error(err instanceof Error ? err.message : 'Failed to toggle lock');
     } finally {
       setLockingId(null);
     }
@@ -177,25 +175,43 @@ export function ApplicationsView({
   async function handleToggleDisable(app: OAuthApplication) {
     const nextDisabled = !app.disabled;
     setDisablingId(app.id);
-    setActionNotice(null);
     try {
       await onToggleDisable(app.id, nextDisabled);
-      setActionNotice({
-        text: nextDisabled
+      toast.success(
+        nextDisabled
           ? isZh
             ? `已禁用应用「${app.name}」，该应用的 OAuth 登录授权与 Token 换取已暂停。`
             : `Disabled "${app.name}". OAuth authorization and token exchange are now blocked.`
           : isZh
             ? `已重新启用应用「${app.name}」，现可正常发起 OAuth 登录。`
-            : `Re-enabled "${app.name}". OAuth authorization and token exchange are active again.`,
-      });
+            : `Re-enabled "${app.name}". OAuth authorization and token exchange are active again.`
+      );
     } catch (err) {
-      setActionNotice({
-        text: err instanceof Error ? err.message : 'Failed to toggle application status',
-        isError: true,
-      });
+      toast.error(err instanceof Error ? err.message : 'Failed to toggle application status');
     } finally {
       setDisablingId(null);
+    }
+  }
+
+  async function handleToggleCleanCard(app: OAuthApplication) {
+    if (!onToggleCleanCard) return;
+    const nextAuth = !app.cleanCardAuthorized;
+    setCleanCardBusyId(app.id);
+    try {
+      await onToggleCleanCard(app.id, nextAuth);
+      toast.success(
+        nextAuth
+          ? isZh
+            ? `已为应用「${app.name}」特批开启纯净卡片页（无顶栏）权限，所有者现可在样式工坊启用。`
+            : `Authorized Clean Card Page (no header) for "${app.name}".`
+          : isZh
+            ? `已撤销应用「${app.name}」的管理员特批纯净卡片页权限（将按用户等级策略判断）。`
+            : `Revoked per-app Clean Card Page authorization for "${app.name}".`
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to toggle clean card authorization');
+    } finally {
+      setCleanCardBusyId(null);
     }
   }
 
@@ -203,22 +219,27 @@ export function ApplicationsView({
     if (!confirmResetApp) return;
     const target = confirmResetApp;
     setResettingId(target.id);
-    setActionNotice(null);
     try {
       const newSecret = await onResetSecret(target.id);
       setRevealedIds((prev) => ({ ...prev, [target.id]: true }));
       setConfirmResetApp(null);
-      setActionNotice({
-        text: isZh
-          ? `已为「${target.name}」重置新的 Client Secret，旧密钥立即失效。请立即更新下游业务服务配置：`
-          : `Client Secret rotated for "${target.name}". The previous secret is immediately invalid. Update your downstream service:`,
-        secret: newSecret || undefined,
-      });
+      toast.success(
+        isZh
+          ? `已为「${target.name}」重置新的 Client Secret，旧密钥立即失效，请及时更新下游配置。`
+          : `Client Secret rotated for "${target.name}". Previous secret is now invalid.`,
+        {
+          durationMs: 6500,
+          copyable: newSecret
+            ? {
+                value: newSecret,
+                copyLabel: isZh ? '复制新密钥' : 'Copy',
+                copiedLabel: isZh ? '已复制' : 'Copied',
+              }
+            : undefined,
+        }
+      );
     } catch (err) {
-      setActionNotice({
-        text: err instanceof Error ? err.message : 'Failed to reset client secret',
-        isError: true,
-      });
+      toast.error(err instanceof Error ? err.message : 'Failed to reset client secret');
       setConfirmResetApp(null);
     } finally {
       setResettingId(null);
@@ -229,20 +250,16 @@ export function ApplicationsView({
     if (!confirmDeleteApp) return;
     const target = confirmDeleteApp;
     setDeletingId(target.id);
-    setActionNotice(null);
     try {
       await onDeleteApp(target.id);
       setConfirmDeleteApp(null);
-      setActionNotice({
-        text: isZh
+      toast.success(
+        isZh
           ? `已删除应用「${target.name}」（${target.clientId}）。`
-          : `Deleted application "${target.name}" (${target.clientId}).`,
-      });
+          : `Deleted application "${target.name}" (${target.clientId}).`
+      );
     } catch (err) {
-      setActionNotice({
-        text: err instanceof Error ? err.message : 'Failed to delete application',
-        isError: true,
-      });
+      toast.error(err instanceof Error ? err.message : 'Failed to delete application');
       setConfirmDeleteApp(null);
     } finally {
       setDeletingId(null);
@@ -276,6 +293,7 @@ export function ApplicationsView({
 
   return (
     <div className="space-y-6">
+      {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
           <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
@@ -328,6 +346,7 @@ export function ApplicationsView({
         </div>
       </div>
 
+      {/* Developer Tier & Application Quota Banner */}
       {!isSuperAdmin && quota && (
         <div
           className={`rounded-xl border px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
@@ -395,47 +414,7 @@ export function ApplicationsView({
         </div>
       )}
 
-      {actionNotice && (
-        <div
-          role={actionNotice.isError ? 'alert' : 'status'}
-          className={`rounded-xl px-4 py-3 border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
-            actionNotice.isError
-              ? 'bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-900/50 text-red-700 dark:text-red-300'
-              : 'bg-emerald-50 dark:bg-emerald-950/25 border-emerald-200 dark:border-emerald-900/50 text-emerald-800 dark:text-emerald-300'
-          }`}
-        >
-          <div className="flex items-start gap-2 min-w-0">
-            <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
-            <div className="space-y-1 min-w-0">
-              <div>{actionNotice.text}</div>
-              {actionNotice.secret && (
-                <div className="flex items-center gap-2 pt-0.5">
-                  <code className="font-mono font-semibold bg-white/80 dark:bg-slate-900/80 px-2 py-0.5 rounded border border-emerald-200 dark:border-emerald-800 text-slate-900 dark:text-white break-all">
-                    {actionNotice.secret}
-                  </code>
-                  <button
-                    type="button"
-                    onClick={() => copy('notice_secret', actionNotice.secret!)}
-                    className="px-2 py-0.5 rounded border border-emerald-300 dark:border-emerald-800 hover:bg-emerald-100/60 dark:hover:bg-emerald-900/40 font-medium inline-flex items-center gap-1 whitespace-nowrap"
-                  >
-                    {copiedKey === 'notice_secret' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                    <span>{copiedKey === 'notice_secret' ? (isZh ? '已复制' : 'Copied') : isZh ? '复制新密钥' : 'Copy'}</span>
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={() => setActionNotice(null)}
-            aria-label="Dismiss notice"
-            className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-white self-start sm:self-center shrink-0"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      )}
-
+      {/* Applications Table */}
       <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
@@ -496,6 +475,18 @@ export function ApplicationsView({
                           >
                             <Lock className="w-3 h-3" />
                             <span>{isZh ? '已锁定' : 'Locked'}</span>
+                          </span>
+                        )}
+                        {app.loginTheme?.cleanCardMode && app.cleanCardEligible && (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-700 dark:text-indigo-400">
+                            <LayoutTemplate className="w-3 h-3" />
+                            <span>{isZh ? '纯净卡片页' : 'Clean Card'}</span>
+                          </span>
+                        )}
+                        {isSuperAdmin && app.cleanCardAuthorized && !(app.loginTheme?.cleanCardMode && app.cleanCardEligible) && (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                            <LayoutTemplate className="w-3 h-3" />
+                            <span>{isZh ? '特批纯净页' : 'Clean Card Authorized'}</span>
                           </span>
                         )}
                       </div>
@@ -570,6 +561,30 @@ export function ApplicationsView({
 
                     <td className="py-3.5 px-4 align-top text-right whitespace-nowrap">
                       <div className="inline-flex items-center justify-end gap-1">
+                        {isSuperAdmin && onToggleCleanCard && (
+                          <button
+                            type="button"
+                            disabled={cleanCardBusyId === app.id}
+                            onClick={() => void handleToggleCleanCard(app)}
+                            aria-label={`Toggle clean card authorization for ${app.name}`}
+                            title={
+                              app.cleanCardAuthorized
+                                ? isZh
+                                  ? '撤销管理员特批纯净卡片页权限'
+                                  : 'Revoke admin Clean Card Page authorization'
+                                : isZh
+                                  ? '管理员特批：允许此应用使用纯净卡片页（无顶栏）'
+                                  : 'Admin authorize: allow Clean Card Page (no header) for this app'
+                            }
+                            className={`p-1.5 rounded-md transition-colors disabled:opacity-50 ${
+                              app.cleanCardAuthorized
+                                ? 'text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950/40 hover:bg-indigo-100 dark:hover:bg-indigo-900/50'
+                                : 'text-slate-500 dark:text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-950/40'
+                            }`}
+                          >
+                            <LayoutTemplate className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                         <button
                           type="button"
                           disabled={disablingId === app.id}
@@ -686,6 +701,7 @@ export function ApplicationsView({
         </div>
       </div>
 
+      {/* MODAL 1: Create Application */}
       {showCreate && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-[2px]"
@@ -782,6 +798,7 @@ export function ApplicationsView({
         </div>
       )}
 
+      {/* MODAL 2: Edit Application */}
       {editingApp && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-[2px]"
@@ -883,6 +900,7 @@ export function ApplicationsView({
         </div>
       )}
 
+      {/* MODAL 3: Confirm Reset Client Secret */}
       {confirmResetApp && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-[2px]"
@@ -922,6 +940,7 @@ export function ApplicationsView({
         </div>
       )}
 
+      {/* MODAL 4: Confirm Delete Application */}
       {confirmDeleteApp && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-[2px]"
