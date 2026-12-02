@@ -19,9 +19,6 @@ import {
   SlidersHorizontal,
   ShieldCheck,
   Loader2,
-  KeyRound,
-  ChevronDown,
-  ChevronRight,
 } from 'lucide-react';
 import type { Locale, SocialConnector } from '../types';
 import { TRANSLATIONS, moveConnectorByIndex } from '../lib/i18n';
@@ -66,12 +63,6 @@ interface ConnectorsViewProps {
   onDeleteConnector: (id: string) => Promise<void>;
   onReorderConnectors: (orderedIds: string[]) => Promise<void>;
   onDiscoverOidc: (issuerUrl: string) => Promise<OidcDiscoveryResult>;
-  onAutoProvisionMicrosoft?: (payload: {
-    graphAccessToken: string;
-    displayName: string;
-    signInAudience: string;
-    tenantId?: string;
-  }) => Promise<{ appId: string; tenantId: string; callbackUri: string }>;
   onUpdateIssuerUrl?: (nextIssuerUrl: string, autoDetect?: boolean) => Promise<void>;
 }
 
@@ -88,7 +79,6 @@ export function ConnectorsView({
   onDeleteConnector,
   onReorderConnectors,
   onDiscoverOidc,
-  onAutoProvisionMicrosoft,
   onUpdateIssuerUrl,
 }: ConnectorsViewProps) {
   const t = TRANSLATIONS[locale];
@@ -114,15 +104,6 @@ export function ConnectorsView({
 
   const [confirmDeleteConn, setConfirmDeleteConn] = useState<SocialConnector | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
-
-  // Microsoft Entra ID Graph API Auto-Registration state
-  const [showMsAutoReg, setShowMsAutoReg] = useState(false);
-  const [msAppName, setMsAppName] = useState('Wimotek OAuth SSO');
-  const [msAudience, setMsAudience] = useState<'AzureADandPersonalMicrosoftAccount' | 'AzureADMyOrg'>(
-    'AzureADandPersonalMicrosoftAccount'
-  );
-  const [msGraphToken, setMsGraphToken] = useState('');
-  const [msProvisioning, setMsProvisioning] = useState(false);
 
   // Public Issuer URL / Reverse-Proxy HTTPS override state
   const [editingIssuer, setEditingIssuer] = useState(false);
@@ -261,54 +242,9 @@ export function ConnectorsView({
     }
   }
 
-  async function handleMsAutoProvision() {
-    if (!onAutoProvisionMicrosoft) return;
-    const token = msGraphToken.trim();
-    if (!token) {
-      toast.warning(
-        isZh
-          ? '请先粘贴已授权 Application.ReadWrite.All 的 Microsoft Graph Access Token。'
-          : 'Please paste a Microsoft Graph Access Token with Application.ReadWrite.All scope.'
-      );
-      return;
-    }
-    setMsProvisioning(true);
-    try {
-      const result = await onAutoProvisionMicrosoft({
-        graphAccessToken: token,
-        displayName: msAppName.trim() || 'Wimotek OAuth SSO',
-        signInAudience: msAudience,
-        tenantId: draftExtra.tenant_id || 'common',
-      });
-      setDraftClientId(result.appId);
-      setDraftSecret('');
-      setDraftExtra((prev) => ({ ...prev, tenant_id: result.tenantId || prev.tenant_id || 'common' }));
-      setMsGraphToken('');
-      setShowMsAutoReg(false);
-      toast.success(
-        isZh
-          ? `已在 Microsoft Entra ID 自动创建应用（Client ID: ${result.appId}），自动配置回调地址 ${result.callbackUri} 并加密保存 Client Secret，Microsoft 登录已自动启用。`
-          : `Auto-registered Microsoft Entra ID app (${result.appId}) with callback ${result.callbackUri} and encrypted Client Secret saved.`
-      );
-    } catch (err) {
-      toast.error(
-        err instanceof Error
-          ? err.message
-          : isZh
-            ? 'Microsoft Graph 自动注册失败，请检查 Token 权限（需 Application.ReadWrite.All）及有效期。'
-            : 'Microsoft Graph auto-registration failed. Check token scope (Application.ReadWrite.All) and expiration.'
-      );
-    } finally {
-      setMsProvisioning(false);
-    }
-  }
-
   async function handleDiscoverForSelected() {
     if (!selected) return;
-    const rawIssuer =
-      selected.provider === 'microsoft'
-        ? `https://login.microsoftonline.com/${(draftExtra.tenant_id || 'common').trim() || 'common'}/v2.0`
-        : (draftExtra.discovery_url || '').trim();
+    const rawIssuer = (draftExtra.discovery_url || '').trim();
 
     if (!rawIssuer) {
       toast.warning(
@@ -1042,8 +978,8 @@ export function ConnectorsView({
                                 ? '这通常是因为 /data/config.json 中曾保存过旧域名，或反代未透传 Host / X-Forwarded-Host 与 X-Forwarded-Proto。点击右侧按钮可一键同步为当前访问地址，或点「修改域名 → 恢复自动检测」。'
                                 : 'This usually happens when an older domain was saved in /data/config.json, or the reverse proxy does not forward Host / X-Forwarded-Host and X-Forwarded-Proto. Click to sync immediately to your current origin.'
                               : isZh
-                                ? 'Microsoft Entra ID / Google / Apple 强制非本地域名使用 HTTPS（否则报 AADSTS50011）。请点击右侧按钮一键同步为 HTTPS，并建议在反代中透传 Host 与 X-Forwarded-Proto: https。'
-                                : 'Microsoft Entra ID / Google / Apple require HTTPS for non-localhost domains (otherwise AADSTS50011). Switch Issuer URL to HTTPS below and forward Host & X-Forwarded-Proto: https in your reverse proxy.'}
+                                ? 'Google / Apple / 微信等上游 OAuth 提供商强制非本地域名使用 HTTPS。请点击右侧按钮一键同步为 HTTPS，并建议在反代中透传 Host 与 X-Forwarded-Proto: https。'
+                                : 'Google / Apple / WeChat require HTTPS for non-localhost domains. Switch Issuer URL to HTTPS below and forward Host & X-Forwarded-Proto: https in your reverse proxy.'}
                           </p>
                         </div>
                       </div>
@@ -1329,178 +1265,6 @@ export function ConnectorsView({
                 </div>
 
                 {/* Provider-Specific Fields */}
-                {selected.provider === 'microsoft' && (
-                  <div className="space-y-4">
-                    <div>
-                      <label htmlFor="ms-tenant" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                        Entra ID Tenant (common / organizations / tenant-uuid)
-                      </label>
-                      <div className="flex items-center gap-2">
-                        <input
-                          id="ms-tenant"
-                          type="text"
-                          value={draftExtra.tenant_id || 'common'}
-                          onChange={(e) => setDraftExtra((prev) => ({ ...prev, tenant_id: e.target.value }))}
-                          className="flex-1 min-w-0 min-h-[40px] px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
-                        />
-                        <button
-                          type="button"
-                          disabled={discovering}
-                          onClick={() => void handleDiscoverForSelected()}
-                          className="min-h-[40px] px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-60"
-                        >
-                          {discovering ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Globe className="w-3.5 h-3.5" />}
-                          <span>{isZh ? '验证租户 OIDC' : 'Verify Tenant'}</span>
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* One-Click Authorized Auto-Registration via Microsoft Graph API */}
-                    {onAutoProvisionMicrosoft && (
-                      <div className="rounded-xl border border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/40 dark:bg-indigo-950/20 overflow-hidden">
-                        <button
-                          type="button"
-                          onClick={() => setShowMsAutoReg((v) => !v)}
-                          className="w-full px-4 py-3 flex items-center justify-between gap-2 text-left text-xs font-semibold text-indigo-900 dark:text-indigo-200 hover:bg-indigo-50/70 dark:hover:bg-indigo-950/40 transition-colors"
-                        >
-                          <span className="inline-flex items-center gap-2">
-                            <KeyRound className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
-                            <span>
-                              {isZh
-                                ? '一键授权自动注册 Entra ID 并回填 Client ID & Secret (Microsoft Graph)'
-                                : 'Auto-Register Entra ID App & Auto-Fill Credentials (Microsoft Graph)'}
-                            </span>
-                          </span>
-                          {showMsAutoReg ? (
-                            <ChevronDown className="w-4 h-4 shrink-0" />
-                          ) : (
-                            <ChevronRight className="w-4 h-4 shrink-0" />
-                          )}
-                        </button>
-
-                        {showMsAutoReg && (
-                          <div className="px-4 pb-4 pt-2 border-t border-indigo-200/70 dark:border-indigo-900/50 space-y-3 text-xs">
-                            <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
-                              {isZh
-                                ? '提供临时 Microsoft Graph 授权令牌（含 Application.ReadWrite.All 权限），后端将自动在你的 Entra ID 租户注册应用、配置本服务的 Callback URI、签发 Client Secret 并加密回填（令牌仅用于本次调用，不会落盘保存）。'
-                                : 'Provide a short-lived Microsoft Graph token with Application.ReadWrite.All. The backend creates the Entra ID app, sets your Callback URI, generates a Client Secret, and encrypts it automatically (token is never stored).'}
-                            </p>
-
-                            <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2">
-                              <div className="flex items-center justify-between gap-2 flex-wrap">
-                                <span className="text-[11px] font-medium text-slate-700 dark:text-slate-300">
-                                  {isZh ? '方式 A：Azure CLI 一行获取令牌' : 'Option A: Get token via Azure CLI'}
-                                </span>
-                                <a
-                                  href="https://developer.microsoft.com/en-us/graph/graph-explorer"
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline inline-flex items-center gap-1"
-                                >
-                                  <span>{isZh ? '方式 B：打开 Graph Explorer 获取' : 'Option B: Graph Explorer'}</span>
-                                  <ExternalLink className="w-3 h-3" />
-                                </a>
-                              </div>
-                              <div className="flex items-center justify-between gap-2 bg-slate-950 text-slate-200 px-2.5 py-1.5 rounded font-mono text-[11px]">
-                                <code className="truncate">
-                                  az account get-access-token --resource https://graph.microsoft.com --query accessToken -o tsv
-                                </code>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    copyValue(
-                                      'az_cli',
-                                      'az account get-access-token --resource https://graph.microsoft.com --query accessToken -o tsv'
-                                    )
-                                  }
-                                  className="text-indigo-400 hover:text-indigo-300 shrink-0 inline-flex items-center gap-1"
-                                >
-                                  {copiedKey === 'az_cli' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                                </button>
-                              </div>
-                            </div>
-
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                              <div>
-                                <label htmlFor="ms-auto-name" className="block text-[11px] font-medium text-slate-700 dark:text-slate-300 mb-1">
-                                  {isZh ? '注册应用名称' : 'Entra ID App Name'}
-                                </label>
-                                <input
-                                  id="ms-auto-name"
-                                  type="text"
-                                  value={msAppName}
-                                  onChange={(e) => setMsAppName(e.target.value)}
-                                  className="w-full min-h-[36px] px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                                />
-                              </div>
-                              <div>
-                                <label htmlFor="ms-auto-audience" className="block text-[11px] font-medium text-slate-700 dark:text-slate-300 mb-1">
-                                  {isZh ? '允许登录的账号类型' : 'Supported Account Types'}
-                                </label>
-                                <select
-                                  id="ms-auto-audience"
-                                  value={msAudience}
-                                  onChange={(e) =>
-                                    setMsAudience(
-                                      e.target.value as 'AzureADandPersonalMicrosoftAccount' | 'AzureADMyOrg'
-                                    )
-                                  }
-                                  className="w-full min-h-[36px] px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                                >
-                                  <option value="AzureADandPersonalMicrosoftAccount">
-                                    {isZh ? '多租户组织账号 + 个人微软账号 (common)' : 'Any Org + Personal Microsoft (common)'}
-                                  </option>
-                                  <option value="AzureADMyOrg">
-                                    {isZh ? '仅限本企业组织目录 (Single Tenant)' : 'Single Tenant Org Only'}
-                                  </option>
-                                </select>
-                              </div>
-                            </div>
-
-                            <div>
-                              <label htmlFor="ms-graph-token" className="block text-[11px] font-medium text-slate-700 dark:text-slate-300 mb-1">
-                                Microsoft Graph Access Token (Application.ReadWrite.All)
-                              </label>
-                              <input
-                                id="ms-graph-token"
-                                type="password"
-                                value={msGraphToken}
-                                onChange={(e) => setMsGraphToken(e.target.value)}
-                                placeholder="eyJ0eXAiOiJKV1QiLCJhbGci..."
-                                className="w-full min-h-[36px] px-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                              />
-                            </div>
-
-                            <div className="flex justify-end">
-                              <button
-                                type="button"
-                                disabled={msProvisioning || !msGraphToken.trim()}
-                                onClick={() => void handleMsAutoProvision()}
-                                className="min-h-[36px] px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
-                              >
-                                {msProvisioning ? (
-                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                ) : (
-                                  <KeyRound className="w-3.5 h-3.5" />
-                                )}
-                                <span>
-                                  {msProvisioning
-                                    ? isZh
-                                      ? '正在调用 Microsoft Graph 注册...'
-                                      : 'Registering via Microsoft Graph...'
-                                    : isZh
-                                      ? '立即自动注册并回填 Client ID & Secret'
-                                      : 'Auto-Register & Auto-Fill Credentials'}
-                                </span>
-                              </button>
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
-
                 {selected.provider === 'github' && (
                   <div className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
                     <div className="space-y-0.5">

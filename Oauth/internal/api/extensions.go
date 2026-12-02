@@ -1,11 +1,9 @@
 package api
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -312,8 +310,9 @@ func (s *appServer) handleToggleAppCleanCard(w http.ResponseWriter, r *http.Requ
 			} else {
 				s.apps[i].CleanCardAuthorized = !s.apps[i].CleanCardAuthorized
 			}
-			if !s.isAppCleanCardEligibleLocked(s.apps[i]) && s.apps[i].LoginTheme != nil && s.apps[i].LoginTheme.CleanCardMode {
+			if !s.isAppCleanCardEligibleLocked(s.apps[i]) && s.apps[i].LoginTheme != nil && (s.apps[i].LoginTheme.CleanCardMode || s.apps[i].LoginTheme.OAuthIdpOnly) {
 				s.apps[i].LoginTheme.CleanCardMode = false
+				s.apps[i].LoginTheme.OAuthIdpOnly = false
 				s.persistAppLocked(s.apps[i])
 			}
 			s.persistAppCleanCardAuthorizedLocked()
@@ -1120,172 +1119,6 @@ func (s *appServer) handleSocialRegister(w http.ResponseWriter, r *http.Request)
 		"user":         sessUser,
 		"sessionToken": sessTok,
 		"redirectTo":   p.RedirectTo,
-	})
-}
-
-// ============================================================================
-// Microsoft Entra ID Auto-Registration via Microsoft Graph API
-// ============================================================================
-
-func (s *appServer) handleAutoProvisionMicrosoft(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		GraphAccessToken string `json:"graphAccessToken"`
-		DisplayName      string `json:"displayName"`
-		TenantID         string `json:"tenantId"`
-		SignInAudience   string `json:"signInAudience"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json", "message": "Invalid JSON payload"})
-		return
-	}
-	token := strings.TrimSpace(body.GraphAccessToken)
-	token = strings.TrimPrefix(token, "Bearer ")
-	token = strings.TrimSpace(token)
-	if len(token) < 20 {
-		writeJSON(w, http.StatusBadRequest, map[string]any{
-			"error":   "missing_graph_token",
-			"message": "Provide a valid Microsoft Graph access token with Application.ReadWrite.All scope.",
-		})
-		return
-	}
-
-	appDisplayName := strings.TrimSpace(body.DisplayName)
-	if appDisplayName == "" {
-		appDisplayName = "Wimotek OAuth SSO"
-	}
-	audience := strings.TrimSpace(body.SignInAudience)
-	if audience == "" {
-		audience = "AzureADandPersonalMicrosoftAccount"
-	}
-	tenant := strings.TrimSpace(body.TenantID)
-	if tenant == "" {
-		tenant = "common"
-	}
-	callbackURI := strings.TrimRight(s.getIssuer(r), "/") + "/oauth/callback/microsoft"
-
-	httpClient := &http.Client{Timeout: 15 * time.Second}
-
-	// Step 1: Create App Registration in Microsoft Entra ID
-	createPayload, _ := json.Marshal(map[string]any{
-		"displayName":    appDisplayName,
-		"signInAudience": audience,
-		"web": map[string]any{
-			"redirectUris": []string{callbackURI},
-		},
-	})
-	createReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, "https://graph.microsoft.com/v1.0/applications", bytes.NewReader(createPayload))
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "request_error", "message": err.Error()})
-		return
-	}
-	createReq.Header.Set("Authorization", "Bearer "+token)
-	createReq.Header.Set("Content-Type", "application/json")
-	createReq.Header.Set("Accept", "application/json")
-
-	createResp, err := httpClient.Do(createReq)
-	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "graph_unreachable", "message": "Could not reach Microsoft Graph API: " + err.Error()})
-		return
-	}
-	defer createResp.Body.Close()
-	createRaw, _ := io.ReadAll(io.LimitReader(createResp.Body, 262144))
-
-	if createResp.StatusCode < 200 || createResp.StatusCode >= 300 {
-		var errDoc struct {
-			Error struct {
-				Code    string `json:"code"`
-				Message string `json:"message"`
-			} `json:"error"`
-		}
-		_ = json.Unmarshal(createRaw, &errDoc)
-		msg := errDoc.Error.Message
-		if msg == "" {
-			msg = fmt.Sprintf("Microsoft Graph returned HTTP %d when creating App Registration.", createResp.StatusCode)
-		}
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "graph_create_failed", "message": msg})
-		return
-	}
-
-	var createdApp struct {
-		ID    string `json:"id"`
-		AppID string `json:"appId"`
-	}
-	if err := json.Unmarshal(createRaw, &createdApp); err != nil || createdApp.ID == "" || createdApp.AppID == "" {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "graph_invalid_response", "message": "Microsoft Graph response missing application id/appId."})
-		return
-	}
-
-	// Step 2: Generate Client Secret via /addPassword
-	secretPayload, _ := json.Marshal(map[string]any{
-		"passwordCredential": map[string]any{
-			"displayName": "Wimotek OAuth Auto-Provisioned Secret",
-			"endDateTime": time.Now().UTC().AddDate(2, 0, 0).Format(time.RFC3339),
-		},
-	})
-	secURL := fmt.Sprintf("https://graph.microsoft.com/v1.0/applications/%s/addPassword", url.PathEscape(createdApp.ID))
-	secReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, secURL, bytes.NewReader(secretPayload))
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "request_error", "message": err.Error()})
-		return
-	}
-	secReq.Header.Set("Authorization", "Bearer "+token)
-	secReq.Header.Set("Content-Type", "application/json")
-	secReq.Header.Set("Accept", "application/json")
-
-	secResp, err := httpClient.Do(secReq)
-	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "graph_secret_unreachable", "message": "App registered (" + createdApp.AppID + ") but failed to add client secret: " + err.Error()})
-		return
-	}
-	defer secResp.Body.Close()
-	secRaw, _ := io.ReadAll(io.LimitReader(secResp.Body, 131072))
-
-	if secResp.StatusCode < 200 || secResp.StatusCode >= 300 {
-		writeJSON(w, http.StatusBadGateway, map[string]any{
-			"error":   "graph_secret_failed",
-			"message": fmt.Sprintf("App registered (appId=%s), but addPassword failed with HTTP %d.", createdApp.AppID, secResp.StatusCode),
-		})
-		return
-	}
-
-	var pwdResp struct {
-		SecretText string `json:"secretText"`
-	}
-	if err := json.Unmarshal(secRaw, &pwdResp); err != nil || strings.TrimSpace(pwdResp.SecretText) == "" {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "graph_secret_empty", "message": "Microsoft Graph addPassword response did not contain secretText."})
-		return
-	}
-
-	// Step 3: Encrypt secret & save directly into Microsoft connector
-	encSecret, _ := s.keys.EncryptSecret(pwdResp.SecretText)
-	masked := maskSecret(pwdResp.SecretText)
-
-	s.mu.Lock()
-	for i := range s.connectors {
-		if s.connectors[i].Provider == "microsoft" {
-			s.connectors[i].Enabled = true
-			s.connectors[i].ClientID = createdApp.AppID
-			s.connectors[i].EncryptedSecret = encSecret
-			s.connectors[i].SecretPreview = masked
-			if s.connectors[i].Extra == nil {
-				s.connectors[i].Extra = map[string]string{}
-			}
-			s.connectors[i].Extra["tenant_id"] = tenant
-			s.connectors[i].UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-			s.persistConnectorLocked(s.connectors[i], i)
-			break
-		}
-	}
-	conns := s.serializeConnectorsLocked()
-	s.mu.Unlock()
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":          true,
-		"appId":       createdApp.AppID,
-		"objectId":    createdApp.ID,
-		"tenantId":    tenant,
-		"callbackUri": callbackURI,
-		"connectors":  conns,
 	})
 }
 

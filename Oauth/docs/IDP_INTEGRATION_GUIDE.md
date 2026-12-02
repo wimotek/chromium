@@ -2,7 +2,7 @@
 
 ## 1. OpenID Connect 1.0 / OAuth 2.0 Identity Provider
 
-`wimotek/Oauth` acts as a standards-compliant OpenID Connect Identity Provider issuing **RS256-signed `id_token` and `access_token` JWTs**. Downstream business apps (ERP, CRM, Wiki, Grafana, GitLab, Jenkins, custom web/mobile apps, CLI tools) only need standard OIDC configuration and never need to handle upstream Microsoft, Apple, Google, WeChat, GitHub, Passkey, or Email OTP details.
+`wimotek/Oauth` acts as a standards-compliant OpenID Connect Identity Provider issuing **RS256-signed `id_token` and `access_token` JWTs**. Downstream business apps (ERP, CRM, Wiki, Grafana, GitLab, Jenkins, custom web/mobile apps, CLI tools) only need standard OIDC configuration and never need to handle upstream Apple, Google, WeChat, GitHub, Passkey, or Email OTP details.
 
 ---
 
@@ -66,5 +66,5 @@ For CLI tools, TVs, or desktop apps:
 
 ## 4. Progressive Identity Linking (JIT) & Ban Webhooks
 
-- **JIT + Verified-Email Linking**: When a user signs in via Microsoft, Google, WeChat, GitHub, Passkey, or Email OTP and `email_verified: true`, `wimotek/Oauth` automatically links the provider onto the existing account in `user_identities` rather than creating duplicate users.
+- **JIT + Verified-Email Linking**: When a user signs in via Apple, Google, WeChat, GitHub, Passkey, or Email OTP and `email_verified: true`, `wimotek/Oauth` automatically links the provider onto the existing account in `user_identities` rather than creating duplicate users.
 - **Downstream Session Revocation (`user.banned`)**: Register a webhook endpoint in **Identity Directory** to receive signed revocation events when an employee leaves or is banned. Verify the `X-Wimotek-Signature-256: sha256=<hex>` header with HMAC-SHA256 using constant-time comparison before revoking local sessions.

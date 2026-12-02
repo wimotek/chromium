@@ -43,7 +43,9 @@ import { TRANSLATIONS } from '../lib/i18n';
 import {
   DEFAULT_LOGIN_THEME,
   LOGIN_THEME_PRESETS,
+  type AiLoginEntryMode,
   buildAiIntegrationPrompt,
+  buildAiOAuthIdpOnlyPrompt,
   buildAiThemeSyncPrompt,
   normalizeLoginTheme,
   parseImportedLoginThemeJson,
@@ -131,11 +133,16 @@ export function LoginLabView({
   } | null>(null);
   const [creatingHandoff, setCreatingHandoff] = useState(false);
   const [checkingHandoff, setCheckingHandoff] = useState(false);
+  const [handoffEntryMode, setHandoffEntryMode] = useState<AiLoginEntryMode>(
+    selectedApp?.loginTheme?.oauthIdpOnly ? 'oauth_idp_only' : 'button_trigger'
+  );
   const jsonFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const prevClientIdRef = useRef<string | undefined>(selectedApp?.clientId);
   useEffect(() => {
-    setDraftTheme(normalizeLoginTheme(selectedApp?.loginTheme || DEFAULT_LOGIN_THEME));
+    const nextTheme = normalizeLoginTheme(selectedApp?.loginTheme || DEFAULT_LOGIN_THEME);
+    setDraftTheme(nextTheme);
+    setHandoffEntryMode(nextTheme.oauthIdpOnly ? 'oauth_idp_only' : 'button_trigger');
     if (prevClientIdRef.current !== selectedApp?.clientId) {
       prevClientIdRef.current = selectedApp?.clientId;
       setHandoffData(null);
@@ -153,6 +160,7 @@ export function LoginLabView({
       quota?.canUseCleanCard
   );
   const effectivePreviewCleanCard = Boolean(draftTheme.cleanCardMode && canEnableCleanCard);
+  const effectivePreviewOAuthIdpOnly = Boolean(draftTheme.oauthIdpOnly && canEnableCleanCard);
 
   function buildAdminRequestHeaders(withJson = false): Record<string, string> {
     const h: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
@@ -173,6 +181,7 @@ export function LoginLabView({
         body: JSON.stringify({
           locale,
           ttlMinutes: 30,
+          loginEntryMode: canEnableCleanCard ? handoffEntryMode : 'button_trigger',
         }),
       });
       const data = await res.json();
@@ -285,6 +294,18 @@ export function LoginLabView({
   const aiIntegrationPrompt = useMemo(
     () =>
       buildAiIntegrationPrompt({
+        issuerUrl: cleanIssuer,
+        clientId: activeClientId,
+        appName: activeAppName,
+        redirectUri: activeRedirectUri,
+        locale,
+      }),
+    [cleanIssuer, activeClientId, activeAppName, activeRedirectUri, locale]
+  );
+
+  const aiOAuthIdpOnlyPrompt = useMemo(
+    () =>
+      buildAiOAuthIdpOnlyPrompt({
         issuerUrl: cleanIssuer,
         clientId: activeClientId,
         appName: activeAppName,
@@ -446,6 +467,9 @@ export function LoginLabView({
             {applications.map((app) => (
               <option key={app.id} value={app.clientId}>
                 {app.name} ({app.clientId})
+                {isSuperAdmin && (app.ownerName || app.ownerEmail)
+                  ? ` — ${app.ownerName || app.ownerEmail}`
+                  : ''}
               </option>
             ))}
           </select>
@@ -524,6 +548,7 @@ export function LoginLabView({
                     ? '纯净卡片页'
                     : 'clean-card'
                   : draftTheme.layout}
+                {effectivePreviewOAuthIdpOnly ? (isZh ? ' · 仅 OAuth IdP' : ' · idp-only') : ''}
               </span>
               <a
                 href={`/?client_id=${encodeURIComponent(activeClientId)}&preview=1`}
@@ -566,7 +591,11 @@ export function LoginLabView({
                 locale={locale}
                 connectors={connectors}
                 authPolicy={authPolicy}
-                theme={draftTheme}
+                theme={{
+                  ...draftTheme,
+                  cleanCardMode: effectivePreviewCleanCard,
+                  oauthIdpOnly: effectivePreviewOAuthIdpOnly,
+                }}
                 clientId={activeClientId}
                 rtl={rtl}
                 compact={viewport === 'mobile'}
@@ -740,6 +769,69 @@ export function LoginLabView({
                       <span
                         className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
                           effectivePreviewCleanCard ? 'translate-x-4.5' : 'translate-x-1'
+                        }`}
+                      />
+                    </button>
+                  </div>
+                </div>
+
+                {/* OAuth IdP-Only Login Mode (Local-Login-Like Experience) — Upgraded Tier / Admin Designated */}
+                <div
+                  className={`rounded-lg border p-3 space-y-2 ${
+                    canEnableCleanCard
+                      ? 'border-sky-200/80 dark:border-sky-900/60 bg-sky-50/40 dark:bg-sky-950/15'
+                      : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-white flex-wrap">
+                        {canEnableCleanCard ? (
+                          <ShieldCheck className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
+                        ) : (
+                          <Lock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                        )}
+                        <span>{isZh ? '仅 OAuth IdP 登录' : 'OAuth IdP Login Only'}</span>
+                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-amber-100/80 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300">
+                          {isZh ? '高级 / 管理员指定' : 'Pro+ / Admin'}
+                        </span>
+                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-sky-100/80 dark:bg-sky-950/60 text-sky-800 dark:text-sky-300">
+                          {isZh ? '类本地登录效果' : 'Local-Like UX'}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
+                        {canEnableCleanCard
+                          ? isZh
+                            ? '隐藏第三方社交登录按钮，仅保留本系统 OAuth IdP 自身认证方式。配合上方「纯净卡片页」与匹配配色，可用于实现类似本地登录的无割裂效果（详见 AI 提示词安全注意事项）。'
+                            : 'Hides third-party social login buttons so only first-party wimotek/Oauth IdP methods render. Ideal for achieving a seamless local-login-like experience (see AI prompt security notes).'
+                          : isZh
+                            ? '仅限高级/升级套餐用户（Pro 及以上）或由管理员在「平台用户 / OAuth 应用」中特批授权后开启。'
+                            : 'Requires an upgraded tier (Pro+) or explicit administrator authorization on your account or application.'}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={effectivePreviewOAuthIdpOnly}
+                      aria-label={isZh ? '切换仅 OAuth IdP 登录模式' : 'Toggle OAuth IdP Only login mode'}
+                      disabled={!canEnableCleanCard}
+                      onClick={() => {
+                        if (!canEnableCleanCard) return;
+                        const next = !draftTheme.oauthIdpOnly;
+                        patchTheme('oauthIdpOnly', next);
+                        setHandoffEntryMode(next ? 'oauth_idp_only' : 'button_trigger');
+                      }}
+                      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-sky-500/40 ${
+                        !canEnableCleanCard
+                          ? 'bg-slate-200 dark:bg-slate-800 cursor-not-allowed opacity-60'
+                          : draftTheme.oauthIdpOnly
+                            ? 'bg-sky-600 cursor-pointer'
+                            : 'bg-slate-300 dark:bg-slate-700 cursor-pointer'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+                          effectivePreviewOAuthIdpOnly ? 'translate-x-4.5' : 'translate-x-1'
                         }`}
                       />
                     </button>
@@ -1005,6 +1097,26 @@ export function LoginLabView({
                     </p>
 
                     <div className="flex flex-wrap items-center gap-2">
+                      <select
+                        aria-label={isZh ? '选择 AI 集成登录模式' : 'Select AI integration login mode'}
+                        value={canEnableCleanCard ? handoffEntryMode : 'button_trigger'}
+                        onChange={(e) => setHandoffEntryMode(e.target.value as AiLoginEntryMode)}
+                        className="min-h-[34px] px-2.5 py-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] text-slate-700 dark:text-slate-200"
+                      >
+                        <option value="button_trigger">
+                          {isZh ? '标准：原本地登录页 + SSO 按钮' : 'Standard: Local Login + SSO Button'}
+                        </option>
+                        <option value="oauth_idp_only" disabled={!canEnableCleanCard}>
+                          {isZh
+                            ? canEnableCleanCard
+                              ? '仅 OAuth IdP 登录（类本地登录效果）'
+                              : '仅 OAuth IdP 登录（需 Pro+ / 管理员指定）'
+                            : canEnableCleanCard
+                              ? 'OAuth IdP Only (Local-Like Experience)'
+                              : 'OAuth IdP Only (Pro+ / Admin Required)'}
+                        </option>
+                      </select>
+
                       <button
                         type="button"
                         disabled={creatingHandoff}
@@ -1174,6 +1286,61 @@ export function LoginLabView({
                     </button>
                   }
                 />
+
+                {/* Prompt 3: OAuth IdP Only (Local-Login-Like Experience + Security Precautions) */}
+                <div className="space-y-2">
+                  <div className="rounded-lg border border-sky-200/80 dark:border-sky-900/60 bg-sky-50/40 dark:bg-sky-950/15 p-3 space-y-1.5 text-[11px] text-slate-700 dark:text-slate-300">
+                    <div className="font-semibold text-sky-900 dark:text-sky-300 flex items-center gap-1.5">
+                      <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                      <span>
+                        {isZh
+                          ? '「仅 OAuth IdP 登录」用于类似本地登录效果的 3 项核心注意事项'
+                          : '3 Mandatory Precautions for Local-Login-Like OAuth IdP-Only Mode'}
+                      </span>
+                    </div>
+                    <ul className="list-disc pl-4 space-y-1 text-slate-600 dark:text-slate-400 leading-relaxed">
+                      <li>
+                        {isZh
+                          ? '交接票据严格单次使用并在 90 秒后自动失效，前端兑换后立即通过 history.replaceState 从地址栏清除。'
+                          : 'Handoff tickets are strictly single-use, expire in 90 seconds, and must be stripped from the URL immediately after redemption.'}
+                      </li>
+                      <li>
+                        {isZh
+                          ? '跨窗口回传严格校验可信来源（event.origin），会话令牌仅存内存与受保护 Cookie，严禁写入 localStorage / sessionStorage。'
+                          : 'Cross-window postMessage strictly validates trusted origins; session tokens live only in memory and HttpOnly cookies (never localStorage/sessionStorage).'}
+                      </li>
+                      <li>
+                        {isZh
+                          ? '所有认证与回调接口强制禁用代理及浏览器缓存（Cache-Control: no-store, no-cache, must-revalidate, private），防止未登录状态被缓存复用。'
+                          : 'All auth and callback endpoints enforce no-store anti-caching headers across proxies and browsers to prevent stale unauthenticated states.'}
+                      </li>
+                    </ul>
+                  </div>
+
+                  <CollapsibleCodeBlock
+                    locale={locale}
+                    variant="card"
+                    title={
+                      isZh
+                        ? '提示词 3：仅 OAuth IdP 登录（类本地登录效果与安全注意事项）'
+                        : 'Prompt 3: OAuth IdP-Only (Local-Like Experience & Security Spec)'
+                    }
+                    language="markdown"
+                    wrap
+                    maxHeightClass="max-h-64 overflow-y-auto"
+                    code={aiOAuthIdpOnlyPrompt}
+                    actions={
+                      <button
+                        type="button"
+                        onClick={() => handleCopy('prompt_idp_only', aiOAuthIdpOnlyPrompt)}
+                        className="px-2.5 py-1 rounded-md bg-sky-600 hover:bg-sky-700 text-white text-[11px] font-medium flex items-center gap-1 shrink-0"
+                      >
+                        {copiedId === 'prompt_idp_only' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                        <span>{copiedId === 'prompt_idp_only' ? (isZh ? '已复制' : 'Copied') : isZh ? '复制提示词' : 'Copy Prompt'}</span>
+                      </button>
+                    }
+                  />
+                </div>
               </div>
             )}
 

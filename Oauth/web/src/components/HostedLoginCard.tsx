@@ -105,7 +105,8 @@ export function HostedLoginCard({
     captchaSiteKey: '',
   };
 
-  const { primary, overflow } = partitionConnectors(connectors, 3);
+  const effectiveConnectors = resolvedTheme.oauthIdpOnly ? [] : connectors;
+  const { primary, overflow } = partitionConnectors(effectiveConnectors, 3);
   const enabledCount = primary.length + overflow.length;
 
   const availableTabs: { id: AuthModeTab; label: string }[] = [
@@ -804,9 +805,13 @@ ${resolvedTheme.customCss || ''}
         <div
           className={`mt-4 p-3.5 ${radius.control} border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 text-xs text-amber-800 dark:text-amber-300 text-center leading-relaxed`}
         >
-          {locale === 'zh-CN' || locale === 'zh-TW'
-            ? '所有第一方登录方式与社交连接器均已关闭。请在「认证与风控策略」或「社交连接器」中至少开启一种登录方式。'
-            : 'All first-party authentication methods and social connectors are disabled. Enable at least one method in Auth & Risk Policy or Social Connectors.'}
+          {resolvedTheme.oauthIdpOnly
+            ? locale === 'zh-CN' || locale === 'zh-TW'
+              ? '当前应用已开启「仅 OAuth IdP 登录」，但所有第一方登录方式均已关闭。请在「认证与风控策略」中至少开启一种第一方登录方式（如密码、邮箱验证码或 Passkey）。'
+              : 'OAuth IdP-Only mode is enabled for this application, but all first-party auth methods are disabled. Enable at least one method in Auth & Risk Policy.'
+            : locale === 'zh-CN' || locale === 'zh-TW'
+              ? '所有第一方登录方式与社交连接器均已关闭。请在「认证与风控策略」或「社交连接器」中至少开启一种登录方式。'
+              : 'All first-party authentication methods and social connectors are disabled. Enable at least one method in Auth & Risk Policy or Social Connectors.'}
         </div>
       )}
 
@@ -826,7 +831,7 @@ ${resolvedTheme.customCss || ''}
 
       {/* Adaptive Social Connectors Zone */}
       {enabledCount === 0 ? (
-        activeMode !== null ? (
+        activeMode !== null && !resolvedTheme.oauthIdpOnly ? (
           <p className={`text-xs text-center ${mutedTextClass} mt-4 py-2 i18n-safe leading-relaxed`}>
             {t.noConnectorsEnabled}
           </p>

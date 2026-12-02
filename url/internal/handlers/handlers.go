@@ -10,6 +10,7 @@ import (
 	"html"
 	"io"
 	"io/fs"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -262,9 +263,18 @@ func NewRouter(d Deps) http.Handler {
 	})
 
 	// First-Run Setup Wizard Endpoints (permanently locked once initialized)
-	mux.HandleFunc("/api/setup/status", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("/api/setup/status", func(w http.ResponseWriter, r *http.Request) {
 		setNoStoreHeaders(w)
 		cfg := d.Config.Get()
+		// Only expose custom admin_path when uninitialized or to authenticated sessions
+		exposedAdminPath := ""
+		if !cfg.Initialized {
+			exposedAdminPath = cfg.AdminPath
+		} else if tok := extractAuthToken(r); tok != "" && !strings.HasPrefix(tok, "wmk_live_") {
+			if _, err := d.Auth.VerifyToken(tok); err == nil {
+				exposedAdminPath = cfg.AdminPath
+			}
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"initialized":                cfg.Initialized,
 			"locked":                     d.Config.IsLocked(),
@@ -273,7 +283,7 @@ func NewRouter(d Deps) http.Handler {
 			"oauth_login_mode":           cfg.EffectiveOAuthLoginMode(),
 			"oauth_issuer_url":           cfg.EffectiveOAuthIssuer(),
 			"oauth_client_id":            cfg.EffectiveOAuthClientID(),
-			"admin_path":                 cfg.AdminPath,
+			"admin_path":                 exposedAdminPath,
 			"antibot_mode":               cfg.AntiBot.Mode,
 			"turnstile_site_key":         cfg.EffectiveTurnstileSiteKey(),
 			"allow_registration":         cfg.AllowRegistration,
@@ -334,9 +344,14 @@ func NewRouter(d Deps) http.Handler {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "password hashing failed"})
 			return
 		}
-		adminSlug := strings.Trim(strings.TrimSpace(req.AdminPath), "/")
-		if adminSlug == "" {
-			adminSlug = "admin"
+		adminPathNorm := "/admin"
+		if strings.TrimSpace(req.AdminPath) != "" {
+			normalized, _, errMsg := normalizeAdminPath(req.AdminPath)
+			if errMsg != "" {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": errMsg})
+				return
+			}
+			adminPathNorm = normalized
 		}
 
 		cfg := d.Config.Get()
@@ -360,7 +375,7 @@ func NewRouter(d Deps) http.Handler {
 				cfg.IssuerURL = "https://wimotek.com"
 			}
 		}
-		cfg.AdminPath = "/" + adminSlug
+		cfg.AdminPath = adminPathNorm
 		cfg.Initialized = true
 		// OAuth stays disabled until admin explicitly clicks Connect OAuth
 		cfg.OAuth.Enabled = false
@@ -392,6 +407,7 @@ func NewRouter(d Deps) http.Handler {
 			return
 		}
 		d.Scheduler.StartWithConfig(cfg)
+		log.Printf("System initialized. Admin Portal Entry Path: %s (URL: %s%s)", cfg.AdminPath, strings.TrimRight(cfg.IssuerURL, "/"), cfg.AdminPath)
 		d.Audit.Record(req.AdminEmail, "setup_initialize", cfg.AdminPath, clientIP(r), "LOCAL", "success", "System initialized and setup wizard locked")
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "admin_path": cfg.AdminPath})
 	})
@@ -1215,8 +1231,9 @@ func NewRouter(d Deps) http.Handler {
 		setSessionCookie(w, r, token, cookieMaxAge)
 		d.Audit.Record(u.Email, "local_login", "/api/auth/login", ip, d.GeoIP.Lookup(r).CountryCode, "success", fmt.Sprintf("Signed in via local credentials (trustDeviceDays=%d)", days))
 		writeJSON(w, http.StatusOK, map[string]any{
-			"token": token,
-			"user":  u,
+			"token":     token,
+			"user":      u,
+			"adminPath": cfg.AdminPath,
 		})
 	})
 
@@ -1695,11 +1712,13 @@ func NewRouter(d Deps) http.Handler {
 		}
 		u.OAuthBound = strings.TrimSpace(oauthSub) != ""
 		u.HasLocalPassword = strings.TrimSpace(pwHash) != ""
-		u.CanUseApiMcp = d.Config.Get().CanUserUseApiMcp(u.Role, u.Tier, u.ApiMcpAccess)
+		cfg := d.Config.Get()
+		u.CanUseApiMcp = cfg.CanUserUseApiMcp(u.Role, u.Tier, u.ApiMcpAccess)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"authenticated": true,
 			"token":         token,
 			"user":          u,
+			"adminPath":     cfg.AdminPath,
 		})
 	})
 
@@ -2951,12 +2970,22 @@ func NewRouter(d Deps) http.Handler {
 				return
 			}
 			cfg := d.Config.Get()
+			prevAdminPath := cfg.AdminPath
 			cfg.RequireEmailVerification = true
 			if req.AdminPath != nil {
-				cleanSlug := strings.Trim(strings.TrimSpace(*req.AdminPath), "/")
-				if cleanSlug != "" && isValidAdminPathSlug(cleanSlug) {
-					cfg.AdminPath = "/" + cleanSlug
+				normalizedPath, cleanSlug, errMsg := normalizeAdminPath(*req.AdminPath)
+				if errMsg != "" {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": errMsg})
+					return
 				}
+				if d.Store.DB() != nil && !strings.EqualFold(normalizedPath, prevAdminPath) {
+					var conflictCount int
+					if err := d.Store.DB().QueryRow(`SELECT COUNT(1) FROM short_links WHERE LOWER(slug) = LOWER(?)`, cleanSlug).Scan(&conflictCount); err == nil && conflictCount > 0 {
+						writeJSON(w, http.StatusConflict, map[string]string{"error": fmt.Sprintf("路径 %s 已被现有短链接占用，请先修改或删除该短链，或更换其他管理后台入口路径。", normalizedPath)})
+						return
+					}
+				}
+				cfg.AdminPath = normalizedPath
 			}
 			if req.AllowRegistration != nil {
 				cfg.AllowRegistration = *req.AllowRegistration
@@ -3061,8 +3090,11 @@ func NewRouter(d Deps) http.Handler {
 			if reloadCron && d.Scheduler != nil {
 				d.Scheduler.Reload(cfg)
 			}
-			d.Audit.Record(u.Email, "update_settings", "/api/settings", clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Updated system/OAuth/Anti-Bot/HealthCheck/SMTP config")
-			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+			if prevAdminPath != cfg.AdminPath {
+				log.Printf("Admin Portal Entry Path updated: %s -> %s (URL: %s%s)", prevAdminPath, cfg.AdminPath, strings.TrimRight(cfg.IssuerURL, "/"), cfg.AdminPath)
+			}
+			d.Audit.Record(u.Email, "update_settings", "/api/settings", clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", fmt.Sprintf("Updated system/OAuth/Anti-Bot/HealthCheck/SMTP config (AdminPath=%s)", cfg.AdminPath))
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "adminPath": cfg.AdminPath})
 		default:
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		}
@@ -4527,7 +4559,12 @@ func NewRouter(d Deps) http.Handler {
 		}
 
 		// Custom admin path always renders SPA portal (or triggers Mode A direct redirect when unauthenticated)
-		if r.URL.Path == cfg.AdminPath || strings.HasPrefix(r.URL.Path, cfg.AdminPath+"/") {
+		adminPath := strings.TrimRight(strings.TrimSpace(cfg.AdminPath), "/")
+		if adminPath == "" {
+			adminPath = "/admin"
+		}
+		trimmedReqPath := strings.TrimRight(r.URL.Path, "/")
+		if trimmedReqPath == adminPath || strings.HasPrefix(r.URL.Path, adminPath+"/") {
 			if maybeModeARedirect(r.URL.Path) {
 				return
 			}
@@ -4675,8 +4712,13 @@ func NewRouter(d Deps) http.Handler {
 			}
 		}
 
-		// SPA fallback
-		serveSPA(w, r)
+		// Only serve SPA fallback during first-run setup; once initialized, strictly return 404
+		// for unknown paths (including /admin when a custom adminPath is configured).
+		if !cfg.Initialized {
+			serveSPA(w, r)
+			return
+		}
+		renderLinkStatusPage(w, http.StatusNotFound, "404 页面不存在", "您访问的路径或短链接不存在。")
 	})
 
 	return mux
@@ -4967,6 +5009,21 @@ func isValidAdminPathSlug(slug string) bool {
 		}
 	}
 	return true
+}
+
+func normalizeAdminPath(raw string) (normalized string, cleanSlug string, errMsg string) {
+	cleanSlug = strings.Trim(strings.TrimSpace(raw), "/")
+	if cleanSlug == "" {
+		return "", "", "管理后台入口路径不能为空，例如 /admin 或 /portal-9x。"
+	}
+	if !isValidAdminPathSlug(cleanSlug) {
+		return "", "", "管理后台入口路径仅支持单段字母、数字、连字符(-)与下划线(_)，长度 1-32 位（例如 /my-portal）。"
+	}
+	lower := strings.ToLower(cleanSlug)
+	if isReservedSlug(lower) || lower == "assets" || lower == "static" || lower == "r" || lower == "robots.txt" || lower == "favicon.ico" {
+		return "", "", fmt.Sprintf("路径 /%s 为系统保留路径，请更换其他入口名称。", cleanSlug)
+	}
+	return "/" + cleanSlug, cleanSlug, ""
 }
 
 func maskSecretHint(secret string) string {

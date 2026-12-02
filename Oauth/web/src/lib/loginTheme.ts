@@ -18,6 +18,7 @@ export const DEFAULT_LOGIN_THEME: LoginThemeConfig = {
   footerText: 'wimotek/Oauth',
   customCss: '',
   cleanCardMode: false,
+  oauthIdpOnly: false,
 };
 
 export interface LoginThemePreset {
@@ -169,6 +170,7 @@ export function normalizeLoginTheme(input?: Partial<LoginThemeConfig> | null): L
     footerText: typeof src.footerText === 'string' ? src.footerText.trim().slice(0, 80) : DEFAULT_LOGIN_THEME.footerText,
     customCss: sanitizeCustomCss(src.customCss),
     cleanCardMode: Boolean(src.cleanCardMode),
+    oauthIdpOnly: Boolean(src.oauthIdpOnly),
   };
 }
 
@@ -196,7 +198,7 @@ export function getFontFamilyClass(font: LoginThemeFont): string {
   }
 }
 
-export type AiLoginEntryMode = 'button_trigger';
+export type AiLoginEntryMode = 'button_trigger' | 'oauth_idp_only';
 
 function isLocalHostname(hostname: string): boolean {
   const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
@@ -385,9 +387,13 @@ ${authSection}
   "fontFamily": "sans | serif | mono",
   "socialLayout": "stack | grid",
   "footerText": "底部品牌或版权标识",
-  "customCss": "[data-wimotek-login-card] { box-shadow: 0 20px 50px rgba(0,0,0,0.08); }"
+  "customCss": "[data-wimotek-login-card] { box-shadow: 0 20px 50px rgba(0,0,0,0.08); }",
+  "cleanCardMode": false,
+  "oauthIdpOnly": false
 }
 \`\`\`
+
+> 说明：将 \`oauthIdpOnly\` 设为 \`true\`（并可配合 \`cleanCardMode: true\`）时，托管登录页将隐藏第三方社交登录按钮，仅保留 wimotek/Oauth IdP 自身认证方式，便于业务系统实现「类似本地登录」的统一体验。
 
 ## 3. 执行步骤（请按顺序完成）
 1. **提取设计 Token**：读取当前项目的 \`tailwind.config.*\`、全局 CSS 变量、首页组件配色、字体族、圆角与 Logo 路径。
@@ -451,9 +457,13 @@ ${authSectionEn}
   "fontFamily": "sans | serif | mono",
   "socialLayout": "stack | grid",
   "footerText": "Your Brand",
-  "customCss": "[data-wimotek-login-card] { box-shadow: 0 20px 50px rgba(0,0,0,0.08); }"
+  "customCss": "[data-wimotek-login-card] { box-shadow: 0 20px 50px rgba(0,0,0,0.08); }",
+  "cleanCardMode": false,
+  "oauthIdpOnly": false
 }
 \`\`\`
+
+> Note: Setting \`oauthIdpOnly\` to \`true\` (optionally paired with \`cleanCardMode: true\`) hides third-party social login buttons so only wimotek/Oauth IdP's own first-party authentication methods are displayed — ideal for achieving a seamless local-login-like experience.
 
 ## 3. Execution Steps
 1. Extract brand colors, surface palette, border radius, typography, and logo URL from this codebase.
@@ -470,6 +480,97 @@ ${JSON.stringify(opts.currentTheme, null, 2)}
 \`\`\``;
 }
 
+export function buildAiOAuthIdpOnlyPrompt(opts: {
+  issuerUrl: string;
+  clientId: string;
+  appName: string;
+  redirectUri: string;
+  locale: Locale;
+}): string {
+  const issuer = resolveEffectiveIssuerUrl(opts.issuerUrl);
+  const isZh = opts.locale === 'zh-CN' || opts.locale === 'zh-TW';
+
+  if (isZh) {
+    return `# 任务 3：使用「仅 OAuth IdP 登录」实现类似本地登录的效果（含安全与防缓存硬性规范）
+
+你是一名资深全栈安全工程师。当前应用已在 wimotek/Oauth 托管登录页样式中开启 **仅 OAuth IdP 登录（\`oauthIdpOnly: true\`）**——该模式会隐藏第三方社交登录，仅保留统一身份认证中心自身的登录表单/Passkey/邮箱验证码。**这种方法可用于在业务系统中实现「类似本地登录」的无缝体验**（配合与本站视觉一致的托管主题及纯净卡片页，用户几乎无割裂感）。
+
+请先识别当前项目的技术栈，并严格按照下方架构与安全注意事项完成对接：
+
+## 1. 业务系统后台需配置的参数（仅需 4 项，其余全部自动发现）
+在后台设置与 \`.env.example\` 中只暴露以下 4 项：
+- \`OAUTH_ISSUER\`：\`${issuer}\`（自动请求 \`${issuer}/.well-known/openid-configuration\` 与 \`jwks_uri\` 并缓存）
+- \`OAUTH_CLIENT_ID\`：\`${opts.clientId}\`
+- \`OAUTH_CLIENT_SECRET\`：仅服务端环境变量/密文保存，**严禁暴露给前端**
+- \`OAUTH_REDIRECT_URI\`：\`${opts.redirectUri}\`
+
+## 2. 「类似本地登录」接入方式（推荐）
+1. **托管页视觉统一**：确保 wimotek/Oauth 应用主题开启 \`oauthIdpOnly: true\`（有权限时可同时开启 \`cleanCardMode: true\` 去掉顶栏），并使用与本站一致的配色、圆角与 Logo。
+2. **无缝入口（整页跳转或居中弹窗）**：
+   - 未登录访问受保护页面或点击「登录」时，直接通过后端 \`/login\`（OIDC Authorization Code + PKCE \`S256\`）进入 wimotek/Oauth 托管登录页，或以独立小窗口（Popup）打开完成登录并安全回传。
+   - 若业务系统存在历史本地账号，仍需按 \`user_oauth_identities(provider, provider_sub)\` 唯一索引完成老用户直登、首次登录绑定/注册及后台安全解绑（保留至少 1 种登录方式防锁死）。
+
+## 3. 实现类似本地登录效果时必须严格遵守的 3 项安全注意事项（强制）
+1. **OAuth 交接票据严格单次使用 + 90 秒自动失效 + 地址栏即时清理**
+   - 当后端 \`/auth/callback\` 完成 OIDC 验签并需要向前端 SPA 或弹窗父页交接会话时，仅签发高熵随机的**一次性交接票据（Handoff Ticket）**，服务端以原子方式标记消费（**严格单次使用**），并在 **90 秒（TTL = 90s）**后自动失效销毁，防止重放攻击。
+   - 前端兑换票据完成后，**必须立即使用 \`window.history.replaceState\` 从浏览器地址栏移除票据/授权码等敏感查询参数**（如 \`?ticket=...\` / \`?code=...\`），并配置 \`Referrer-Policy: no-referrer\`，避免票据残留在历史记录、Referer 或复制链接中被二次利用。
+2. **跨窗口回传严格校验可信来源 + 会话令牌禁写入浏览器本地持久存储**
+   - 若采用弹窗（Popup）实现类本地无刷新登录体验，跨窗口回传（\`window.postMessage\`）时**发送端必须指定精确的 \`targetOrigin\`（严禁使用 \`*\`）**，**接收端必须严格校验 \`event.origin\` 在可信源白名单内且 \`event.source\` 匹配预期窗口**，拒绝一切未知来源消息。
+   - **会话令牌（Access Token / Session Token）仅保存在前端 JavaScript 内存状态与受保护 Cookie（\`HttpOnly; Secure; SameSite=Lax\`）中，严禁写入 \`localStorage\`、\`sessionStorage\` 或 \`IndexedDB\`**，防止 XSS 窃取持久化凭证。
+3. **认证与回调全链路强制禁用代理及浏览器缓存**
+   - 所有认证入口、回调、票据兑换、会话查询与登出接口（\`/login\`、\`/auth/callback\`、\`/api/auth/*\`、\`/oauth/*\`）服务端响应**必须强制下发防缓存响应头**：
+     - \`Cache-Control: no-store, no-cache, must-revalidate, private\`
+     - \`Pragma: no-cache\`
+     - \`Expires: 0\`
+     - \`Vary: Cookie, Authorization\`
+   - 前端调用会话与票据兑换接口时同步指定 \`cache: 'no-store'\`；若前置有 Nginx / Cloudflare / CDN，必须对认证与回调路径关闭缓存，**防止未登录状态（401/302）或旧会话响应被代理/浏览器缓存复用**导致登录死循环或串号。
+
+## 4. 执行交付自检清单
+- [ ] 已开启 \`oauthIdpOnly: true\` 并仅暴露 4 项 OAuth 配置（自动发现 OIDC 元数据与 JWKS，PKCE \`S256\` + \`state\` + \`nonce\`）。
+- [ ] 交接票据严格单次消费、**90 秒**过期，前端兑换后立即 \`history.replaceState\` 清理地址栏。
+- [ ] 跨窗口 \`postMessage\` 严格校验可信 \`origin\`，会话令牌仅存内存与 \`HttpOnly\` Cookie，**零写入 \`localStorage\` / \`sessionStorage\`**。
+- [ ] 所有认证与回调接口均已强制返回 \`Cache-Control: no-store, no-cache, must-revalidate, private\` 等防缓存头并禁用代理缓存。`;
+  }
+
+  return `# Task 3: Use "OAuth IdP Only" Mode for a Native Local-Login-Like Experience (Security & Anti-Caching Spec)
+
+You are a senior full-stack security engineer. This application enables **OAuth IdP Only (\`oauthIdpOnly: true\`)** on the wimotek/Oauth hosted login page, hiding third-party social buttons so only wimotek/Oauth IdP's first-party authentication methods appear. **This approach can be used to achieve a seamless, local-login-like user experience** (especially when combined with a brand-matched theme and Clean Card Page mode).
+
+Detect the repository's tech stack and implement the integration following these mandatory rules:
+
+## 1. Admin Configuration (Exactly 4 Parameters — Auto-Discover Everything Else)
+Expose only these 4 settings in admin config and \`.env.example\`:
+- \`OAUTH_ISSUER\`: \`${issuer}\` (auto-discover \`/.well-known/openid-configuration\` and \`jwks_uri\`)
+- \`OAUTH_CLIENT_ID\`: \`${opts.clientId}\`
+- \`OAUTH_CLIENT_SECRET\`: Server-side env/encrypted store only (**never expose to browsers**)
+- \`OAUTH_REDIRECT_URI\`: \`${opts.redirectUri}\`
+
+## 2. Delivering a Local-Login-Like Experience
+1. Keep \`oauthIdpOnly: true\` (and \`cleanCardMode: true\` if authorized) with matching brand palette, radius, and logo.
+2. Initiate OIDC Authorization Code + PKCE \`S256\` via backend \`/login\` (full-page redirect or centered popup) and maintain \`user_oauth_identities(provider, provider_sub)\` for returning login, first-time bind/register, and safe admin unlink.
+
+## 3. Mandatory Security & Anti-Caching Precautions (3 Core Rules)
+1. **Single-Use Handoff Ticket (90s TTL) + Immediate URL Cleanup**
+   - When handing off an authenticated callback to an SPA or opener window, issue a high-entropy **one-time handoff ticket** that is atomically consumed on first exchange (**strictly single-use**) and **automatically expires after 90 seconds**.
+   - Immediately after redeeming the ticket, clear any sensitive query parameters (\`ticket\`, \`code\`, \`state\`) from the browser address bar via \`window.history.replaceState\` and set \`Referrer-Policy: no-referrer\` to prevent reuse or leakage.
+2. **Strict Cross-Window Origin Verification + No Browser Persistent Storage**
+   - For popup / cross-window login callbacks (\`window.postMessage\`), **specify an exact \`targetOrigin\` (never \`*\`)** when posting and **strictly validate \`event.origin\` against a trusted allowlist** before accepting any payload.
+   - Keep session tokens **strictly in memory and protected cookies (\`HttpOnly; Secure; SameSite=Lax\`)** — **never write tokens to \`localStorage\`, \`sessionStorage\`, or \`IndexedDB\`**.
+3. **Disable Proxy & Browser Caching Across All Auth & Callback Endpoints**
+   - Every auth, callback, ticket-exchange, session, and logout endpoint (\`/login\`, \`/auth/callback\`, \`/api/auth/*\`, \`/oauth/*\`) MUST emit:
+     - \`Cache-Control: no-store, no-cache, must-revalidate, private\`
+     - \`Pragma: no-cache\`
+     - \`Expires: 0\`
+     - \`Vary: Cookie, Authorization\`
+   - Frontend auth fetches must pass \`cache: 'no-store'\`, and reverse proxies/CDNs must bypass cache on all auth/callback routes to prevent unauthenticated states from being cached and replayed.
+
+## 4. Delivery Checklist
+- [ ] Exactly 4 admin OAuth settings with OIDC auto-discovery, PKCE \`S256\`, \`state\`, and \`nonce\`.
+- [ ] Single-use handoff ticket expires in **90 seconds** and is stripped from the URL via \`history.replaceState\` immediately upon redemption.
+- [ ] Cross-window \`postMessage\` enforces strict \`event.origin\` verification; tokens live only in memory and \`HttpOnly\` cookies (zero \`localStorage\`/\`sessionStorage\` writes).
+- [ ] All auth and callback routes enforce \`Cache-Control: no-store, no-cache, must-revalidate, private\` and disable proxy/CDN caching.`;
+}
+
 export function buildAiIntegrationPrompt(opts: {
   issuerUrl: string;
   clientId: string;
@@ -478,6 +579,15 @@ export function buildAiIntegrationPrompt(opts: {
   locale: Locale;
   loginEntryMode?: AiLoginEntryMode;
 }): string {
+  if (opts.loginEntryMode === 'oauth_idp_only') {
+    return buildAiOAuthIdpOnlyPrompt({
+      issuerUrl: opts.issuerUrl,
+      clientId: opts.clientId,
+      appName: opts.appName,
+      redirectUri: opts.redirectUri,
+      locale: opts.locale,
+    });
+  }
   const issuer = resolveEffectiveIssuerUrl(opts.issuerUrl);
   const isZh = opts.locale === 'zh-CN' || opts.locale === 'zh-TW';
 
@@ -594,13 +704,15 @@ export function buildAiCombinedHandoffMarkdown(opts: {
     oneTimeSubmitUrl: opts.oneTimeSubmitUrl,
     oneTimeExpiresMinutes: opts.expiresInMinutes || 30,
   });
+  const effectiveEntryMode: AiLoginEntryMode =
+    opts.loginEntryMode || (opts.currentTheme.oauthIdpOnly ? 'oauth_idp_only' : 'button_trigger');
   const prompt2 = buildAiIntegrationPrompt({
     issuerUrl: opts.issuerUrl,
     clientId: opts.clientId,
     appName: opts.appName,
     redirectUri: opts.redirectUri,
     locale: opts.locale,
-    loginEntryMode: opts.loginEntryMode,
+    loginEntryMode: effectiveEntryMode,
   });
 
   if (isZh) {
@@ -656,6 +768,7 @@ const KNOWN_THEME_KEYS: ReadonlyArray<keyof LoginThemeConfig> = [
   'footerText',
   'customCss',
   'cleanCardMode',
+  'oauthIdpOnly',
 ];
 
 export type ThemeJsonImportResult =
@@ -724,6 +837,8 @@ export function parseImportedLoginThemeJson(raw: string, baseTheme?: LoginThemeC
     const val = obj[key];
     if (key === 'cleanCardMode' && typeof val === 'boolean') {
       merged.cleanCardMode = val;
+    } else if (key === 'oauthIdpOnly' && typeof val === 'boolean') {
+      merged.oauthIdpOnly = val;
     } else if (typeof val === 'string') {
       (merged as Record<string, unknown>)[key] = val;
     }

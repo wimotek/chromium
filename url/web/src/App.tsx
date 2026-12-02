@@ -729,6 +729,9 @@ export default function App() {
         if (typeof me.token === 'string' && me.token) {
           setInMemoryAuthToken(me.token);
         }
+        if (typeof me.adminPath === 'string' && me.adminPath) {
+          setStatus((prev) => (prev ? { ...prev, admin_path: me.adminPath } : prev));
+        }
         setUser(me.user);
       } else if (pend?.pending) {
         const raw = typeof pend.pending === 'object' ? pend.pending : pend;
@@ -858,6 +861,9 @@ export default function App() {
       }
       if (typeof body.token === 'string' && body.token) {
         setInMemoryAuthToken(body.token);
+      }
+      if (typeof body.adminPath === 'string' && body.adminPath) {
+        setStatus((prev) => (prev ? { ...prev, admin_path: body.adminPath } : prev));
       }
       if (body.user) {
         setUser(body.user);
@@ -1270,16 +1276,17 @@ export default function App() {
       window.location.assign('/logged-out');
       return;
     }
+    const logoutPath = settings?.adminPath || status?.admin_path || window.location.pathname || '/';
     setUser(null);
     setPendingOAuth(null);
     setAuthMode('login');
     setLoginError('');
-    window.history.replaceState({}, '', '/');
+    window.history.replaceState({}, '', logoutPath);
     // Refresh setup status so registration / login-mode toggle changes are reflected immediately
     fetch('/api/setup/status', { cache: 'no-store' })
       .then((r) => r.json())
       .then((st) => {
-        if (st) setStatus(st);
+        if (st) setStatus((prev) => ({ ...st, admin_path: st.admin_path || prev?.admin_path || '' }));
       })
       .catch(() => {});
     void loadChallenge();
@@ -1410,20 +1417,34 @@ export default function App() {
     if (smtpPassword.trim()) {
       payload.smtpPassword = smtpPassword.trim();
     }
+    const prevAdminPath = status?.admin_path || '';
     const res = await fetch('/api/settings', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       credentials: 'include',
       body: JSON.stringify(payload),
     });
+    const b = await res.json().catch(() => ({}));
     if (res.ok) {
       setOauthClientSecret('');
       setOauthWebhookSecret('');
       setSmtpPassword('');
-      setSettingsMsg('系统配置已保存。');
+      const nextAdminPath = typeof b.adminPath === 'string' && b.adminPath ? b.adminPath : settings.adminPath;
+      if (nextAdminPath) {
+        setStatus((prev) => (prev ? { ...prev, admin_path: nextAdminPath } : prev));
+      }
+      if (nextAdminPath && prevAdminPath && nextAdminPath !== prevAdminPath) {
+        try {
+          window.history.replaceState({}, '', nextAdminPath);
+        } catch {
+          // ignore
+        }
+        setSettingsMsg(`系统配置已保存。管理后台入口已更新为 ${nextAdminPath}（原入口 ${prevAdminPath} 将返回 404，启动日志亦会打印备查）。`);
+      } else {
+        setSettingsMsg('系统配置已保存。');
+      }
       await loadWorkspace();
     } else {
-      const b = await res.json().catch(() => ({}));
       setSettingsMsg(b.error || '保存失败');
     }
   }
@@ -1892,7 +1913,7 @@ export default function App() {
 
           {!isRegisterMode && status.oauth_active && (
             <a
-              href={`/login?returnTo=${encodeURIComponent(status.admin_path || '/admin')}`}
+              href={status.admin_path ? `/login?returnTo=${encodeURIComponent(status.admin_path)}` : '/login'}
               className="block w-full text-center py-2 px-4 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
             >
               使用 wimotek/Oauth 统一登录 (SSO)
@@ -2502,6 +2523,9 @@ export default function App() {
                     placeholder="/admin"
                     className="w-full px-3 py-2 font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
                   />
+                  <span className="block text-[11px] text-slate-500">
+                    修改后旧入口（如 /admin）将立即返回 404，仅新路径可进入管理后台；服务启动日志亦会打印当前入口路径备查。
+                  </span>
                 </label>
               </div>
             </section>

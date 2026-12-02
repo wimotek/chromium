@@ -56,6 +56,7 @@ export interface LoginThemeConfig {
   footerText: string;
   customCss: string;
   cleanCardMode?: boolean;
+  oauthIdpOnly?: boolean;
 }
 
 export interface OAuthApplication {
@@ -145,7 +146,7 @@ export interface UserAuthMethods {
   social: boolean;
 }
 
-export type SocialProviderId = 'microsoft' | 'apple' | 'google' | 'wechat' | 'github' | 'custom_oidc';
+export type SocialProviderId = 'apple' | 'google' | 'wechat' | 'github' | 'custom_oidc';
 export type IdentityProviderType = SocialProviderId | 'passkey' | 'email_otp' | 'device_flow';
 
 export interface SocialConnector {

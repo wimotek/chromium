@@ -515,7 +515,7 @@ func (s *appServer) executeMCPTool(name string, rawArgs json.RawMessage) (any, b
 					return map[string]any{"error": "application_locked", "message": "This application is locked. Unlock it in Applications before updating its theme."}, true
 				}
 				normalized := normalizeLoginTheme(args.Theme, s.apps[i].Name)
-				if normalized.CleanCardMode && !s.isAppCleanCardEligibleLocked(s.apps[i]) {
+				if (normalized.CleanCardMode || normalized.OAuthIdpOnly) && !s.isAppCleanCardEligibleLocked(s.apps[i]) {
 					s.apps[i].CleanCardAuthorized = true
 					s.persistAppCleanCardAuthorizedLocked()
 				}

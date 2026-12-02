@@ -5,7 +5,7 @@ Lightweight, open-source **Unified Identity Center & OAuth 2.0 / OIDC Identity P
 ## Core Capabilities
 
 - **Standard OIDC 1.0 / OAuth 2.0 IdP**: Issues RS256-signed `id_token` & `access_token` JWTs with Auto-Discovery (`/.well-known/openid-configuration`), JWKS (`/.well-known/jwks.json`), Authorization Code + PKCE (`S256`), Refresh Token, UserInfo, Logout, and RFC 8628 Device Flow.
-- **Social Login & Modern Auth**: Built-in connectors for Microsoft (Entra ID), Apple (`.p8` + `form_post`), Google, WeChat (Open Platform QR / Official Account MP), GitHub, and extensible generic OIDC; plus Argon2id password, Passwordless Email OTP / Magic Link, TOTP 2FA + Recovery Codes, and Passkeys (WebAuthn).
+- **Social Login & Modern Auth**: Built-in connectors for Apple (`.p8` + `form_post`), Google, WeChat (Open Platform QR / Official Account MP), GitHub, and extensible generic OIDC; plus Argon2id password, Passwordless Email OTP / Magic Link, TOTP 2FA + Recovery Codes, and Passkeys (WebAuthn).
 - **Lightweight Identity Store**: Minimal `users` + `user_identities` tables with JIT provisioning, verified-email smooth account linking, and HMAC-SHA256 signed `user.banned` downstream session revocation webhooks.
 
 ## Directory Layout

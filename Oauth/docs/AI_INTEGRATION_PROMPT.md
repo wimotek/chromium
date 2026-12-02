@@ -39,6 +39,14 @@
 - 在原本地登录页（及按需在导航栏）增加清晰的「使用统一认证登录 / SSO 登录」按钮或链接，点击后发起 OIDC 授权并跳转至 `${authorization_endpoint}?client_id=...`，让原本地账号与统一认证无缝共存。
 - 未登录访问受保护页面时跳转至原本地登录页，并保存已校验的站内相对路径 `returnTo`（必须以 `/` 开头且非 `//`），回调成功后自动回跳。
 
+### 2.1 可选模式：仅 OAuth IdP 登录（用于实现类似本地登录的效果）与核心安全注意事项
+
+在「登录页预览 & 主题工坊」开启 **`仅 OAuth IdP 登录`（`oauthIdpOnly: true`）** 后，托管登录页将隐藏所有第三方社交登录按钮，仅保留一方 OAuth IdP 登录能力（密码、Passkey、邮箱验证码、设备码等）。业务系统配合主题样式同步与弹窗/无缝回跳，即可实现**类似本地原生登录的效果**。落地此模式时**必须严格遵守以下 3 项安全与防缓存规范**：
+
+1. **一次性交接票据（90 秒失效 + 地址栏立即清除）**：OAuth 交接票据必须严格单次使用（服务端原子消费，首次兑换即刻销毁）并在 **90 秒**后自动失效；前端兑换完成后立即调用 `window.history.replaceState` 从地址栏清除票据参数（并设置 `Referrer-Policy: no-referrer`），严禁在 URL 中暴露原始令牌或残留票据。
+2. **跨窗口回传严格校验可信来源 + 禁本地持久存储**：跨窗口登录回传（`postMessage`）必须严格校验可信来源（校验 `event.origin === EXPECTED_ORIGIN` 与 `event.source === popupRef`，发送端禁用 `"*"`）；会话令牌**仅允许保存在内存与受保护 Cookie（`HttpOnly; Secure; SameSite=Lax`）中，严禁写入 `localStorage` / `sessionStorage` / `IndexedDB`**。
+3. **所有认证与回调接口全链路禁用缓存**：所有认证、会话查询与回调接口（`/login`、`/auth/callback`、`/api/auth/*`、`/logout` 等）必须返回 `Cache-Control: no-store, no-cache, must-revalidate, private`、`Pragma: no-cache`、`Expires: 0`、`Vary: Cookie, Authorization`，反向代理层显式跳过缓存且前端请求携带 `cache: 'no-store'`，防止未登录状态被代理或浏览器缓存复用。
+
 ---
 
 ## 3. 新用户首次登录：绑定已有本地账号 / 注册新账号 & 后台解绑

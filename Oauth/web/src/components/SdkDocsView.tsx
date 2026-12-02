@@ -255,8 +255,8 @@ app.post('/webhooks/oauth-events', express.text({ type: 'application/json' }), (
   "email": "alice.chen@acme-corp.com",
   "email_verified": true,
   "name": "Alice Chen",
-  "provider": "Microsoft (Entra ID)",
-  "amr": ["social_microsoft"],
+  "provider": "Google",
+  "amr": ["social_google"],
   "iat": 1795569436,
   "exp": 1795573036
 }`;

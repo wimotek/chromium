@@ -278,51 +278,6 @@ export function getConnectorSetupGuide(
             ],
       };
 
-    case 'microsoft':
-      return {
-        consoleName: isZh ? 'Microsoft Entra Admin Center · 应用注册' : 'Microsoft Entra Admin Center · App Registrations',
-        consoleUrl: 'https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade',
-        defaultScopes: 'openid profile email User.Read',
-        acceptFileTypes: '.json,.env,.txt',
-        uploadHint: isZh
-          ? '支持粘贴 Azure 应用 JSON 或 OIDC Discovery URL（自动提取 Tenant ID），也可粘贴 .env。'
-          : 'Paste Azure App JSON, an Entra OIDC Discovery URL (auto-extracts Tenant ID), or .env lines.',
-        callbackInfo,
-        steps: isZh
-          ? [
-              {
-                title: '在 Microsoft Entra ID 中注册 Web 应用',
-                detail: '选择受支持的账户类型（多租户与个人账户填 common；仅组织内部填对应 Tenant UUID）。',
-              },
-              {
-                title: '添加 Web 平台重定向 URI',
-                detail: '在「身份验证 → 添加平台 → Web」中填入下方回调地址。',
-                copyLabel: 'Redirect URI',
-                copyValue: callbackInfo.callbackUri,
-              },
-              {
-                title: '创建客户端密码（Certificates & secrets）',
-                detail: '新建 Client Secret 后复制「值（Value）」（注意不是 Secret ID），填入右侧并保存。',
-              },
-            ]
-          : [
-              {
-                title: 'Register an App in Microsoft Entra ID',
-                detail: 'Choose account type ("common" for multi-tenant + personal, "organizations" for work accounts, or your Tenant UUID).',
-              },
-              {
-                title: 'Configure Web Redirect URI',
-                detail: 'Under Authentication -> Add platform -> Web, register this callback URI.',
-                copyLabel: 'Redirect URI',
-                copyValue: callbackInfo.callbackUri,
-              },
-              {
-                title: 'Create a Client Secret',
-                detail: 'Under Certificates & secrets, create a new client secret and copy its Value (not Secret ID).',
-              },
-            ],
-      };
-
     case 'apple':
       return {
         consoleName: isZh ? 'Apple Developer · Identifiers & Keys' : 'Apple Developer · Identifiers & Keys',
@@ -564,10 +519,6 @@ export function parseConnectorAutoImport(
       const discoveryUrl = firstString(root, ['issuer', 'issuerUrl', 'issuer_url', 'discovery_url', 'discoveryUrl']);
       if (discoveryUrl) {
         extra.discovery_url = discoveryUrl.replace(/\/\.well-known\/openid-configuration$/i, '');
-        const msMatch = discoveryUrl.match(/login\.microsoftonline\.com\/([^/]+)/i);
-        if (msMatch && !extra.tenant_id) {
-          extra.tenant_id = msMatch[1];
-        }
       }
 
       const authEp = firstString(root, ['authorization_endpoint', 'authorizationEndpoint']);
@@ -627,15 +578,6 @@ export function parseConnectorAutoImport(
 
   if (/^https:\/\/\S+$/i.test(trimmed)) {
     const cleanIssuer = trimmed.replace(/\/\.well-known\/openid-configuration\/?$/i, '').replace(/\/+$/, '');
-    const msMatch = cleanIssuer.match(/login\.microsoftonline\.com\/([^/]+)/i);
-    if (provider === 'microsoft' && msMatch) {
-      return {
-        ok: true,
-        summary: `Extracted Microsoft Entra Tenant ID: ${msMatch[1]}.`,
-        warnings: [],
-        extra: { tenant_id: msMatch[1] },
-      };
-    }
     return {
       ok: true,
       summary: `Extracted Discovery / Issuer URL: ${cleanIssuer}.`,
@@ -782,16 +724,6 @@ export function validateAndBuildAuthPreview(params: {
       state: sampleState,
     });
     authUrlPreview = `https://github.com/login/oauth/authorize?${q.toString()}`;
-  } else if (provider === 'microsoft') {
-    const tenant = (extra.tenant_id || 'common').trim() || 'common';
-    const q = new URLSearchParams({
-      client_id: trimmedCid || '<CLIENT_ID>',
-      response_type: 'code',
-      redirect_uri: callbackUri,
-      scope: extra.scope || 'openid profile email User.Read',
-      state: sampleState,
-    });
-    authUrlPreview = `https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/authorize?${q.toString()}`;
   } else if (provider === 'apple') {
     if (!extra.team_id?.trim()) {
       issues.push(isZh ? '缺少 Apple Team ID（10 位字母数字）。' : 'Apple Team ID (10-char alphanumeric) is required.');

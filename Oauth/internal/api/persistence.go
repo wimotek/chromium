@@ -87,15 +87,6 @@ func (s *appServer) defaultBuiltinConnectorsLocked() []storedConnector {
 	nowISO := time.Now().UTC().Format(time.RFC3339)
 	return []storedConnector{
 		{
-			ID:          "conn_microsoft",
-			Provider:    "microsoft",
-			DisplayName: "Microsoft (Entra ID)",
-			Enabled:     false,
-			ClientID:    "",
-			Extra:       map[string]string{"tenant_id": "common"},
-			UpdatedAt:   nowISO,
-		},
-		{
 			ID:          "conn_apple",
 			Provider:    "apple",
 			DisplayName: "Apple",
@@ -244,6 +235,9 @@ func (s *appServer) loadStateFromDBLocked(ctx context.Context) {
 	if connRecs, err := s.repo.ListConnectors(ctx); err == nil {
 		conns := make([]storedConnector, 0, len(connRecs))
 		for _, rec := range connRecs {
+			if strings.EqualFold(rec.Provider, "microsoft") {
+				continue
+			}
 			extra := map[string]string{}
 			if rec.ExtraJSON != "" {
 				_ = json.Unmarshal([]byte(rec.ExtraJSON), &extra)

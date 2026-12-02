@@ -1011,34 +1011,6 @@ export default function App() {
     };
   }
 
-  async function handleAutoProvisionMicrosoft(payload: {
-    graphAccessToken: string;
-    displayName: string;
-    signInAudience: string;
-    tenantId?: string;
-  }) {
-    const res = await authFetch('/api/connectors/auto-provision/microsoft', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      throw new Error(data.message || 'Microsoft Graph auto-registration failed');
-    }
-    if (Array.isArray(data.connectors)) {
-      setConnectors(data.connectors);
-    }
-    if (sessionToken) {
-      void fetchProtectedData(sessionToken);
-    }
-    return {
-      appId: String(data.appId || data.clientId || ''),
-      tenantId: String(data.tenantId || payload.tenantId || 'common'),
-      callbackUri: String(data.callbackUri || ''),
-    };
-  }
-
   async function handleUpdateIssuerUrl(nextIssuerUrl: string, autoDetect = false) {
     const res = await authFetch('/api/system/issuer', {
       method: 'PUT',
@@ -1916,7 +1888,6 @@ export default function App() {
                         onDeleteConnector={handleDeleteConnector}
                         onReorderConnectors={handleReorderConnectors}
                         onDiscoverOidc={handleDiscoverOidc}
-                        onAutoProvisionMicrosoft={handleAutoProvisionMicrosoft}
                         onUpdateIssuerUrl={handleUpdateIssuerUrl}
                       />
                     </KeepAlivePane>

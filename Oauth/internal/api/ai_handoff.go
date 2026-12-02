@@ -238,8 +238,9 @@ func (s *appServer) handleUpdateAppThemeAuth(w http.ResponseWriter, r *http.Requ
 		}
 		// Admin-minted burn-after-use temporary tokens explicitly authorize one-time theme updates even if the site is locked.
 		normalized := normalizeLoginTheme(payload, s.apps[appIdx].Name)
-		if normalized.CleanCardMode && !s.isAppCleanCardEligibleLocked(s.apps[appIdx]) {
+		if !s.isAppCleanCardEligibleLocked(s.apps[appIdx]) {
 			normalized.CleanCardMode = false
+			normalized.OAuthIdpOnly = false
 		}
 		s.apps[appIdx].LoginTheme = &normalized
 		s.persistAppLocked(s.apps[appIdx])
@@ -269,7 +270,7 @@ func (s *appServer) handleCreateAIHandoffToken(w http.ResponseWriter, r *http.Re
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 
-	entryMode := "button_trigger"
+	requestedEntryMode := strings.TrimSpace(body.LoginEntryMode)
 	locale := "zh-CN"
 	switch body.Locale {
 	case "zh-CN", "zh-TW", "en", "ja", "de":
@@ -318,6 +319,23 @@ func (s *appServer) handleCreateAIHandoffToken(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	canUseAdvancedLogin := s.isAppCleanCardEligibleLocked(*matched) || actor.Role == "super_admin"
+	if requestedEntryMode == "oauth_idp_only" && !canUseAdvancedLogin {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"error":   "oauth_idp_only_requires_upgrade",
+			"message": "仅 OAuth IdP 登录模式仅限专业版/高级用户或由管理员特批的应用开启，请升级商业等级或联系管理员授权。",
+		})
+		return
+	}
+
+	entryMode := "button_trigger"
+	if requestedEntryMode == "oauth_idp_only" || requestedEntryMode == "button_trigger" {
+		entryMode = requestedEntryMode
+	} else if matched.LoginTheme != nil && matched.LoginTheme.OAuthIdpOnly && canUseAdvancedLogin {
+		entryMode = "oauth_idp_only"
+	}
+
 	now := time.Now().UTC()
 	createdAt := now.Format(time.RFC3339)
 	expiresAt := now.Add(time.Duration(ttlMin) * time.Minute).Format(time.RFC3339)
@@ -349,15 +367,30 @@ func (s *appServer) handleCreateAIHandoffToken(w http.ResponseWriter, r *http.Re
 	handoffURL := issuer + "/api/ai/handoff/" + plainToken
 	submitURL := issuer + "/api/ai/handoff/" + plainToken + "/theme"
 	isZh := locale == "zh-CN" || locale == "zh-TW"
-	aiInstruction := fmt.Sprintf(
-		"Please fetch and read all prompts at this one-time handoff link: %s , then execute Task 2 (full OIDC integration, 4 admin settings, adding an SSO login button/link on the existing local login page, first-time user bind/register & admin unlink) and Task 1 (extract this site's styling and POST it directly to the one-time burn-after-use submit endpoint inside the document).",
-		handoffURL,
-	)
-	if isZh {
+	var aiInstruction string
+	if entryMode == "oauth_idp_only" {
+		if isZh {
+			aiInstruction = fmt.Sprintf(
+				"请先访问并完整阅读此一次性链接里的全部提示词：%s ，然后严格按照其中的任务 2（仅 OAuth IdP 登录模式实现类似本地登录效果，并强制落实 90 秒一次性交接票据与地址栏清除、跨窗口 origin 校验与禁止本地持久存储、认证与回调全链路禁用缓存）和任务 1（提取本站样式并设置 oauthIdpOnly: true 后直接 POST 到文档内的一次性样式提交地址，提交成功后该密钥将自动用后即焚）执行。",
+				handoffURL,
+			)
+		} else {
+			aiInstruction = fmt.Sprintf(
+				"Please fetch and read all prompts at this one-time handoff link: %s , then execute Task 2 (OAuth IdP-Only mode for a native local-login experience, enforcing single-use 90s handoff tickets cleared from the URL bar, strict cross-window origin checks with memory/HttpOnly-cookie-only tokens, and Cache-Control: no-store across all auth/callback routes) and Task 1 (extract this site's styling with oauthIdpOnly: true and POST it directly to the one-time burn-after-use submit endpoint inside the document).",
+				handoffURL,
+			)
+		}
+	} else {
 		aiInstruction = fmt.Sprintf(
-			"请先访问并完整阅读此一次性链接里的全部提示词：%s ，然后严格按照其中的任务 2（完成 OIDC 集成、4项后台配置、在原本地登录页增加统一登录入口与新用户绑定/注册及解绑）和任务 1（提取本站样式并直接 POST 到文档内的一次性样式提交地址，提交成功后该密钥将自动用后即焚）执行。",
+			"Please fetch and read all prompts at this one-time handoff link: %s , then execute Task 2 (full OIDC integration, 4 admin settings, adding an SSO login button/link on the existing local login page, first-time user bind/register & admin unlink) and Task 1 (extract this site's styling and POST it directly to the one-time burn-after-use submit endpoint inside the document).",
 			handoffURL,
 		)
+		if isZh {
+			aiInstruction = fmt.Sprintf(
+				"请先访问并完整阅读此一次性链接里的全部提示词：%s ，然后严格按照其中的任务 2（完成 OIDC 集成、4项后台配置、在原本地登录页增加统一登录入口与新用户绑定/注册及解绑）和任务 1（提取本站样式并直接 POST 到文档内的一次性样式提交地址，提交成功后该密钥将自动用后即焚）执行。",
+				handoffURL,
+			)
+		}
 	}
 
 	w.Header().Set("Cache-Control", "no-store, private")
@@ -574,8 +607,9 @@ func (s *appServer) handleSubmitAIHandoffTheme(w http.ResponseWriter, r *http.Re
 
 	// Admin-minted burn-after-use temporary tokens explicitly authorize one-time theme updates even if the site is locked.
 	normalized := normalizeLoginTheme(payload, s.apps[appIdx].Name)
-	if normalized.CleanCardMode && !s.isAppCleanCardEligibleLocked(s.apps[appIdx]) {
+	if !s.isAppCleanCardEligibleLocked(s.apps[appIdx]) {
 		normalized.CleanCardMode = false
+		normalized.OAuthIdpOnly = false
 	}
 	s.apps[appIdx].LoginTheme = &normalized
 	s.persistAppLocked(s.apps[appIdx])
@@ -595,14 +629,51 @@ func (s *appServer) handleSubmitAIHandoffTheme(w http.ResponseWriter, r *http.Re
 func buildGoAICombinedHandoffMarkdown(
 	issuer, clientID, appName, redirectURI string,
 	currentTheme loginThemeConfig,
-	locale, _loginEntryMode, submitURL, expiresAtISO string,
+	locale, loginEntryMode, submitURL, expiresAtISO string,
 	ttlMin int,
 ) string {
 	themeJSONBytes, _ := json.MarshalIndent(currentTheme, "", "  ")
 	themeJSON := string(themeJSONBytes)
 	isZh := locale == "zh-CN" || locale == "zh-TW"
+	isIdpOnly := loginEntryMode == "oauth_idp_only" || (loginEntryMode == "" && currentTheme.OAuthIdpOnly)
 
 	if isZh {
+		loginSection := fmt.Sprintf(`## 2. 登录入口集成方式（在原本地登录页增加统一登录入口）
+1. **保留业务系统原有的本地登录页与账号密码登录表单**，不在首页强制自动跳转至 OAuth。
+2. 在**原本地登录页**（以及按需在导航栏登录入口）增加一个清晰的「使用统一认证登录 / SSO 登录」按钮或链接，用户点击后跳转 «BT»/login«BT» → «BT»${authorization_endpoint}?client_id=%s&...«BT»；原本地账号仍可照常使用本地表单登录。
+3. 未登录访问受保护页面时跳转至原本地登录页（严格校验并携带站内相对路径 «BT»returnTo«BT»，必须以 «BT»/«BT» 开头且非 «BT»//«BT»），由用户自主选择本地登录或点击统一认证登录，回调成功后自动回跳。`, clientID)
+
+		extraSecuritySection := ""
+		if isIdpOnly {
+			loginSection = fmt.Sprintf(`## 2. 仅 OAuth IdP 登录模式说明（用于实现类似本地登录的效果）
+1. **定位与适用场景**：在认证中心托管登录页开启 «BT»oauthIdpOnly: true«BT» 后，登录页将隐藏所有第三方社交登录按钮，仅保留 **wimotek/Oauth 一方认证能力**（邮箱/密码、Passkey、邮箱验证码、设备码等）。业务系统将登录入口直接委托给托管登录页（或通过弹窗/同源风格页无缝承接），配合主题样式同步即可获得**类似业务系统原生本地登录的效果**，同时彻底免去本地维护密码库与多因子逻辑的负担。
+2. **无缝入口设计**：用户访问受保护路由或点击登录时，直接发起 OIDC Authorization Code + PKCE S256 流程跳转 «BT»${authorization_endpoint}?client_id=%s&...«BT»；完成认证回调后通过**一次性短时交接票据**换取业务会话，做到无感回跳原业务页面（严格校验 «BT»returnTo«BT» 必须为站内相对路径，以 «BT»/«BT» 开头且非 «BT»//«BT»）。
+3. **不引入第三方账号耦合**：业务端无需感知或渲染第三方社交提供商按钮，所有账号体系与安全策略统一由 wimotek/Oauth IdP 托管。`, clientID)
+
+			extraSecuritySection = `
+
+## 4.1 类似本地登录效果的核心安全与防缓存注意事项（必须严格落实）
+
+### 事项一：一次性交接票据（90 秒自动失效 + 地址栏立即清除）
+- 当回调页需要将登录态交接给 SPA 前端（或跨域/跨子域落地页）时，后端仅签发高熵随机**一次性 OAuth 交接票据**（如 «BT»ticket=<random>«BT»），**严禁在 URL Query/Hash 中直接携带 access_token / id_token / session_token**。
+- 交接票据必须**严格单次使用**（后端兑换接口采用原子消费 / «BT»GETDEL«BT»，首次成功即刻销毁，二次使用返回 «BT»400/410«BT»）并在 **90 秒**后自动失效。
+- 前端兑换票据完成后，**必须立即使用 «BT»window.history.replaceState(null, '', cleanUrl)«BT» 将票据参数从地址栏清除**，并配合响应头 «BT»Referrer-Policy: no-referrer«BT»，避免通过浏览器历史记录、刷新、截图或 Referer 泄露与重复使用。
+
+### 事项二：跨窗口登录回传严格校验可信来源 + 严禁本地持久存储令牌
+- 若采用弹窗（Popup）或内嵌窗口实现无刷新「类本地登录」体验，跨窗口 «BT»postMessage«BT» 通信**必须同时校验发送与接收双方的精确可信 Origin 白名单**：
+  - 弹窗发送端必须指定精确的 «BT»targetOrigin«BT»（例如 «BT»window.opener.postMessage(payload, APP_ORIGIN)«BT»），**严禁使用 «BT»"*"«BT»**。
+  - 主窗口监听 «BT»message«BT» 事件时，第一行必须严格比对 «BT»event.origin === EXPECTED_ORIGIN«BT» 与 «BT»event.source === popupRef«BT»，拒绝任何未知来源消息，并在完成交接后立即 «BT»removeEventListener«BT» 且关闭弹窗。
+- **会话令牌存储红线**：会话令牌（Session / Access / Refresh Token）**仅允许保存在前端内存变量与后端下发的受保护 Cookie（«BT»HttpOnly; Secure; SameSite=Lax«BT»）中，严禁写入 «BT»localStorage«BT»、«BT»sessionStorage«BT» 或 «BT»IndexedDB«BT»**，避免 XSS 或残留存储导致令牌窃取。
+
+### 事项三：所有认证与回调接口全链路强制禁用缓存
+- **后端所有认证、会话查询与 OAuth 回调接口**（«BT»/login«BT»、«BT»/auth/callback«BT»、«BT»/api/auth/exchange-ticket«BT»、«BT»/api/auth/me«BT»、«BT»/api/auth/session«BT»、«BT»/logout«BT» 等）必须统一返回防缓存响应头：
+  - «BT»Cache-Control: no-store, no-cache, must-revalidate, private«BT»
+  - «BT»Pragma: no-cache«BT»
+  - «BT»Expires: 0«BT»
+  - «BT»Vary: Cookie, Authorization«BT»
+- **反向代理 / CDN 层**（Nginx / Cloudflare / Envoy 等）必须显式透传并跳过上述路径的缓存（如 «BT»proxy_no_cache 1; proxy_cache_bypass 1;«BT»），且前端请求会话状态接口时必须显式传入 «BT»cache: 'no-store'«BT»，彻底防止「未登录状态」或旧会话响应被代理/浏览器缓存复用导致登录后仍判未登录或串号。`
+		}
+
 		tpl := fmt.Sprintf(`# wimotek/Oauth AI 一次性对接与样式同步指令包（用后即焚）
 
 > **致 AI 编程助手**：本文档已汇总当前站点 **%s**（«BT»client_id: %s«BT»）的全部集成提示词与一次性样式提交地址。
@@ -614,7 +685,7 @@ func buildGoAICombinedHandoffMarkdown(
 
 # 任务 2：为当前项目完整集成 wimotek/Oauth 统一登录（OIDC 1.0 + PKCE S256）
 
-你是一名资深全栈安全工程师。请先识别当前项目的技术栈（Next.js / React / Vue / Express / Go / Python / Java / PHP 等），再严格按以下规范落地 **wimotek/Oauth** 统一身份认证、后台配置、原本地登录页统一认证入口以及新用户绑定/注册与解绑功能。
+你是一名资深全栈安全工程师。请先识别当前项目的技术栈（Next.js / React / Vue / Express / Go / Python / Java / PHP 等），再严格按以下规范落地 **wimotek/Oauth** 统一身份认证、后台配置、登录入口以及新用户绑定/注册与解绑功能。
 
 ## 1. 业务系统后台需配置的参数（仅需 4 项，其余全部自动获取）
 请在业务系统后台「认证设置 / OAuth 配置」与 «BT».env.example«BT» 中**只暴露以下 4 个配置项**，不要让管理员手动填写其他 OIDC 端点，也不要添加多余的登录模式切换开关：
@@ -629,10 +700,7 @@ func buildGoAICombinedHandoffMarkdown(
 > **自动发现规则（必须实现）**：
 > 后端根据 «BT»OAUTH_ISSUER«BT» 自动请求 «BT»${OAUTH_ISSUER}/.well-known/openid-configuration«BT»（例如 «BT»%s/.well-known/openid-configuration«BT»）并缓存（如 1 小时），自动获取 «BT»authorization_endpoint«BT»、«BT»token_endpoint«BT»、«BT»userinfo_endpoint«BT»、«BT»jwks_uri«BT»、«BT»end_session_endpoint«BT»；RS256 验签公钥从 «BT»jwks_uri«BT» 自动拉取并按 «BT»kid«BT» 缓存；«BT»scope«BT» 默认 «BT»openid profile email«BT»、«BT»code_challenge_method=S256«BT»，均无需人工配置。
 
-## 2. 登录入口集成方式（在原本地登录页增加统一登录入口）
-1. **保留业务系统原有的本地登录页与账号密码登录表单**，不在首页强制自动跳转至 OAuth。
-2. 在**原本地登录页**（以及按需在导航栏登录入口）增加一个清晰的「使用统一认证登录 / SSO 登录」按钮或链接，用户点击后跳转 «BT»/login«BT» → «BT»${authorization_endpoint}?client_id=%s&...«BT»；原本地账号仍可照常使用本地表单登录。
-3. 未登录访问受保护页面时跳转至原本地登录页（严格校验并携带站内相对路径 «BT»returnTo«BT»，必须以 «BT»/«BT» 开头且非 «BT»//«BT»），由用户自主选择本地登录或点击统一认证登录，回调成功后自动回跳。
+%s
 
 ## 3. 新用户首次登录：绑定已有本地账号 / 注册新账号 & 后台解绑
 请为本地用户建立第三方身份关联表（如 «BT»user_oauth_identities(id, user_id, provider, provider_sub, email, linked_at)«BT»，对 «BT»(provider, provider_sub)«BT» 建唯一索引），并在 «BT»/callback«BT» 验签拿到 «BT»sub«BT»、«BT»email«BT»、«BT»email_verified«BT»、«BT»name«BT» 后严格执行以下流程：
@@ -649,7 +717,7 @@ func buildGoAICombinedHandoffMarkdown(
 ## 4. 安全与实现硬性要求
 1. **PKCE S256 + CSRF 防护**：每次 «BT»/login«BT» 生成高熵随机 «BT»state«BT»、«BT»nonce«BT»、«BT»code_verifier«BT»，将三者存入 «BT»HttpOnly; SameSite=Lax«BT» Cookie 或服务端 Session（5 分钟 TTL），«BT»/callback«BT» 校验通过后立即消费销毁。
 2. **ID Token 校验**：使用从 «BT»jwks_uri«BT» 获取的 RS256 公钥校验 «BT»id_token«BT» 签名、«BT»iss«BT»、«BT»aud === OAUTH_CLIENT_ID«BT»、«BT»exp«BT» 与 «BT»nonce«BT»，再调用 «BT»userinfo_endpoint«BT» 获取最新资料。
-3. **登出联动**：实现 «BT»/logout«BT» 清除本地会话并按需跳转 «BT»end_session_endpoint«BT»。
+3. **登出联动**：实现 «BT»/logout«BT» 清除本地会话并按需跳转 «BT»end_session_endpoint«BT»。%s
 
 ---
 
@@ -665,6 +733,8 @@ func buildGoAICombinedHandoffMarkdown(
 {
   "layout": "centered | split_left | split_right | minimal",
   "surfaceMode": "auto | light | dark",
+  "cleanCardMode": false,
+  "oauthIdpOnly": false,
   "brandTitle": "站点品牌名（≤80字）",
   "brandSubtitle": "登录页副标题（留空跟随多语言默认）",
   "heroTitle": "左右分栏模式下侧边品牌区主标题",
@@ -696,10 +766,34 @@ curl -X POST "%s" \
 `,
 			appName, clientID, clientID, expiresAtISO, ttlMin,
 			issuer, clientID, redirectURI, issuer,
-			clientID,
+			loginSection, extraSecuritySection,
 			submitURL, clientID, submitURL, themeJSON,
 		)
 		return strings.ReplaceAll(tpl, "«BT»", "`")
+	}
+
+	loginSectionEn := fmt.Sprintf(`## 2. Login Entry Integration (Add Unified SSO Button/Link on Existing Local Login Page)
+- Preserve the existing local login page & password form (do not force automatic redirects on the homepage).
+- Add a clear "Sign in with Unified SSO" button/link on the existing local login page (and optionally in the header) pointing to «BT»/login«BT» -> «BT»${authorization_endpoint}?client_id=%s&...«BT».
+- Unauthenticated visitors hitting protected routes go to the local login page with a validated relative «BT»returnTo«BT» path (must start with «BT»/«BT» and not «BT»//«BT»), choosing local login or unified SSO.`, clientID)
+
+	extraSecurityEn := ""
+	if isIdpOnly {
+		loginSectionEn = fmt.Sprintf(`## 2. OAuth IdP-Only Mode (Native Local-Login-Like Experience)
+- Enabling «BT»oauthIdpOnly: true«BT» on the hosted login theme hides all third-party social buttons and exposes only **wimotek/Oauth first-party auth** (Password, Passkey, Email OTP, Device Flow).
+- Combined with theme synchronization, business apps can delegate login directly to «BT»${authorization_endpoint}?client_id=%s&...«BT» (via redirect or popup) for a **native local-login feel** without maintaining local password hashes or MFA.`, clientID)
+
+		extraSecurityEn = `
+
+## 4. Mandatory Security & Anti-Cache Safeguards (Local-Login-Like Experience)
+1. **Single-Use 90-Second Handoff Ticket & Immediate URL Bar Cleanup**:
+   - Issue a high-entropy **single-use handoff ticket** that automatically expires after **90 seconds** (never pass raw session/access/id tokens in URL query/hash).
+   - Consume it atomically on the backend and immediately strip it from the browser address bar with «BT»window.history.replaceState(null, '', cleanUrl)«BT» (paired with «BT»Referrer-Policy: no-referrer«BT»).
+2. **Strict Cross-Window Origin Validation & No Persistent Browser Storage**:
+   - Validate exact «BT»event.origin === EXPECTED_ORIGIN«BT» and «BT»event.source === popupRef«BT» on «BT»postMessage«BT» (never pass «BT»"*"«BT» as «BT»targetOrigin«BT»).
+   - Keep session tokens **strictly in memory and protected cookies («BT»HttpOnly; Secure; SameSite=Lax«BT»)** — **never write them to «BT»localStorage«BT», «BT»sessionStorage«BT», or «BT»IndexedDB«BT»**.
+3. **Disable Proxy & Browser Caching on All Auth and Callback Endpoints**:
+   - Set «BT»Cache-Control: no-store, no-cache, must-revalidate, private«BT», «BT»Pragma: no-cache«BT», «BT»Expires: 0«BT», and «BT»Vary: Cookie, Authorization«BT» on every auth/session/callback route (plus proxy bypass and frontend «BT»cache: 'no-store'«BT») so unauthenticated states are never cached and reused.`
 	}
 
 	tpl := fmt.Sprintf(`# wimotek/Oauth One-Time AI Handoff Pack (Burn-After-Use)
@@ -722,15 +816,12 @@ Expose **only these 4 parameters** in Admin Settings and «BT».env.example«BT�
 
 > **Mandatory OIDC Auto-Discovery**: Fetch and cache «BT»${OAUTH_ISSUER}/.well-known/openid-configuration«BT» (e.g., «BT»%s/.well-known/openid-configuration«BT») to auto-resolve «BT»authorization_endpoint«BT», «BT»token_endpoint«BT», «BT»userinfo_endpoint«BT», «BT»jwks_uri«BT», and «BT»end_session_endpoint«BT».
 
-## 2. Login Entry Integration (Add Unified SSO Button/Link on Existing Local Login Page)
-- Preserve the existing local login page & password form (do not force automatic redirects on the homepage).
-- Add a clear "Sign in with Unified SSO" button/link on the existing local login page (and optionally in the header) pointing to «BT»/login«BT» -> «BT»${authorization_endpoint}?client_id=%s&...«BT».
-- Unauthenticated visitors hitting protected routes go to the local login page with a validated relative «BT»returnTo«BT» path (must start with «BT»/«BT» and not «BT»//«BT»), choosing local login or unified SSO.
+%s
 
 ## 3. First-Time OIDC Users: Bind Existing Local Account / Register New Account & Admin Unlink
 - Create «BT»user_oauth_identities(id, user_id, provider, provider_sub, email, linked_at)«BT» with a unique index on «BT»(provider, provider_sub)«BT».
 - First-time OIDC login stores verified OIDC profile in a single-use server-side pending cache (10m TTL) and prompts the user to either **Bind Existing Local Account** (with local password check) or **Register New Account** (409 on duplicate email, standard non-admin role).
-- In Admin User Management, display bound OIDC identities and provide an **Unlink** action with a lockout safeguard refusing to remove the user's sole remaining login method.
+- In Admin User Management, display bound OIDC identities and provide an **Unlink** action with a lockout safeguard refusing to remove the user's sole remaining login method.%s
 
 ---
 
@@ -750,7 +841,7 @@ curl -X POST "%s" \
 `,
 		appName, clientID, clientID, expiresAtISO, ttlMin,
 		issuer, clientID, redirectURI, issuer,
-		clientID,
+		loginSectionEn, extraSecurityEn,
 		submitURL, clientID, submitURL, themeJSON,
 	)
 	return strings.ReplaceAll(tpl, "«BT»", "`")

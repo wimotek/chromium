@@ -80,6 +80,7 @@ type loginThemeConfig struct {
 	Layout          string `json:"layout"`
 	SurfaceMode     string `json:"surfaceMode"`
 	CleanCardMode   bool   `json:"cleanCardMode"`
+	OAuthIdpOnly    bool   `json:"oauthIdpOnly"`
 	BrandTitle      string `json:"brandTitle"`
 	BrandSubtitle   string `json:"brandSubtitle"`
 	HeroTitle       string `json:"heroTitle"`
@@ -456,11 +457,10 @@ func NewRouter(cfgMgr *config.Manager, keys *crypto.KeyManager, certSources ...s
 	mux.HandleFunc("POST /api/ai/handoff/{token}/theme", s.handleSubmitAIHandoffTheme)
 	mux.HandleFunc("PUT /api/ai/handoff/{token}/theme", s.handleSubmitAIHandoffTheme)
 
-	// Social Connectors CRUD + Reorder + OIDC Auto-Discovery + Microsoft Graph Auto-Provisioning
+	// Social Connectors CRUD + Reorder + OIDC Auto-Discovery
 	mux.HandleFunc("GET /api/connectors/public", s.handlePublicConnectors)
 	mux.HandleFunc("GET /api/connectors", s.requireAdmin(s.handleListConnectors))
 	mux.HandleFunc("POST /api/connectors/discover", s.requireAdmin(s.handleDiscoverConnectorOIDC))
-	mux.HandleFunc("POST /api/connectors/auto-provision/microsoft", s.requireAdmin(s.handleAutoProvisionMicrosoft))
 	mux.HandleFunc("PUT /api/connectors/reorder", s.requireAdmin(s.handleReorderConnectors))
 	mux.HandleFunc("PUT /api/connectors/{id}", s.requireAdmin(s.handleUpdateConnector))
 	mux.HandleFunc("DELETE /api/connectors/{id}", s.requireAdmin(s.handleDeleteConnector))
@@ -2726,8 +2726,9 @@ func (s *appServer) handleUpdateApp(w http.ResponseWriter, r *http.Request) {
 			}
 			if body.CleanCardAuthorized != nil && actor.Role == "super_admin" {
 				s.apps[i].CleanCardAuthorized = *body.CleanCardAuthorized
-				if !s.isAppCleanCardEligibleLocked(s.apps[i]) && s.apps[i].LoginTheme != nil && s.apps[i].LoginTheme.CleanCardMode {
+				if !s.isAppCleanCardEligibleLocked(s.apps[i]) && s.apps[i].LoginTheme != nil && (s.apps[i].LoginTheme.CleanCardMode || s.apps[i].LoginTheme.OAuthIdpOnly) {
 					s.apps[i].LoginTheme.CleanCardMode = false
+					s.apps[i].LoginTheme.OAuthIdpOnly = false
 				}
 				s.persistAppCleanCardAuthorizedLocked()
 			}
@@ -2884,6 +2885,7 @@ func normalizeLoginTheme(in loginThemeConfig, fallbackBrand string) loginThemeCo
 		base.SurfaceMode = in.SurfaceMode
 	}
 	base.CleanCardMode = in.CleanCardMode
+	base.OAuthIdpOnly = in.OAuthIdpOnly
 	if strings.TrimSpace(in.BrandTitle) != "" {
 		base.BrandTitle = truncateRunes(in.BrandTitle, 80)
 	}
@@ -2996,14 +2998,18 @@ func (s *appServer) handleUpdateAppTheme(w http.ResponseWriter, r *http.Request)
 				return
 			}
 			normalized := normalizeLoginTheme(payload, s.apps[i].Name)
-			if normalized.CleanCardMode && !s.isAppCleanCardEligibleLocked(s.apps[i]) {
+			if (normalized.CleanCardMode || normalized.OAuthIdpOnly) && !s.isAppCleanCardEligibleLocked(s.apps[i]) {
 				if actor.Role == "super_admin" {
 					s.apps[i].CleanCardAuthorized = true
 					s.persistAppCleanCardAuthorizedLocked()
 				} else {
+					errCode := "clean_card_requires_upgrade"
+					if normalized.OAuthIdpOnly && !normalized.CleanCardMode {
+						errCode = "oauth_idp_only_requires_upgrade"
+					}
 					writeJSON(w, http.StatusForbidden, map[string]any{
-						"error":   "clean_card_requires_upgrade",
-						"message": "纯净卡片页（去掉顶栏）仅限专业版/高级用户或由管理员特批的应用开启，请升级商业等级或联系管理员授权。",
+						"error":   errCode,
+						"message": "纯净卡片页（去掉顶栏）与仅 OAuth IdP 登录模式仅限专业版/高级用户或由管理员特批的应用开启，请升级商业等级或联系管理员授权。",
 					})
 					return
 				}
@@ -3332,8 +3338,7 @@ func (s *appServer) handleSimulateJit(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	labels := map[string]string{
-		"microsoft": "Microsoft (Entra ID)",
-		"apple":     "Apple",
+		"apple":   "Apple",
 		"google":    "Google",
 		"wechat":    "微信 WeChat",
 		"github":    "GitHub",

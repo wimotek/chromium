@@ -283,7 +283,7 @@ export function IdentityDirectoryView({
   // JIT simulator state
   const [jitEmail, setJitEmail] = useState('');
   const [jitName, setJitName] = useState('');
-  const [jitProvider, setJitProvider] = useState<IdentityProviderType>('microsoft');
+  const [jitProvider, setJitProvider] = useState<IdentityProviderType>('google');
   const [jitEmailVerified, setJitEmailVerified] = useState(true);
   const [simulating, setSimulating] = useState(false);
 
@@ -1261,7 +1261,6 @@ export function IdentityDirectoryView({
               onChange={(e) => setJitProvider(e.target.value as IdentityProviderType)}
               className="w-full min-h-[38px] px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
             >
-              <option value="microsoft">Microsoft (Entra ID)</option>
               <option value="google">Google</option>
               <option value="wechat">微信 WeChat</option>
               <option value="apple">Apple</option>

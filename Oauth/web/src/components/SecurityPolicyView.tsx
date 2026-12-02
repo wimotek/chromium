@@ -217,7 +217,7 @@ export function SecurityPolicyView({
       key: 'jitVerifiedEmailAutoLink',
       phase: 'Progressive Identity',
       title: 'JIT Sync + Verified-Email Smooth Account Linking',
-      desc: 'Automatically links upstream Microsoft/Google/WeChat logins onto existing legacy accounts when email_verified is true.',
+      desc: 'Automatically links upstream Google/Apple/WeChat/GitHub logins onto existing legacy accounts when email_verified is true.',
     },
   ];
 

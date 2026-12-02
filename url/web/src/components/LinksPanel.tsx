@@ -115,6 +115,135 @@ function evaluateAvailability(link: ProductionShortLink): 'active' | 'paused' | 
   return 'active';
 }
 
+const URL_COMMON_TLDS = new Set([
+  'com',
+  'cn',
+  'net',
+  'org',
+  'io',
+  'gov',
+  'edu',
+  'co',
+  'app',
+  'dev',
+  'me',
+  'tv',
+  'cc',
+  'xyz',
+  'top',
+  'info',
+  'biz',
+  'www',
+]);
+
+function scoreShortLinkSearch(link: ProductionShortLink, rawSearch: string): number {
+  const q = rawSearch.trim().toLowerCase();
+  if (!q) return 1;
+  const tokens = q.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return 1;
+
+  const slugLower = (link.slug || '').toLowerCase();
+  const domainLower = (link.domain || '').toLowerCase();
+  const fullShortLower = domainLower ? `${domainLower}/${slugLower}` : slugLower;
+  const rawTargetLower = (link.targetUrl || '').toLowerCase();
+  const cleanTargetLower = rawTargetLower.replace(/^https?:\/\//i, '').replace(/^www\./i, '');
+  const titleLower = (link.title || '').toLowerCase();
+  const groupLower = (link.groupName || '').toLowerCase();
+  const ownerLower = (link.ownerName || '').toLowerCase();
+  const healthErrLower = (link.healthError || '').toLowerCase();
+  const targetSegments = cleanTargetLower
+    .split(/[/._\-?=&:#]+/)
+    .filter((seg) => seg.length > 0 && !URL_COMMON_TLDS.has(seg));
+
+  let totalScore = 0;
+  for (const tok of tokens) {
+    const cleanTok = tok.startsWith('/') && tok.length > 1 ? tok.slice(1) : tok;
+    const isSingleAscii = cleanTok.length === 1 && /^[a-z0-9]$/i.test(cleanTok);
+    let tokenScore = 0;
+
+    if (slugLower === cleanTok) {
+      tokenScore = Math.max(tokenScore, 1000);
+    } else if (slugLower.startsWith(cleanTok)) {
+      tokenScore = Math.max(tokenScore, 820);
+    } else if (slugLower.includes(cleanTok)) {
+      tokenScore = Math.max(tokenScore, 640);
+    }
+
+    if (titleLower.startsWith(cleanTok)) {
+      tokenScore = Math.max(tokenScore, 520);
+    } else if (titleLower.includes(cleanTok)) {
+      tokenScore = Math.max(tokenScore, 420);
+    }
+
+    if (groupLower.startsWith(cleanTok)) {
+      tokenScore = Math.max(tokenScore, 360);
+    } else if (groupLower.includes(cleanTok)) {
+      tokenScore = Math.max(tokenScore, 300);
+    }
+
+    if (isSingleAscii) {
+      if (targetSegments.some((seg) => seg.startsWith(cleanTok))) {
+        tokenScore = Math.max(tokenScore, 220);
+      }
+    } else {
+      const targetHay = cleanTok.includes('://') ? rawTargetLower : cleanTargetLower;
+      if (targetHay.includes(cleanTok)) {
+        tokenScore = Math.max(tokenScore, 260);
+      }
+      if (fullShortLower.includes(cleanTok) || domainLower.includes(cleanTok)) {
+        tokenScore = Math.max(tokenScore, 240);
+      }
+      if (ownerLower.includes(cleanTok)) {
+        tokenScore = Math.max(tokenScore, 180);
+      }
+      if (healthErrLower.includes(cleanTok)) {
+        tokenScore = Math.max(tokenScore, 160);
+      }
+    }
+
+    if (cleanTok.length === 1 && !isSingleAscii) {
+      if (cleanTargetLower.includes(cleanTok)) tokenScore = Math.max(tokenScore, 240);
+      if (ownerLower.includes(cleanTok)) tokenScore = Math.max(tokenScore, 180);
+      if (healthErrLower.includes(cleanTok)) tokenScore = Math.max(tokenScore, 160);
+    }
+
+    if (tokenScore === 0) return 0;
+    totalScore += tokenScore;
+  }
+  return totalScore;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function renderHighlightedText(text: string, query: string) {
+  const q = query.trim();
+  if (!q || !text) return text;
+  const tokens = Array.from(
+    new Set(
+      q
+        .split(/\s+/)
+        .map((tok) => (tok.startsWith('/') && tok.length > 1 ? tok.slice(1) : tok))
+        .filter(Boolean)
+    )
+  ).sort((a, b) => b.length - a.length);
+  if (tokens.length === 0) return text;
+  const pattern = new RegExp(`(${tokens.map(escapeRegExp).join('|')})`, 'gi');
+  const parts = text.split(pattern);
+  if (parts.length <= 1) return text;
+  const tokenSet = new Set(tokens.map((tok) => tok.toLowerCase()));
+  return parts.map((part, idx) =>
+    tokenSet.has(part.toLowerCase()) ? (
+      <mark key={idx} className="bg-amber-200/80 dark:bg-amber-500/30 text-inherit rounded-xs px-0.5">
+        {part}
+      </mark>
+    ) : (
+      part
+    )
+  );
+}
+
 export function LinksPanel({
   links,
   groups,
@@ -271,28 +400,53 @@ export function LinksPanel({
   }, [links]);
 
   const filteredLinks = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return links.filter((link) => {
-      if (q) {
-        const hay = `${link.slug} ${link.domain} ${link.targetUrl} ${link.title} ${link.groupName} ${link.ownerName} ${link.healthError || ''}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      if (statusFilter === 'active' && evaluateAvailability(link) !== 'active') return false;
-      if (statusFilter === 'protected' && !link.hasPassword) return false;
-      if (statusFilter === 'expiring' && !link.expiresAt && !link.maxClicks) return false;
-      if (statusFilter === 'invalid' && link.healthStatus !== 'invalid') return false;
+    const q = searchQuery.trim();
+    const scored: { link: ProductionShortLink; score: number; index: number }[] = [];
+    for (let i = 0; i < links.length; i++) {
+      const link = links[i];
+      const score = q ? scoreShortLinkSearch(link, q) : 1;
+      if (score === 0) continue;
 
-      if (groupFilter === 'ungrouped' && link.groupId) return false;
-      if (groupFilter !== 'all' && groupFilter !== 'ungrouped' && link.groupId !== groupFilter) return false;
+      if (statusFilter === 'active' && evaluateAvailability(link) !== 'active') continue;
+      if (statusFilter === 'protected' && !link.hasPassword) continue;
+      if (statusFilter === 'expiring' && !link.expiresAt && !link.maxClicks) continue;
+      if (statusFilter === 'invalid' && link.healthStatus !== 'invalid') continue;
 
-      if (domainFilter !== 'all' && link.domain !== domainFilter) return false;
-      if (seoFilter === 'indexable' && !link.seoIndexable) return false;
-      if (seoFilter === 'noindex' && link.seoIndexable) return false;
-      if (redirectFilter !== 'all' && String(link.redirectCode) !== redirectFilter) return false;
-      if (ownerFilter !== 'all' && link.ownerId !== ownerFilter) return false;
-      return true;
-    });
+      if (groupFilter === 'ungrouped' && link.groupId) continue;
+      if (groupFilter !== 'all' && groupFilter !== 'ungrouped' && link.groupId !== groupFilter) continue;
+
+      if (domainFilter !== 'all' && link.domain !== domainFilter) continue;
+      if (seoFilter === 'indexable' && !link.seoIndexable) continue;
+      if (seoFilter === 'noindex' && link.seoIndexable) continue;
+      if (redirectFilter !== 'all' && String(link.redirectCode) !== redirectFilter) continue;
+      if (ownerFilter !== 'all' && link.ownerId !== ownerFilter) continue;
+
+      scored.push({ link, score, index: i });
+    }
+    if (q) {
+      scored.sort((a, b) => b.score - a.score || a.index - b.index);
+    }
+    return scored.map((entry) => entry.link);
   }, [links, searchQuery, statusFilter, groupFilter, domainFilter, seoFilter, redirectFilter, ownerFilter]);
+
+  const hasActiveFilters =
+    Boolean(searchQuery.trim()) ||
+    statusFilter !== 'all' ||
+    groupFilter !== 'all' ||
+    domainFilter !== 'all' ||
+    seoFilter !== 'all' ||
+    redirectFilter !== 'all' ||
+    ownerFilter !== 'all';
+
+  function resetAllFilters() {
+    setSearchQuery('');
+    setStatusFilter('all');
+    setGroupFilter('all');
+    setDomainFilter('all');
+    setSeoFilter('all');
+    setRedirectFilter('all');
+    setOwnerFilter('all');
+  }
 
   const allFilteredSelected =
     filteredLinks.length > 0 && filteredLinks.every((l) => selectedIds.includes(l.id));
@@ -844,13 +998,45 @@ export function LinksPanel({
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5">
           <div className="relative lg:col-span-2">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <Search
+              className={`w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 ${
+                searchQuery.trim() && filteredLinks.length === 0
+                  ? 'text-red-500 dark:text-red-400'
+                  : searchQuery.trim()
+                  ? 'text-blue-600 dark:text-blue-400'
+                  : 'text-slate-400'
+              }`}
+            />
             <input
+              type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape' && searchQuery) {
+                  e.preventDefault();
+                  setSearchQuery('');
+                }
+              }}
               placeholder="搜索短码、目标网址、标题、分组或异常原因..."
-              className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent"
+              className={`w-full pl-8 pr-8 py-1.5 rounded-lg border bg-transparent focus:outline-none transition-colors ${
+                searchQuery.trim() && filteredLinks.length === 0
+                  ? 'border-red-400 dark:border-red-600 ring-1 ring-red-400/30'
+                  : searchQuery.trim()
+                  ? 'border-blue-500 dark:border-blue-500'
+                  : 'border-slate-300 dark:border-slate-700 focus:border-blue-600'
+              }`}
             />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                aria-label="清空搜索"
+                title="清空搜索 (Esc)"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
 
           <select
@@ -925,6 +1111,36 @@ export function LinksPanel({
             </div>
           )}
         </div>
+
+        {(searchQuery.trim() || hasActiveFilters) && (
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
+            <div
+              role="status"
+              aria-live="polite"
+              className={`inline-flex items-center gap-1.5 font-medium font-mono px-2.5 py-1 rounded-lg border ${
+                filteredLinks.length === 0
+                  ? 'border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300'
+                  : 'border-blue-200 dark:border-blue-900/60 bg-blue-50/70 dark:bg-blue-950/30 text-blue-700 dark:text-blue-300'
+              }`}
+            >
+              {filteredLinks.length === 0
+                ? searchQuery.trim()
+                  ? `未找到匹配 “${searchQuery.trim()}” 的短链接 (0 / ${links.length})`
+                  : `当前筛选无匹配记录 (0 / ${links.length})`
+                : searchQuery.trim()
+                ? `搜索 “${searchQuery.trim()}” 命中 ${filteredLinks.length} / ${links.length} 条`
+                : `当前筛选显示 ${filteredLinks.length} / ${links.length} 条`}
+            </div>
+            <button
+              type="button"
+              onClick={resetAllFilters}
+              className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline font-medium"
+            >
+              <X className="w-3.5 h-3.5" />
+              清空搜索与筛选
+            </button>
+          </div>
+        )}
       </section>
 
       {/* Batch Operations Bar */}
@@ -1106,7 +1322,7 @@ export function LinksPanel({
                   <td className="py-3 px-3 align-top whitespace-nowrap">
                     <div className="flex items-center gap-1.5 font-mono font-semibold text-blue-600 dark:text-blue-400">
                       <a href={`/${l.slug}`} target="_blank" rel="noopener noreferrer" className="hover:underline">
-                        {l.domain}/{l.slug}
+                        {l.domain}/{renderHighlightedText(l.slug, searchQuery)}
                       </a>
                       {l.hasPassword && (
                         <span title="密码保护" className="text-slate-500">
@@ -1131,11 +1347,15 @@ export function LinksPanel({
                         {copiedId === l.id ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
                       </button>
                     </div>
-                    {l.title && <div className="text-[11px] text-slate-500 mt-0.5 max-w-[200px] truncate">{l.title}</div>}
+                    {l.title && (
+                      <div className="text-[11px] text-slate-500 mt-0.5 max-w-[200px] truncate">
+                        {renderHighlightedText(l.title, searchQuery)}
+                      </div>
+                    )}
                   </td>
                   <td className="py-3 px-3 align-top max-w-md">
                     <div className="font-mono truncate text-slate-800 dark:text-slate-200" title={l.targetUrl}>
-                      {l.targetUrl}
+                      {renderHighlightedText(l.targetUrl, searchQuery)}
                     </div>
                     <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500 mt-1">
                       <span className="font-mono">
@@ -1162,7 +1382,7 @@ export function LinksPanel({
                   </td>
                   <td className="py-3 px-3 align-top whitespace-nowrap">
                     <span className="text-slate-700 dark:text-slate-300 font-medium">
-                      {l.groupName || <span className="text-slate-400 font-normal">未分组</span>}
+                      {l.groupName ? renderHighlightedText(l.groupName, searchQuery) : <span className="text-slate-400 font-normal">未分组</span>}
                     </span>
                   </td>
                   <td className="py-3 px-3 align-top whitespace-nowrap text-[11px] text-slate-500">
@@ -1245,8 +1465,32 @@ export function LinksPanel({
             })}
             {filteredLinks.length === 0 && (
               <tr>
-                <td colSpan={8} className="py-10 text-center text-slate-400">
-                  没有符合当前筛选条件的短链接。
+                <td colSpan={8} className="py-12 px-4 text-center">
+                  <div className="flex flex-col items-center gap-2.5">
+                    <Search className="w-6 h-6 text-slate-300 dark:text-slate-600" />
+                    <div className="text-sm font-medium text-slate-700 dark:text-slate-200">
+                      {searchQuery.trim()
+                        ? `未找到与 “${searchQuery.trim()}” 匹配的短链接`
+                        : links.length === 0
+                        ? '暂无短链接记录，请在上方创建第一条短链'
+                        : '没有符合当前筛选条件的短链接'}
+                    </div>
+                    {searchQuery.trim() && (
+                      <div className="text-xs text-slate-500 dark:text-slate-400">
+                        支持按短码、标题、目标网址、分组或空格分隔的多关键词实时搜索
+                      </div>
+                    )}
+                    {hasActiveFilters && (
+                      <button
+                        type="button"
+                        onClick={resetAllFilters}
+                        className="mt-1 inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-blue-600 dark:text-blue-400 hover:bg-slate-50 dark:hover:bg-slate-800"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                        清空搜索与筛选（显示全部 {links.length} 条）
+                      </button>
+                    )}
+                  </div>
                 </td>
               </tr>
             )}

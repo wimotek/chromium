@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -96,6 +97,18 @@ func main() {
 		log.Fatalf("TLS initialization failed: %v", err)
 	}
 	log.Printf("wimotek/url %s (%s) starting (TLS source: %s, initialized: %v)", Version, Commit, tlsSource, cfg.Initialized)
+	adminPath := strings.TrimSpace(cfg.AdminPath)
+	if adminPath == "" {
+		adminPath = "/admin"
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(cfg.IssuerURL), "/")
+	if baseURL == "" {
+		baseURL = "http://localhost" + httpAddr
+	}
+	log.Printf("============================================================")
+	log.Printf("Admin Portal Entry Path: %s", adminPath)
+	log.Printf("Admin Portal URL:        %s%s", baseURL, adminPath)
+	log.Printf("============================================================")
 
 	httpSrv := &http.Server{
 		Addr:              httpAddr,

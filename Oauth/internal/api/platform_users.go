@@ -482,8 +482,9 @@ func (s *appServer) effectivePublicThemeLocked(app oauthApplication) loginThemeC
 	if app.LoginTheme != nil {
 		theme = normalizeLoginTheme(*app.LoginTheme, app.Name)
 	}
-	if theme.CleanCardMode && !s.isAppCleanCardEligibleLocked(app) {
+	if !s.isAppCleanCardEligibleLocked(app) {
 		theme.CleanCardMode = false
+		theme.OAuthIdpOnly = false
 	}
 	return theme
 }
@@ -555,9 +556,10 @@ func (s *appServer) serializeAppForActorLocked(app oauthApplication, actor authU
 	}
 	cp.CleanCardAuthorized = app.CleanCardAuthorized
 	cp.CleanCardEligible = s.isAppCleanCardEligibleLocked(app)
-	if cp.LoginTheme != nil && cp.LoginTheme.CleanCardMode && !cp.CleanCardEligible {
+	if cp.LoginTheme != nil && !cp.CleanCardEligible && (cp.LoginTheme.CleanCardMode || cp.LoginTheme.OAuthIdpOnly) {
 		tCopy := *cp.LoginTheme
 		tCopy.CleanCardMode = false
+		tCopy.OAuthIdpOnly = false
 		cp.LoginTheme = &tCopy
 	}
 	if actor.Role == "super_admin" {

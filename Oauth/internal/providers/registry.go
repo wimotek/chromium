@@ -46,7 +46,6 @@ type Registry struct {
 
 func NewDefaultRegistry() *Registry {
 	r := &Registry{adapters: make(map[string]ProviderAdapter)}
-	r.Register(&MicrosoftAdapter{})
 	r.Register(&AppleAdapter{})
 	r.Register(&GoogleAdapter{})
 	r.Register(&WeChatAdapter{})
@@ -165,92 +164,6 @@ func getBearerJSON(ctx context.Context, endpoint, accessToken string) (map[strin
 		return nil, fmt.Errorf("userinfo HTTP %d", resp.StatusCode)
 	}
 	return out, nil
-}
-
-// --- Microsoft (Entra ID) ---
-type MicrosoftAdapter struct{}
-
-func (m *MicrosoftAdapter) ID() string { return "microsoft" }
-func (m *MicrosoftAdapter) BuildAuthURL(cfg Config, state string) (string, error) {
-	if strings.TrimSpace(cfg.ClientID) == "" {
-		return "", errors.New("Microsoft Client ID is required")
-	}
-	tenant := strings.TrimSpace(cfg.Extra["tenant_id"])
-	if tenant == "" {
-		tenant = "common"
-	}
-	scopes := strings.TrimSpace(cfg.Extra["scopes"])
-	if scopes == "" {
-		scopes = "openid profile email User.Read"
-	}
-	q := url.Values{
-		"client_id":     {cfg.ClientID},
-		"response_type": {"code"},
-		"redirect_uri":  {cfg.RedirectURI},
-		"response_mode": {"query"},
-		"scope":         {scopes},
-		"state":         {state},
-	}
-	return fmt.Sprintf("https://login.microsoftonline.com/%s/oauth2/v2.0/authorize?%s", url.PathEscape(tenant), q.Encode()), nil
-}
-
-func (m *MicrosoftAdapter) ExchangeCode(ctx context.Context, cfg Config, code string) (*UserProfile, error) {
-	if strings.TrimSpace(cfg.ClientID) == "" || strings.TrimSpace(cfg.ClientSecret) == "" {
-		return nil, errors.New("configure Microsoft Entra ID client_id & client_secret to execute live exchange")
-	}
-	tenant := strings.TrimSpace(cfg.Extra["tenant_id"])
-	if tenant == "" {
-		tenant = "common"
-	}
-	scopes := strings.TrimSpace(cfg.Extra["scopes"])
-	if scopes == "" {
-		scopes = "openid profile email User.Read"
-	}
-	tokenURL := fmt.Sprintf("https://login.microsoftonline.com/%s/oauth2/v2.0/token", url.PathEscape(tenant))
-	tokData, err := postFormJSON(ctx, tokenURL, url.Values{
-		"client_id":     {cfg.ClientID},
-		"client_secret": {cfg.ClientSecret},
-		"grant_type":    {"authorization_code"},
-		"code":          {code},
-		"redirect_uri":  {cfg.RedirectURI},
-		"scope":         {scopes},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("microsoft token exchange failed: %w", err)
-	}
-
-	profile := &UserProfile{EmailVerified: true}
-	if accessToken := claimStr(tokData, "access_token"); accessToken != "" {
-		if me, meErr := getBearerJSON(ctx, "https://graph.microsoft.com/v1.0/me", accessToken); meErr == nil {
-			profile.ProviderID = claimStr(me, "id")
-			profile.Email = claimStr(me, "mail", "userPrincipalName")
-			profile.Name = claimStr(me, "displayName", "givenName")
-		}
-	}
-	if idToken := claimStr(tokData, "id_token"); idToken != "" {
-		if claims := decodeJWTPayloadClaims(idToken); claims != nil {
-			if profile.ProviderID == "" {
-				profile.ProviderID = claimStr(claims, "oid", "sub")
-			}
-			if profile.Email == "" {
-				profile.Email = claimStr(claims, "email", "preferred_username", "upn")
-			}
-			if profile.Name == "" {
-				profile.Name = claimStr(claims, "name")
-			}
-		}
-	}
-	if profile.ProviderID == "" {
-		return nil, errors.New("microsoft did not return a user identifier (oid/sub/id)")
-	}
-	if profile.Email == "" {
-		profile.Email = profile.ProviderID + "@microsoft.local"
-		profile.EmailVerified = false
-	}
-	if profile.Name == "" {
-		profile.Name = profile.Email
-	}
-	return profile, nil
 }
 
 // --- Apple (Team ID / Key ID / .p8 Private Key + form_post) ---

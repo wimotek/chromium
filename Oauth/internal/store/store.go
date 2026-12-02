@@ -27,7 +27,7 @@ type User struct {
 	LastLoginAt    int64  `json:"last_login_at"`
 }
 
-// UserIdentity maps multiple upstream login methods (Microsoft, WeChat, Google, GitHub, Passkey)
+// UserIdentity maps multiple upstream login methods (Apple, Google, WeChat, GitHub, Passkey)
 // onto a single core User ID for seamless cross-channel authentication & JIT verified-email linking.
 type UserIdentity struct {
 	ID            string `json:"id"`
