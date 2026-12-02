@@ -35,7 +35,6 @@ const (
 	sessionCookieName      = "wimotek_session"
 	oauthTxCookieName      = "wimotek_oauth_tx"
 	oauthPendingCookieName = "wimotek_oauth_pending"
-	oauthPopupCookieName   = "wimotek_oauth_popup"
 )
 
 type Deps struct {
@@ -76,7 +75,7 @@ func NewRouter(d Deps) http.Handler {
 	fileServer := http.FileServer(http.FS(d.StaticFS))
 
 	serveSPA := func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+		setNoStoreHeaders(w)
 		r2 := r.Clone(r.Context())
 		r2.URL.Path = "/"
 		fileServer.ServeHTTP(w, r2)
@@ -264,6 +263,7 @@ func NewRouter(d Deps) http.Handler {
 
 	// First-Run Setup Wizard Endpoints (permanently locked once initialized)
 	mux.HandleFunc("/api/setup/status", func(w http.ResponseWriter, _ *http.Request) {
+		setNoStoreHeaders(w)
 		cfg := d.Config.Get()
 		writeJSON(w, http.StatusOK, map[string]any{
 			"initialized":                cfg.Initialized,
@@ -345,7 +345,7 @@ func NewRouter(d Deps) http.Handler {
 		cfg.IssuerURL = strings.TrimRight(strings.TrimSpace(req.IssuerURL), "/")
 		if cfg.IssuerURL == "" {
 			scheme := "https"
-			if r.TLS == nil && !strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+			if !isHTTPSRequest(r) {
 				scheme = "http"
 			}
 			host := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
@@ -400,6 +400,7 @@ func NewRouter(d Deps) http.Handler {
 	// wimotek/Oauth OIDC 1.0 + OAuth 2.0 PKCE (S256) Routes (Mode A & Mode B)
 	// =========================================================================
 	startOAuthRedirect := func(w http.ResponseWriter, r *http.Request) {
+		setNoStoreHeaders(w)
 		cfg := d.Config.Get()
 		if !cfg.Initialized {
 			http.Redirect(w, r, "/", http.StatusFound)
@@ -411,7 +412,7 @@ func NewRouter(d Deps) http.Handler {
 		}
 		returnTo := auth.ValidateReturnTo(r.URL.Query().Get("returnTo"), cfg.AdminPath)
 		authorizeURL, state, verifier := d.Auth.StartOAuthFlow(r.Context(), returnTo, cfg.EffectiveOAuthRedirectURI())
-		isHTTPS := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+		isHTTPS := isHTTPSRequest(r)
 		http.SetCookie(w, &http.Cookie{
 			Name:     oauthTxCookieName,
 			Value:    state + "|" + verifier,
@@ -421,27 +422,6 @@ func NewRouter(d Deps) http.Handler {
 			Secure:   isHTTPS,
 			SameSite: http.SameSiteLaxMode,
 		})
-		if r.URL.Query().Get("popup") == "1" {
-			http.SetCookie(w, &http.Cookie{
-				Name:     oauthPopupCookieName,
-				Value:    "1",
-				Path:     "/",
-				MaxAge:   300,
-				HttpOnly: true,
-				Secure:   isHTTPS,
-				SameSite: http.SameSiteLaxMode,
-			})
-		} else {
-			http.SetCookie(w, &http.Cookie{
-				Name:     oauthPopupCookieName,
-				Value:    "",
-				Path:     "/",
-				MaxAge:   -1,
-				HttpOnly: true,
-				Secure:   isHTTPS,
-				SameSite: http.SameSiteLaxMode,
-			})
-		}
 		http.Redirect(w, r, authorizeURL, http.StatusFound)
 	}
 
@@ -449,12 +429,9 @@ func NewRouter(d Deps) http.Handler {
 	mux.HandleFunc("/api/auth/oauth/login", startOAuthRedirect)
 
 	handleOAuthCallback := func(w http.ResponseWriter, r *http.Request) {
-		isHTTPS := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
-		isPopup := false
-		if pc, err := r.Cookie(oauthPopupCookieName); err == nil && pc.Value == "1" {
-			isPopup = true
-		}
-		// Always clear PKCE transaction & popup cookies immediately with matching Secure attribute
+		setNoStoreHeaders(w)
+		isHTTPS := isHTTPSRequest(r)
+		// Always clear PKCE transaction cookie immediately with matching Secure attribute
 		http.SetCookie(w, &http.Cookie{
 			Name:     oauthTxCookieName,
 			Value:    "",
@@ -464,22 +441,17 @@ func NewRouter(d Deps) http.Handler {
 			Secure:   isHTTPS,
 			SameSite: http.SameSiteLaxMode,
 		})
-		http.SetCookie(w, &http.Cookie{
-			Name:     oauthPopupCookieName,
-			Value:    "",
-			Path:     "/",
-			MaxAge:   -1,
-			HttpOnly: true,
-			Secure:   isHTTPS,
-			SameSite: http.SameSiteLaxMode,
-		})
 
-		if oauthErr := r.URL.Query().Get("error"); oauthErr != "" {
+		_ = r.ParseForm()
+		if oauthErr := strings.TrimSpace(r.FormValue("error")); oauthErr != "" {
+			if desc := strings.TrimSpace(r.FormValue("error_description")); desc != "" {
+				oauthErr = oauthErr + " (" + desc + ")"
+			}
 			renderOAuthErrorPage(w, http.StatusBadRequest, "OAuth 认证失败: "+oauthErr)
 			return
 		}
-		code := strings.TrimSpace(r.URL.Query().Get("code"))
-		state := strings.TrimSpace(r.URL.Query().Get("state"))
+		code := strings.TrimSpace(r.FormValue("code"))
+		state := strings.TrimSpace(r.FormValue("state"))
 		if code == "" || state == "" {
 			renderOAuthErrorPage(w, http.StatusBadRequest, "回调参数缺少 code 或 state")
 			return
@@ -548,12 +520,14 @@ func NewRouter(d Deps) http.Handler {
 			if displayName == "" && email != "" {
 				displayName = strings.Split(email, "@")[0]
 			}
+			safeDest := auth.ValidateReturnTo(entry.ReturnTo, cfg.AdminPath)
+			bindDest := appendQueryParam(safeDest, "oauth_bind", "1")
 			pendingToken := d.Auth.CreatePendingOAuth(auth.PendingOAuthEntry{
 				Sub:           info.Sub,
 				Email:         email,
 				EmailVerified: info.EmailVerified,
 				Name:          displayName,
-				ReturnTo:      auth.ValidateReturnTo(entry.ReturnTo, cfg.AdminPath),
+				ReturnTo:      safeDest,
 			})
 			http.SetCookie(w, &http.Cookie{
 				Name:     oauthPendingCookieName,
@@ -564,11 +538,12 @@ func NewRouter(d Deps) http.Handler {
 				Secure:   isHTTPS,
 				SameSite: http.SameSiteLaxMode,
 			})
-			if isPopup {
-				renderOAuthPopupCompletion(w, "WIMOTEK_OAUTH_BIND_REQUIRED", "/?oauth_bind=1")
-				return
-			}
-			http.Redirect(w, r, "/?oauth_bind=1", http.StatusFound)
+			ticket := d.Auth.CreateOAuthHandoffTicket(auth.OAuthHandoffTicket{
+				Kind:         "pending",
+				PendingToken: pendingToken,
+				ReturnTo:     bindDest,
+			})
+			renderOAuthHandoffPage(w, bindDest, ticket)
 			return
 		} else if err != nil {
 			renderOAuthErrorPage(w, http.StatusInternalServerError, "读取本地用户记录失败")
@@ -585,6 +560,7 @@ func NewRouter(d Deps) http.Handler {
 			return e
 		})
 
+		d.Auth.ClearRevoked(user.ID)
 		cfg := d.Config.Get()
 		ttl := time.Duration(maxInt(cfg.TrustedDeviceDays, 7)) * 24 * time.Hour
 		token, err := d.Auth.SignToken(auth.SessionClaims{
@@ -603,11 +579,14 @@ func NewRouter(d Deps) http.Handler {
 		setSessionCookie(w, r, token, int(ttl.Seconds()))
 		d.Audit.Record(user.Email, "oauth_login", "/auth/callback", clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Signed in via wimotek/Oauth PKCE S256")
 		dest := auth.ValidateReturnTo(entry.ReturnTo, cfg.AdminPath)
-		if isPopup {
-			renderOAuthPopupCompletion(w, "WIMOTEK_OAUTH_SUCCESS", dest)
-			return
-		}
-		http.Redirect(w, r, dest, http.StatusFound)
+		ticket := d.Auth.CreateOAuthHandoffTicket(auth.OAuthHandoffTicket{
+			Kind:      "session",
+			UserID:    user.ID,
+			Token:     token,
+			MaxAgeSec: int(ttl.Seconds()),
+			ReturnTo:  dest,
+		})
+		renderOAuthHandoffPage(w, dest, ticket)
 	}
 
 	mux.HandleFunc("/auth/callback", handleOAuthCallback)
@@ -622,18 +601,103 @@ func NewRouter(d Deps) http.Handler {
 			Path:     "/",
 			MaxAge:   -1,
 			HttpOnly: true,
-			Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
+			Secure:   isHTTPSRequest(r),
 			SameSite: http.SameSiteLaxMode,
 		})
 	}
 
+	// Single-use same-origin OAuth handoff exchange (guarantees session & onboarding delivery even behind CDNs/proxies)
+	mux.HandleFunc("/api/auth/oauth/exchange", func(w http.ResponseWriter, r *http.Request) {
+		setNoStoreHeaders(w)
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		var req struct {
+			Ticket string `json:"ticket"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+			return
+		}
+		entry, ok := d.Auth.ConsumeOAuthHandoffTicket(req.Ticket)
+		if !ok {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "OAuth 登录票据无效或已过期，请重新登录"})
+			return
+		}
+
+		if entry.Kind == "pending" {
+			pending, ok := d.Auth.PeekPendingOAuth(entry.PendingToken)
+			if !ok {
+				clearPendingOAuthCookie(w, r)
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "OAuth 绑定会话已过期，请重新登录"})
+				return
+			}
+			http.SetCookie(w, &http.Cookie{
+				Name:     oauthPendingCookieName,
+				Value:    entry.PendingToken,
+				Path:     "/",
+				MaxAge:   600,
+				HttpOnly: true,
+				Secure:   isHTTPSRequest(r),
+				SameSite: http.SameSiteLaxMode,
+			})
+			existingLocal := false
+			if conn := d.Store.DB(); conn != nil && pending.Email != "" {
+				var cnt int
+				_ = conn.QueryRow(`SELECT COUNT(*) FROM users WHERE email = ?`, pending.Email).Scan(&cnt)
+				existingLocal = cnt > 0
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"kind":         "pending",
+				"pendingToken": entry.PendingToken,
+				"pending": map[string]any{
+					"email":                pending.Email,
+					"name":                 pending.Name,
+					"emailVerified":        pending.EmailVerified,
+					"existingLocalAccount": existingLocal,
+					"allowRegistration":    d.Config.Get().AllowRegistration,
+				},
+			})
+			return
+		}
+
+		claims, err := d.Auth.VerifyToken(entry.Token)
+		if err != nil || d.Store.DB() == nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "OAuth 会话校验失败，请重新登录"})
+			return
+		}
+		var u authUser
+		var oauthSub, pwHash string
+		err = d.Store.DB().QueryRowContext(
+			r.Context(),
+			`SELECT id, email, name, role, tier, status, auth_provider, email_verified, COALESCE(oauth_sub,''), COALESCE(password_hash,''), COALESCE(api_mcp_access,'inherit') FROM users WHERE id = ? LIMIT 1`,
+			claims.UserID,
+		).Scan(&u.ID, &u.Email, &u.Name, &u.Role, &u.Tier, &u.Status, &u.AuthProvider, &u.EmailVerified, &oauthSub, &pwHash, &u.ApiMcpAccess)
+		if err != nil || u.Status != "active" {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "该账号不存在或已停用"})
+			return
+		}
+		u.OAuthBound = strings.TrimSpace(oauthSub) != ""
+		u.HasLocalPassword = strings.TrimSpace(pwHash) != ""
+		u.CanUseApiMcp = d.Config.Get().CanUserUseApiMcp(u.Role, u.Tier, u.ApiMcpAccess)
+		setSessionCookie(w, r, entry.Token, entry.MaxAgeSec)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"kind":          "session",
+			"authenticated": true,
+			"token":         entry.Token,
+			"user":          u,
+		})
+	})
+
 	mux.HandleFunc("/api/auth/oauth/pending", func(w http.ResponseWriter, r *http.Request) {
-		c, err := r.Cookie(oauthPendingCookieName)
-		if err != nil || strings.TrimSpace(c.Value) == "" {
+		setNoStoreHeaders(w)
+		pendingTok := extractPendingOAuthToken(r)
+		if pendingTok == "" {
 			writeJSON(w, http.StatusOK, map[string]any{"pending": nil})
 			return
 		}
-		entry, ok := d.Auth.PeekPendingOAuth(c.Value)
+		entry, ok := d.Auth.PeekPendingOAuth(pendingTok)
 		if !ok {
 			clearPendingOAuthCookie(w, r)
 			writeJSON(w, http.StatusOK, map[string]any{"pending": nil})
@@ -657,24 +721,26 @@ func NewRouter(d Deps) http.Handler {
 	})
 
 	mux.HandleFunc("/api/auth/oauth/cancel", func(w http.ResponseWriter, r *http.Request) {
-		if c, err := r.Cookie(oauthPendingCookieName); err == nil {
-			d.Auth.DeletePendingOAuth(c.Value)
+		setNoStoreHeaders(w)
+		if pendingTok := extractPendingOAuthToken(r); pendingTok != "" {
+			d.Auth.DeletePendingOAuth(pendingTok)
 		}
 		clearPendingOAuthCookie(w, r)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
 	mux.HandleFunc("/api/auth/oauth/bind", func(w http.ResponseWriter, r *http.Request) {
+		setNoStoreHeaders(w)
 		if r.Method != http.MethodPost {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 			return
 		}
-		c, err := r.Cookie(oauthPendingCookieName)
-		if err != nil || strings.TrimSpace(c.Value) == "" {
+		pendingTok := extractPendingOAuthToken(r)
+		if pendingTok == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "OAuth 绑定会话已过期，请重新点击 wimotek/Oauth 登录"})
 			return
 		}
-		pending, ok := d.Auth.PeekPendingOAuth(c.Value)
+		pending, ok := d.Auth.PeekPendingOAuth(pendingTok)
 		if !ok {
 			clearPendingOAuthCookie(w, r)
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "OAuth 绑定会话已过期，请重新登录"})
@@ -692,7 +758,7 @@ func NewRouter(d Deps) http.Handler {
 		email := strings.ToLower(strings.TrimSpace(req.Email))
 		var u authUser
 		var passHash, existingSub string
-		err = d.Store.DB().QueryRowContext(
+		err := d.Store.DB().QueryRowContext(
 			r.Context(),
 			`SELECT id, email, name, password_hash, role, tier, status, auth_provider, oauth_sub, email_verified, COALESCE(api_mcp_access,'inherit') FROM users WHERE email = ? LIMIT 1`,
 			email,
@@ -737,8 +803,9 @@ func NewRouter(d Deps) http.Handler {
 		u.OAuthBound = true
 		u.HasLocalPassword = true
 		u.CanUseApiMcp = d.Config.Get().CanUserUseApiMcp(u.Role, u.Tier, u.ApiMcpAccess)
-		d.Auth.DeletePendingOAuth(c.Value)
+		d.Auth.DeletePendingOAuth(pendingTok)
 		clearPendingOAuthCookie(w, r)
+		d.Auth.ClearRevoked(u.ID)
 
 		days := req.TrustDeviceDays
 		var ttl time.Duration
@@ -771,6 +838,7 @@ func NewRouter(d Deps) http.Handler {
 	})
 
 	mux.HandleFunc("/api/auth/oauth/register", func(w http.ResponseWriter, r *http.Request) {
+		setNoStoreHeaders(w)
 		if r.Method != http.MethodPost {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 			return
@@ -780,12 +848,12 @@ func NewRouter(d Deps) http.Handler {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "管理员已关闭所有新用户注册，仅允许绑定已有本地账号"})
 			return
 		}
-		c, err := r.Cookie(oauthPendingCookieName)
-		if err != nil || strings.TrimSpace(c.Value) == "" {
+		pendingTok := extractPendingOAuthToken(r)
+		if pendingTok == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "OAuth 注册会话已过期，请重新点击 wimotek/Oauth 登录"})
 			return
 		}
-		pending, ok := d.Auth.PeekPendingOAuth(c.Value)
+		pending, ok := d.Auth.PeekPendingOAuth(pendingTok)
 		if !ok {
 			clearPendingOAuthCookie(w, r)
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "OAuth 注册会话已过期，请重新登录"})
@@ -861,8 +929,9 @@ func NewRouter(d Deps) http.Handler {
 			ApiMcpAccess:     "inherit",
 			CanUseApiMcp:     cfg.CanUserUseApiMcp("member", "free", "inherit"),
 		}
-		d.Auth.DeletePendingOAuth(c.Value)
+		d.Auth.DeletePendingOAuth(pendingTok)
 		clearPendingOAuthCookie(w, r)
+		d.Auth.ClearRevoked(u.ID)
 
 		days := req.TrustDeviceDays
 		var ttl time.Duration
@@ -901,6 +970,7 @@ func NewRouter(d Deps) http.Handler {
 	})
 
 	mux.HandleFunc("/logout", func(w http.ResponseWriter, r *http.Request) {
+		setNoStoreHeaders(w)
 		clearSessionCookie(w, r)
 		clearPendingOAuthCookie(w, r)
 		cfg := d.Config.Get()
@@ -1094,6 +1164,7 @@ func NewRouter(d Deps) http.Handler {
 		u.CanUseApiMcp = cfg.CanUserUseApiMcp(u.Role, u.Tier, u.ApiMcpAccess)
 
 		d.Auth.ResetLoginAttempts(ip)
+		d.Auth.ClearRevoked(u.ID)
 		go func(uid string) {
 			_ = d.Store.WithWriteLock(func(c *sql.DB) error {
 				_, e := c.Exec(`UPDATE users SET last_login_at = CURRENT_TIMESTAMP WHERE id = ?`, uid)
@@ -1600,6 +1671,7 @@ func NewRouter(d Deps) http.Handler {
 	})
 
 	mux.HandleFunc("/api/auth/me", func(w http.ResponseWriter, r *http.Request) {
+		setNoStoreHeaders(w)
 		token := extractAuthToken(r)
 		if token == "" || strings.HasPrefix(token, "wmk_live_") {
 			writeJSON(w, http.StatusOK, map[string]any{"authenticated": false})
@@ -4430,8 +4502,10 @@ func NewRouter(d Deps) http.Handler {
 		}
 
 		// Root `/` handling: check per-domain root 301 rule first, then global root 301 rule
+		// Never hijack OAuth onboarding (?oauth_bind=1) or local emergency login (?local=1) with root 301.
 		if r.URL.Path == "/" {
-			if cfg.Initialized && d.Store.DB() != nil {
+			bypassRootRedirect := r.URL.Query().Get("oauth_bind") == "1" || r.URL.Query().Get("local") == "1"
+			if !bypassRootRedirect && cfg.Initialized && d.Store.DB() != nil {
 				var domRootEn bool
 				var domRootURL string
 				if err := d.Store.DB().QueryRow(`SELECT root_redirect_enabled, root_redirect_url FROM domains WHERE host = ? LIMIT 1`, reqHost).Scan(&domRootEn, &domRootURL); err == nil && domRootEn && isSafeHTTPURL(domRootURL) {
@@ -4440,7 +4514,7 @@ func NewRouter(d Deps) http.Handler {
 					return
 				}
 			}
-			if cfg.Initialized && cfg.RootRedirectEnabled && isSafeHTTPURL(cfg.RootRedirectURL) {
+			if !bypassRootRedirect && cfg.Initialized && cfg.RootRedirectEnabled && isSafeHTTPURL(cfg.RootRedirectURL) {
 				w.Header().Set("Cache-Control", "public, max-age=300, s-maxage=300")
 				http.Redirect(w, r, cfg.RootRedirectURL, http.StatusMovedPermanently)
 				return
@@ -4448,7 +4522,7 @@ func NewRouter(d Deps) http.Handler {
 			if maybeModeARedirect("/") {
 				return
 			}
-			fileServer.ServeHTTP(w, r)
+			serveSPA(w, r)
 			return
 		}
 
@@ -4663,6 +4737,79 @@ func extractAuthToken(r *http.Request) string {
 	return ""
 }
 
+func isHTTPSRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	if xfp := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); xfp != "" {
+		first := strings.TrimSpace(strings.Split(xfp, ",")[0])
+		if strings.EqualFold(first, "https") {
+			return true
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Scheme")), "https") ||
+		strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Url-Scheme")), "https") ||
+		strings.EqualFold(strings.TrimSpace(r.Header.Get("Front-End-Https")), "on") {
+		return true
+	}
+	if fwd := strings.ToLower(r.Header.Get("Forwarded")); strings.Contains(fwd, "proto=https") {
+		return true
+	}
+	if cfv := strings.ToLower(r.Header.Get("CF-Visitor")); strings.Contains(cfv, `"https"`) {
+		return true
+	}
+	return false
+}
+
+func setNoStoreHeaders(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, private")
+	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("Expires", "0")
+	w.Header().Add("Vary", "Cookie")
+}
+
+func extractPendingOAuthToken(r *http.Request) string {
+	if hdr := strings.TrimSpace(r.Header.Get("X-OAuth-Pending-Token")); hdr != "" {
+		return hdr
+	}
+	if c, err := r.Cookie(oauthPendingCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
+		return strings.TrimSpace(c.Value)
+	}
+	return ""
+}
+
+func appendQueryParam(rawPath, key, value string) string {
+	u, err := url.Parse(rawPath)
+	if err != nil {
+		sep := "?"
+		if strings.Contains(rawPath, "?") {
+			sep = "&"
+		}
+		return rawPath + sep + url.QueryEscape(key) + "=" + url.QueryEscape(value)
+	}
+	q := u.Query()
+	q.Set(key, value)
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+func renderOAuthHandoffPage(w http.ResponseWriter, destURL, ticket string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	setNoStoreHeaders(w)
+	targetWithHash := destURL
+	if strings.TrimSpace(ticket) != "" {
+		targetWithHash = destURL + "#oauth_ticket=" + url.QueryEscape(ticket)
+	}
+	jsTargetBytes, _ := json.Marshal(targetWithHash)
+	jsTarget := strings.ReplaceAll(string(jsTargetBytes), "<", `\u003c`)
+	safeHref := html.EscapeString(targetWithHash)
+	w.WriteHeader(http.StatusOK)
+	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>正在进入后台 · wimotek/url</title><noscript><meta http-equiv="refresh" content="0;url=%s"/></noscript><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a}.card{max-width:360px;width:100%%;background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:24px;text-align:center}p{margin:0 0 14px;font-size:13px;color:#475569}a{display:inline-block;padding:8px 16px;border-radius:8px;background:#2563eb;color:#fff;text-decoration:none;font-size:13px;font-weight:600}</style></head><body><div class="card"><p>认证成功，正在进入控制台...</p><a href="%s">立即进入</a></div><script>window.location.replace(%s);</script></body></html>`, safeHref, safeHref, jsTarget)
+}
+
 func setSessionCookie(w http.ResponseWriter, r *http.Request, token string, maxAgeSec int) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
@@ -4670,7 +4817,7 @@ func setSessionCookie(w http.ResponseWriter, r *http.Request, token string, maxA
 		Path:     "/",
 		MaxAge:   maxAgeSec,
 		HttpOnly: true,
-		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
+		Secure:   isHTTPSRequest(r),
 		SameSite: http.SameSiteLaxMode,
 	})
 }
@@ -4682,25 +4829,16 @@ func clearSessionCookie(w http.ResponseWriter, r *http.Request) {
 		Path:     "/",
 		MaxAge:   -1,
 		HttpOnly: true,
-		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
+		Secure:   isHTTPSRequest(r),
 		SameSite: http.SameSiteLaxMode,
 	})
 }
 
 func renderOAuthErrorPage(w http.ResponseWriter, status int, message string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
+	setNoStoreHeaders(w)
 	w.WriteHeader(status)
 	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>登录校验失败 · wimotek/url</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a}.card{max-width:420px;width:100%%;background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:28px;text-align:center}h1{margin:0 0 10px;font-size:18px}p{margin:0 0 20px;font-size:13px;color:#b91c1c;line-height:1.6}.btn{display:inline-block;padding:10px 18px;border-radius:8px;background:#2563eb;color:#fff;text-decoration:none;font-size:13px;font-weight:600;margin:0 6px}.alt{background:#fff;color:#334155;border:1px solid #cbd5e1}</style></head><body><div class="card"><h1>OAuth 认证未能完成</h1><p>%s</p><div><a class="btn" href="/login">重新登录</a><a class="btn alt" href="/?local=1">本地登录</a></div></div></body></html>`, html.EscapeString(message))
-}
-
-func renderOAuthPopupCompletion(w http.ResponseWriter, eventType, fallbackDest string) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	evJSON, _ := json.Marshal(eventType)
-	destJSON, _ := json.Marshal(fallbackDest)
-	w.WriteHeader(http.StatusOK)
-	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"/><title>登录完成 · wimotek/url</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a;font-size:13px}</style></head><body><div>认证已完成，正在返回应用...</div><script>(function(){var type=%s;var dest=%s;try{if(window.opener&&!window.opener.closed){window.opener.postMessage({type:type,redirectTo:dest},window.location.origin);window.close();return;}}catch(e){}window.location.replace(dest);})();</script></body></html>`, string(evJSON), string(destJSON))
 }
 
 func parseReferrerHeader(raw string) (host, fullURL, channel string) {

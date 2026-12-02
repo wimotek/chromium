@@ -54,6 +54,19 @@ type PendingOAuthEntry struct {
 	ExpiresAt     time.Time `json:"expiresAt"`
 }
 
+// OAuthHandoffTicket is a single-use, short-lived (90s) server-side token used to hand off
+// an authenticated OAuth session or pending onboarding state across reverse proxies / CDNs
+// that may strip Set-Cookie headers on cross-site callback redirects.
+type OAuthHandoffTicket struct {
+	Kind         string // "session" or "pending"
+	UserID       string
+	Token        string
+	MaxAgeSec    int
+	PendingToken string
+	ReturnTo     string
+	ExpiresAt    time.Time
+}
+
 type OIDCDiscoveryDoc struct {
 	Issuer                string `json:"issuer"`
 	AuthorizationEndpoint string `json:"authorization_endpoint"`
@@ -87,6 +100,8 @@ type Service struct {
 	discoveryCache map[string]cachedDiscovery
 	pendingMu      sync.Mutex
 	pendingOAuth   map[string]PendingOAuthEntry
+	handoffMu      sync.Mutex
+	handoffTickets map[string]OAuthHandoffTicket
 	emailCodeMu    sync.Mutex
 	emailCodes     map[string]emailCodeEntry
 	challengeMu    sync.Mutex
@@ -114,6 +129,7 @@ func NewService(cfg *config.Manager, store *db.Store) *Service {
 		oauthStates:    make(map[string]OAuthStateEntry),
 		discoveryCache: make(map[string]cachedDiscovery),
 		pendingOAuth:   make(map[string]PendingOAuthEntry),
+		handoffTickets: make(map[string]OAuthHandoffTicket),
 		emailCodes:     make(map[string]emailCodeEntry),
 		usedChallenges: make(map[string]time.Time),
 		revokedUsers:   make(map[string]time.Time),
@@ -407,6 +423,17 @@ func (s *Service) RevokeUser(userID string) {
 	s.revokedUsers[userID] = time.Now()
 }
 
+// ClearRevoked clears prior session revocation markers after a fresh verified authentication
+// so immediate re-login within the same second is never rejected as revoked.
+func (s *Service) ClearRevoked(userID string) {
+	if strings.TrimSpace(userID) == "" {
+		return
+	}
+	s.revokeMu.Lock()
+	defer s.revokeMu.Unlock()
+	delete(s.revokedUsers, userID)
+}
+
 func (s *Service) IsRevoked(userID string, issuedAt int64) bool {
 	s.revokeMu.RLock()
 	defer s.revokeMu.RUnlock()
@@ -629,6 +656,39 @@ func (s *Service) DeletePendingOAuth(token string) {
 	s.pendingMu.Lock()
 	delete(s.pendingOAuth, token)
 	s.pendingMu.Unlock()
+}
+
+// CreateOAuthHandoffTicket issues a single-use 90-second ticket for resilient OAuth callback handoff.
+func (s *Service) CreateOAuthHandoffTicket(entry OAuthHandoffTicket) string {
+	ticket := randomBase64URL(32)
+	now := time.Now()
+	entry.ExpiresAt = now.Add(90 * time.Second)
+
+	s.handoffMu.Lock()
+	for k, v := range s.handoffTickets {
+		if now.After(v.ExpiresAt) {
+			delete(s.handoffTickets, k)
+		}
+	}
+	s.handoffTickets[ticket] = entry
+	s.handoffMu.Unlock()
+	return ticket
+}
+
+// ConsumeOAuthHandoffTicket atomically validates and destroys a single-use OAuth handoff ticket.
+func (s *Service) ConsumeOAuthHandoffTicket(ticket string) (OAuthHandoffTicket, bool) {
+	t := strings.TrimSpace(ticket)
+	if t == "" {
+		return OAuthHandoffTicket{}, false
+	}
+	s.handoffMu.Lock()
+	entry, ok := s.handoffTickets[t]
+	delete(s.handoffTickets, t)
+	s.handoffMu.Unlock()
+	if !ok || time.Now().After(entry.ExpiresAt) {
+		return OAuthHandoffTicket{}, false
+	}
+	return entry, true
 }
 
 // IssueEmailVerificationCode generates a 6-digit numeric verification code for registration (60s cooldown, 10m TTL).

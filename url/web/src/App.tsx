@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -39,6 +39,7 @@ import { DomainsPanel, type ProductionDomain } from './components/DomainsPanel';
 import { UsersPanel, type ProductionTierPolicy, type ProductionUser } from './components/UsersPanel';
 import { ApiMcpPanel, type ProductionApiKey } from './components/ApiMcpPanel';
 import { useToastSetter } from './lib/toast';
+import { setInMemoryAuthToken } from './lib/authFetch';
 import {
   AuditBackupPanel,
   type ProductionAuditLog,
@@ -443,6 +444,7 @@ export default function App() {
   const [feedback, setFeedback] = useState('');
 
   // Login + Registration + Trust Device + 4-Layer Anti-AI CAPTCHA states
+  const pendingOAuthTokenRef = useRef('');
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [trustDeviceDays, setTrustDeviceDays] = useState<0 | 7 | 14 | 30>(14);
@@ -643,31 +645,102 @@ export default function App() {
   }, [isAdmin, canUseApiMcp]);
 
   useEffect(() => {
-    Promise.all([
-      fetch('/api/setup/status', { cache: 'no-store' }).then((r) => r.json()).catch(() => null),
-      fetch('/api/auth/me', { credentials: 'include', cache: 'no-store' }).then((r) => r.json()).catch(() => null),
-      fetch('/api/auth/oauth/pending', { credentials: 'include', cache: 'no-store' }).then((r) => r.json()).catch(() => null),
-    ]).then(([st, me, pend]) => {
+    let active = true;
+
+    const applyPendingPayload = (raw: Record<string, unknown>, pendingToken?: string) => {
+      if (pendingToken) {
+        pendingOAuthTokenRef.current = pendingToken;
+      }
+      const allowReg = Boolean(raw.allowRegistration);
+      const emailStr = typeof raw.email === 'string' ? raw.email : '';
+      const nameStr = typeof raw.name === 'string' ? raw.name : '';
+      const p: PendingOAuth = {
+        sub: typeof raw.sub === 'string' ? raw.sub : '',
+        email: emailStr,
+        name: nameStr,
+        existingLocalAccount: Boolean(raw.existingLocalAccount),
+        allowRegistration: allowReg,
+      };
+      setPendingOAuth(p);
+      setOauthBindEmail(p.email);
+      setOauthRegNickname(p.name || p.email.split('@')[0] || '新用户');
+      setOauthOnboardTab(p.existingLocalAccount || !allowReg ? 'bind' : 'register');
+    };
+
+    const extractOAuthTicketFromHash = (): string => {
+      const rawHash = window.location.hash.replace(/^#/, '');
+      if (!rawHash) return '';
+      const params = new URLSearchParams(rawHash);
+      const ticket = (params.get('oauth_ticket') || '').trim();
+      if (ticket) {
+        params.delete('oauth_ticket');
+        const nextHash = params.toString();
+        window.history.replaceState(
+          null,
+          '',
+          window.location.pathname + window.location.search + (nextHash ? `#${nextHash}` : ''),
+        );
+      }
+      return ticket;
+    };
+
+    const bootstrapAuth = async () => {
+      const oauthTicket = extractOAuthTicketFromHash();
+      const statusPromise = fetch('/api/setup/status', { cache: 'no-store' }).then((r) => r.json()).catch(() => null);
+
+      if (oauthTicket) {
+        const [st, ex] = await Promise.all([
+          statusPromise,
+          fetch('/api/auth/oauth/exchange', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'include',
+            cache: 'no-store',
+            body: JSON.stringify({ ticket: oauthTicket }),
+          })
+            .then((r) => (r.ok ? r.json() : null))
+            .catch(() => null),
+        ]);
+        if (!active) return;
+        if (st) setStatus(st);
+        if (ex?.kind === 'session' && ex.user) {
+          if (typeof ex.token === 'string' && ex.token) {
+            setInMemoryAuthToken(ex.token);
+          }
+          setUser(ex.user);
+          setAuthChecked(true);
+          return;
+        }
+        if (ex?.kind === 'pending' && ex.pending) {
+          applyPendingPayload(ex.pending, typeof ex.pendingToken === 'string' ? ex.pendingToken : '');
+          setAuthChecked(true);
+          return;
+        }
+      }
+
+      const [st, me, pend] = await Promise.all([
+        statusPromise,
+        fetch('/api/auth/me', { credentials: 'include', cache: 'no-store' }).then((r) => r.json()).catch(() => null),
+        fetch('/api/auth/oauth/pending', { credentials: 'include', cache: 'no-store' }).then((r) => r.json()).catch(() => null),
+      ]);
+      if (!active) return;
       if (st) setStatus(st);
       if (me?.authenticated && me.user) {
+        if (typeof me.token === 'string' && me.token) {
+          setInMemoryAuthToken(me.token);
+        }
         setUser(me.user);
       } else if (pend?.pending) {
         const raw = typeof pend.pending === 'object' ? pend.pending : pend;
-        const allowReg = Boolean(raw.allowRegistration);
-        const p: PendingOAuth = {
-          sub: raw.sub || '',
-          email: raw.email || '',
-          name: raw.name || '',
-          existingLocalAccount: Boolean(raw.existingLocalAccount),
-          allowRegistration: allowReg,
-        };
-        setPendingOAuth(p);
-        setOauthBindEmail(p.email);
-        setOauthRegNickname(p.name || p.email.split('@')[0] || '新用户');
-        setOauthOnboardTab(p.existingLocalAccount || !allowReg ? 'bind' : 'register');
+        applyPendingPayload(raw);
       }
       setAuthChecked(true);
-    });
+    };
+
+    void bootstrapAuth();
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -697,65 +770,6 @@ export default function App() {
       loadChallenge();
     }
   }, [user, status, authChecked, pendingOAuth, loadChallenge, loadWorkspace]);
-
-  // Seamless OAuth popup completion: keep the main tab on the app domain without full-page jump
-  useEffect(() => {
-    function handleOAuthPopupMessage(event: MessageEvent) {
-      if (event.origin !== window.location.origin || !event.data || typeof event.data !== 'object') return;
-      const msgType = (event.data as { type?: string }).type;
-      if (msgType === 'WIMOTEK_OAUTH_SUCCESS') {
-        fetch('/api/auth/me', { credentials: 'include' })
-          .then((r) => (r.ok ? r.json() : null))
-          .then((me) => {
-            if (me?.user) {
-              setPendingOAuth(null);
-              setUser(me.user);
-            }
-          })
-          .catch(() => {});
-      } else if (msgType === 'WIMOTEK_OAUTH_BIND_REQUIRED') {
-        fetch('/api/auth/oauth/pending', { credentials: 'include' })
-          .then((r) => (r.ok ? r.json() : null))
-          .then((pend) => {
-            if (pend?.pending) {
-              const raw = typeof pend.pending === 'object' ? pend.pending : pend;
-              const allowReg = Boolean(raw.allowRegistration);
-              const p: PendingOAuth = {
-                sub: raw.sub || '',
-                email: raw.email || '',
-                name: raw.name || '',
-                existingLocalAccount: Boolean(raw.existingLocalAccount),
-                allowRegistration: allowReg,
-              };
-              setPendingOAuth(p);
-              setOauthBindEmail(p.email);
-              setOauthRegNickname(p.name || p.email.split('@')[0] || '新用户');
-              setOauthOnboardTab(p.existingLocalAccount || !allowReg ? 'bind' : 'register');
-            }
-          })
-          .catch(() => {});
-      }
-    }
-    window.addEventListener('message', handleOAuthPopupMessage);
-    return () => window.removeEventListener('message', handleOAuthPopupMessage);
-  }, []);
-
-  function handleStartOAuthLogin() {
-    const w = 460;
-    const h = 640;
-    const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - w) / 2));
-    const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - h) / 2));
-    const popup = window.open(
-      `/login?popup=1&returnTo=${encodeURIComponent(window.location.pathname || '/')}`,
-      'wimotek_sso_login',
-      `width=${w},height=${h},left=${left},top=${top},popup=yes,noopener=no`,
-    );
-    if (!popup || popup.closed) {
-      window.location.href = '/login';
-    } else {
-      popup.focus();
-    }
-  }
 
   const previewHtml = useMemo(() => (interstitial ? buildPreviewHtml(interstitial) : ''), [interstitial]);
   const invalidPreviewHtml = useMemo(
@@ -841,6 +855,9 @@ export default function App() {
         setLoginError(body.error || `登录失败 (HTTP ${res.status})`);
         void loadChallenge();
         return;
+      }
+      if (typeof body.token === 'string' && body.token) {
+        setInMemoryAuthToken(body.token);
       }
       if (body.user) {
         setUser(body.user);
@@ -943,6 +960,9 @@ export default function App() {
         void loadChallenge();
         return;
       }
+      if (typeof body.token === 'string' && body.token) {
+        setInMemoryAuthToken(body.token);
+      }
       if (body.user) {
         setUser(body.user);
       }
@@ -956,9 +976,13 @@ export default function App() {
     setOauthOnboardBusy(true);
     setOauthOnboardError('');
     try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (pendingOAuthTokenRef.current) {
+        headers['X-OAuth-Pending-Token'] = pendingOAuthTokenRef.current;
+      }
       const res = await fetch('/api/auth/oauth/bind', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         credentials: 'include',
         body: JSON.stringify({
           email: oauthBindEmail.trim(),
@@ -971,8 +995,12 @@ export default function App() {
         setOauthOnboardError(body.error || '绑定本地账号失败');
         return;
       }
+      pendingOAuthTokenRef.current = '';
       setPendingOAuth(null);
-      window.history.replaceState({}, '', '/');
+      window.history.replaceState({}, '', status?.admin_path || '/admin');
+      if (typeof body.token === 'string' && body.token) {
+        setInMemoryAuthToken(body.token);
+      }
       if (body.user) setUser(body.user);
     } finally {
       setOauthOnboardBusy(false);
@@ -992,9 +1020,13 @@ export default function App() {
     setOauthOnboardBusy(true);
     setOauthOnboardError('');
     try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (pendingOAuthTokenRef.current) {
+        headers['X-OAuth-Pending-Token'] = pendingOAuthTokenRef.current;
+      }
       const res = await fetch('/api/auth/oauth/register', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         credentials: 'include',
         body: JSON.stringify({
           name: oauthRegNickname.trim(),
@@ -1007,8 +1039,12 @@ export default function App() {
         setOauthOnboardError(body.error || '创建本地账号失败');
         return;
       }
+      pendingOAuthTokenRef.current = '';
       setPendingOAuth(null);
-      window.history.replaceState({}, '', '/');
+      window.history.replaceState({}, '', status?.admin_path || '/admin');
+      if (typeof body.token === 'string' && body.token) {
+        setInMemoryAuthToken(body.token);
+      }
       if (body.user) setUser(body.user);
     } finally {
       setOauthOnboardBusy(false);
@@ -1016,7 +1052,12 @@ export default function App() {
   }
 
   async function handleOAuthCancel() {
-    await fetch('/api/auth/oauth/cancel', { method: 'POST', credentials: 'include' }).catch(() => {});
+    const headers: Record<string, string> = {};
+    if (pendingOAuthTokenRef.current) {
+      headers['X-OAuth-Pending-Token'] = pendingOAuthTokenRef.current;
+    }
+    await fetch('/api/auth/oauth/cancel', { method: 'POST', headers, credentials: 'include' }).catch(() => {});
+    pendingOAuthTokenRef.current = '';
     setPendingOAuth(null);
     setOauthOnboardError('');
     window.history.replaceState({}, '', '/');
@@ -1124,6 +1165,9 @@ export default function App() {
         setChangeEmailError(body.error || '修改邮箱失败');
         return;
       }
+      if (typeof body.token === 'string' && body.token) {
+        setInMemoryAuthToken(body.token);
+      }
       if (body.user) {
         setUser(body.user);
       } else {
@@ -1172,6 +1216,9 @@ export default function App() {
         setPwdError(body.error || '修改密码失败');
         return;
       }
+      if (typeof body.token === 'string' && body.token) {
+        setInMemoryAuthToken(body.token);
+      }
       if (body.user) setUser(body.user);
       setPwdCurrentInput('');
       setPwdNewInput('');
@@ -1216,6 +1263,8 @@ export default function App() {
 
   async function handleLogout() {
     const res = await fetch('/logout', { method: 'POST', credentials: 'include' }).catch(() => null);
+    setInMemoryAuthToken('');
+    pendingOAuthTokenRef.current = '';
     const body = res ? await res.json().catch(() => ({})) : {};
     if (body?.redirect === '/logged-out') {
       window.location.assign('/logged-out');
@@ -1842,13 +1891,12 @@ export default function App() {
           </button>
 
           {!isRegisterMode && status.oauth_active && (
-            <button
-              type="button"
-              onClick={handleStartOAuthLogin}
+            <a
+              href={`/login?returnTo=${encodeURIComponent(status.admin_path || '/admin')}`}
               className="block w-full text-center py-2 px-4 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
             >
-              统一账号快捷登录 (SSO)
-            </button>
+              使用 wimotek/Oauth 统一登录 (SSO)
+            </a>
           )}
 
           {canRegister && (
