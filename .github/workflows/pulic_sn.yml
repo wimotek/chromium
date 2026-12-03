@@ -9,10 +9,11 @@ on:
       - "v*"
     paths:
       - "sn/**"
-      - ".github/workflows/pulic_sn.yml"
+      - ".github/workflows/public_sn.yml"   # 改成你仓库里工作流的真实文件名
   pull_request:
     paths:
       - "sn/**"
+      - ".github/workflows/public_sn.yml"
   workflow_dispatch:
 
 env:
@@ -21,17 +22,40 @@ env:
   GHCR_REGISTRY: ghcr.io
   DOCKERHUB_REGISTRY: docker.io
 
+# 同一分支/PR 只保留最新一次运行；PR 被新提交覆盖时取消旧的
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build-and-push:
-    name: Build & Push (${{ env.PROJECT_NAME }})
+    # 注意：jobs.<id>.name 不支持 env 上下文，必须硬编码或使用 vars
+    name: Build & Push (sn)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
-      contents: read
-      packages: write
+      contents: write   # 自动推送版本 tag 需要
+      packages: write   # 推送 GHCR 需要
+    env:
+      # 将 secrets 提升到 job 级 env，才能在下方的 step `if` 中安全判断
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # 自动版本递增需要完整的 tag 历史
+
+      # ▼ 自动版本控制：仅在推送到分支时递增 patch 版本并推送 tag ▼
+      - name: Bump version and push tag
+        id: tag_version
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/')
+        uses: anothrNick/github-tag-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEFAULT_BUMP: patch
+          WITH_V: true
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -39,12 +63,16 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      - name: Compute lowercase repository owner
+        id: owner
+        run: echo "value=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
       - name: Log in to Docker Hub
-        if: github.event_name != 'pull_request' && secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != ''
+        if: github.event_name != 'pull_request' && env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
         uses: docker/login-action@v3
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          username: ${{ env.DOCKERHUB_USERNAME }}
+          password: ${{ env.DOCKERHUB_TOKEN }}
 
       - name: Log in to GitHub Container Registry (GHCR)
         if: github.event_name != 'pull_request'
@@ -54,16 +82,12 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Compute lowercase repository owner
-        id: owner
-        run: echo "value=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
-
       - name: Extract Docker metadata (Docker Hub + GHCR)
         id: meta
         uses: docker/metadata-action@v5
         with:
           images: |
-            ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.PROJECT_NAME }}
+            ${{ env.DOCKERHUB_USERNAME || 'dockerhub-placeholder' }}/${{ env.PROJECT_NAME }}
             ${{ env.GHCR_REGISTRY }}/${{ steps.owner.outputs.value }}/${{ env.PROJECT_NAME }}
           tags: |
             type=ref,event=branch
@@ -71,6 +95,8 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
+            type=raw,value=${{ steps.tag_version.outputs.new_tag }},enable=${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') }}
+            type=raw,value=${{ steps.tag_version.outputs.new_version }},enable=${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') }}
             type=raw,value=latest,enable={{is_default_branch}}
 
       - name: Build and push multi-architecture image
@@ -78,7 +104,8 @@ jobs:
         with:
           context: ./${{ env.WORKING_DIR }}
           file: ./${{ env.WORKING_DIR }}/Dockerfile
-          platforms: linux/amd64,linux/arm64
+          # PR 校验时只构建 amd64，加快速度；正式发布构建双架构
+          platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
