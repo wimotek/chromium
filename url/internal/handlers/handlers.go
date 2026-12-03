@@ -544,6 +544,7 @@ func NewRouter(d Deps) http.Handler {
 				EmailVerified: info.EmailVerified,
 				Name:          displayName,
 				ReturnTo:      safeDest,
+				IDToken:       info.IDToken,
 			})
 			http.SetCookie(w, &http.Cookie{
 				Name:     oauthPendingCookieName,
@@ -592,6 +593,7 @@ func NewRouter(d Deps) http.Handler {
 			return
 		}
 
+		d.Auth.StoreOAuthIDToken(token, info.IDToken, ttl)
 		setSessionCookie(w, r, token, int(ttl.Seconds()))
 		d.Audit.Record(user.Email, "oauth_login", "/auth/callback", clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Signed in via wimotek/Oauth PKCE S256")
 		dest := auth.ValidateReturnTo(entry.ReturnTo, cfg.AdminPath)
@@ -848,6 +850,7 @@ func NewRouter(d Deps) http.Handler {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "会话签发失败"})
 			return
 		}
+		d.Auth.StoreOAuthIDToken(token, pending.IDToken, ttl)
 		setSessionCookie(w, r, token, cookieMaxAge)
 		d.Audit.Record(u.Email, "oauth.bind_local", "/api/auth/oauth/bind", clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Bound wimotek/Oauth identity to existing local account")
 		writeJSON(w, http.StatusOK, map[string]any{"token": token, "user": u})
@@ -974,6 +977,7 @@ func NewRouter(d Deps) http.Handler {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "会话签发失败"})
 			return
 		}
+		d.Auth.StoreOAuthIDToken(token, pending.IDToken, ttl)
 		setSessionCookie(w, r, token, cookieMaxAge)
 		d.Audit.Record(u.Email, "oauth.register_local", "/api/auth/oauth/register", clientIP(r), d.GeoIP.Lookup(r).CountryCode, "success", "Created new local account linked to wimotek/Oauth")
 		writeJSON(w, http.StatusCreated, map[string]any{"token": token, "user": u})
@@ -981,21 +985,55 @@ func NewRouter(d Deps) http.Handler {
 
 	mux.HandleFunc("/logged-out", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		_, _ = io.WriteString(w, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>已退出登录 · wimotek/url</title><style>body{font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px}.card{max-width:420px;width:100%;background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:28px;box-shadow:0 8px 24px rgba(15,23,42,.05)}h1{font-size:18px;margin:0 0 8px}p{font-size:13px;color:#475569;line-height:1.6;margin:0 0 20px}a{display:inline-block;padding:9px 16px;background:#2563eb;color:#fff;text-decoration:none;border-radius:8px;font-size:13px;font-weight:600;margin-right:10px}.sec{background:#fff;color:#334155;border:1px solid #cbd5e1}</style></head><body><div class="card"><h1>您已退出登录</h1><p>本地会话已清除。当前站点启用了统一身份直跳模式，为防止重定向死循环，系统已停留在静态退出页。</p><a href="/login">重新使用 OAuth 登录</a><a class="sec" href="/?local=1">本地账号登录</a></div></body></html>`)
+		setNoStoreHeaders(w)
+		_, _ = io.WriteString(w, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>已退出登录 · wimotek/url</title><style>body{font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px}.card{max-width:420px;width:100%;background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:28px;box-shadow:0 8px 24px rgba(15,23,42,.05)}h1{font-size:18px;margin:0 0 8px}p{font-size:13px;color:#475569;line-height:1.6;margin:0 0 20px}a{display:inline-block;padding:9px 16px;background:#2563eb;color:#fff;text-decoration:none;border-radius:8px;font-size:13px;font-weight:600;margin-right:10px}.sec{background:#fff;color:#334155;border:1px solid #cbd5e1}</style></head><body><div class="card"><h1>您已退出登录</h1><p>本地及统一认证会话已清除。当前站点启用了统一身份直跳模式，为防止重定向死循环，系统已停留在静态退出页。</p><a href="/login">重新使用 OAuth 登录</a><a class="sec" href="/?local=1">本地账号登录</a></div></body></html>`)
 	})
 
 	mux.HandleFunc("/logout", func(w http.ResponseWriter, r *http.Request) {
 		setNoStoreHeaders(w)
+		tok := extractAuthToken(r)
+		loggedInViaOAuth := false
+		idTokenHint := ""
+		if tok != "" && !strings.HasPrefix(tok, "wmk_live_") {
+			if claims, err := d.Auth.VerifyToken(tok); err == nil && claims.Provider == "wimotek_oauth" {
+				loggedInViaOAuth = true
+			}
+			idTokenHint = d.Auth.ConsumeOAuthIDToken(tok)
+		}
+
 		clearSessionCookie(w, r)
 		clearPendingOAuthCookie(w, r)
+		http.SetCookie(w, &http.Cookie{
+			Name:     oauthTxCookieName,
+			Value:    "",
+			Path:     "/",
+			MaxAge:   -1,
+			HttpOnly: true,
+			Secure:   isHTTPSRequest(r),
+			SameSite: http.SameSiteLaxMode,
+		})
+
 		cfg := d.Config.Get()
-		dest := "/"
+		localDest := "/"
 		if cfg.IsOAuthActive() && cfg.EffectiveOAuthLoginMode() == "direct_redirect" {
-			dest = "/logged-out"
+			localDest = "/logged-out"
+		}
+		dest := localDest
+		oauthSLO := false
+		if cfg.IsOAuthActive() && r.URL.Query().Get("local_only") != "1" && (loggedInViaOAuth || cfg.EffectiveOAuthLoginMode() == "direct_redirect") {
+			postLogoutURI := resolvePublicOrigin(cfg, r) + localDest
+			if sloURL := d.Auth.BuildOAuthLogoutURL(r.Context(), postLogoutURI, idTokenHint); sloURL != "" {
+				dest = sloURL
+				oauthSLO = true
+			}
 		}
 		if strings.Contains(r.Header.Get("Accept"), "application/json") || r.Method == http.MethodPost {
-			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "redirect": dest})
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":             true,
+				"redirect":       dest,
+				"local_redirect": localDest,
+				"oauth_slo":      oauthSLO,
+			})
 			return
 		}
 		http.Redirect(w, r, dest, http.StatusFound)
@@ -4804,6 +4842,34 @@ func isHTTPSRequest(r *http.Request) bool {
 		return true
 	}
 	return false
+}
+
+func resolvePublicOrigin(cfg config.Config, r *http.Request) string {
+	for _, raw := range []string{cfg.EffectiveOAuthRedirectURI(), cfg.IssuerURL} {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			continue
+		}
+		if u, err := url.Parse(v); err == nil && u.Host != "" && (u.Scheme == "https" || u.Scheme == "http") {
+			return u.Scheme + "://" + u.Host
+		}
+	}
+	scheme := "http"
+	if isHTTPSRequest(r) {
+		scheme = "https"
+	}
+	host := ""
+	if r != nil {
+		if xf := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xf != "" {
+			host = strings.TrimSpace(strings.Split(xf, ",")[0])
+		} else {
+			host = strings.TrimSpace(r.Host)
+		}
+	}
+	if host == "" {
+		host = "localhost"
+	}
+	return scheme + "://" + host
 }
 
 func setNoStoreHeaders(w http.ResponseWriter) {

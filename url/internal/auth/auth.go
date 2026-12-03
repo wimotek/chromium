@@ -43,6 +43,7 @@ type OAuthUserInfo struct {
 	EmailVerified bool   `json:"email_verified"`
 	Name          string `json:"name"`
 	PreferredName string `json:"preferred_username"`
+	IDToken       string `json:"-"`
 }
 
 type PendingOAuthEntry struct {
@@ -51,7 +52,13 @@ type PendingOAuthEntry struct {
 	EmailVerified bool      `json:"emailVerified"`
 	Name          string    `json:"name"`
 	ReturnTo      string    `json:"returnTo"`
+	IDToken       string    `json:"-"`
 	ExpiresAt     time.Time `json:"expiresAt"`
+}
+
+type oauthIDTokenEntry struct {
+	IDToken   string
+	ExpiresAt time.Time
 }
 
 // OAuthHandoffTicket is a single-use, short-lived (90s) server-side token used to hand off
@@ -102,6 +109,8 @@ type Service struct {
 	pendingOAuth   map[string]PendingOAuthEntry
 	handoffMu      sync.Mutex
 	handoffTickets map[string]OAuthHandoffTicket
+	idTokenMu      sync.Mutex
+	oauthIDTokens  map[string]oauthIDTokenEntry
 	emailCodeMu    sync.Mutex
 	emailCodes     map[string]emailCodeEntry
 	challengeMu    sync.Mutex
@@ -130,6 +139,7 @@ func NewService(cfg *config.Manager, store *db.Store) *Service {
 		discoveryCache: make(map[string]cachedDiscovery),
 		pendingOAuth:   make(map[string]PendingOAuthEntry),
 		handoffTickets: make(map[string]OAuthHandoffTicket),
+		oauthIDTokens:  make(map[string]oauthIDTokenEntry),
 		emailCodes:     make(map[string]emailCodeEntry),
 		usedChallenges: make(map[string]time.Time),
 		revokedUsers:   make(map[string]time.Time),
@@ -556,6 +566,9 @@ func (s *Service) DiscoverOIDC(ctx context.Context, issuer string) (*OIDCDiscove
 	if strings.TrimSpace(doc.Issuer) == "" {
 		doc.Issuer = cleanIssuer
 	}
+	if strings.TrimSpace(doc.EndSessionEndpoint) == "" {
+		doc.EndSessionEndpoint = cleanIssuer + "/oauth/logout"
+	}
 
 	s.discoveryMu.Lock()
 	s.discoveryCache[cleanIssuer] = cachedDiscovery{
@@ -615,6 +628,95 @@ func (s *Service) StartOAuthFlow(ctx context.Context, returnTo, redirectURI stri
 	}
 	authorizeURL = authEndpoint + sep + q.Encode()
 	return authorizeURL, state, verifier
+}
+
+func hashSessionKey(sessionToken string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(sessionToken)))
+	return hex.EncodeToString(sum[:])
+}
+
+// StoreOAuthIDToken associates an OIDC id_token with a local session token (hashed key)
+// so RP-Initiated Single Logout can supply id_token_hint without storing it in cookies.
+func (s *Service) StoreOAuthIDToken(sessionToken, idToken string, ttl time.Duration) {
+	st := strings.TrimSpace(sessionToken)
+	it := strings.TrimSpace(idToken)
+	if st == "" || it == "" {
+		return
+	}
+	if ttl <= 0 {
+		ttl = 12 * time.Hour
+	}
+	now := time.Now()
+	s.idTokenMu.Lock()
+	for k, v := range s.oauthIDTokens {
+		if now.After(v.ExpiresAt) {
+			delete(s.oauthIDTokens, k)
+		}
+	}
+	s.oauthIDTokens[hashSessionKey(st)] = oauthIDTokenEntry{
+		IDToken:   it,
+		ExpiresAt: now.Add(ttl),
+	}
+	s.idTokenMu.Unlock()
+}
+
+// ConsumeOAuthIDToken retrieves and removes the stored OIDC id_token for the given session token.
+func (s *Service) ConsumeOAuthIDToken(sessionToken string) string {
+	st := strings.TrimSpace(sessionToken)
+	if st == "" {
+		return ""
+	}
+	key := hashSessionKey(st)
+	s.idTokenMu.Lock()
+	entry, ok := s.oauthIDTokens[key]
+	delete(s.oauthIDTokens, key)
+	s.idTokenMu.Unlock()
+	if !ok || time.Now().After(entry.ExpiresAt) {
+		return ""
+	}
+	return entry.IDToken
+}
+
+// BuildOAuthLogoutURL constructs an OIDC RP-Initiated Single Logout URL (end_session_endpoint)
+// with client_id, post_logout_redirect_uri, and optional id_token_hint.
+func (s *Service) BuildOAuthLogoutURL(ctx context.Context, postLogoutRedirectURI, idTokenHint string) string {
+	cfg := s.cfg.Get()
+	issuer := strings.TrimRight(strings.TrimSpace(cfg.EffectiveOAuthIssuer()), "/")
+	issuerURL, err := url.Parse(issuer)
+	if err != nil || issuerURL.Host == "" || (issuerURL.Scheme != "https" && issuerURL.Scheme != "http") {
+		return ""
+	}
+
+	endSessionEndpoint := issuer + "/oauth/logout"
+	if doc, err := s.DiscoverOIDC(ctx, issuer); err == nil && strings.TrimSpace(doc.EndSessionEndpoint) != "" {
+		endSessionEndpoint = strings.TrimSpace(doc.EndSessionEndpoint)
+	}
+
+	parsedEnd, err := url.Parse(endSessionEndpoint)
+	if err != nil || parsedEnd.Host == "" {
+		return ""
+	}
+	if parsedEnd.Scheme != "https" && !(parsedEnd.Scheme == "http" && issuerURL.Scheme == "http") {
+		return ""
+	}
+	if !strings.EqualFold(parsedEnd.Hostname(), issuerURL.Hostname()) {
+		return ""
+	}
+
+	q := parsedEnd.Query()
+	if cid := strings.TrimSpace(cfg.EffectiveOAuthClientID()); cid != "" {
+		q.Set("client_id", cid)
+	}
+	if redir := strings.TrimSpace(postLogoutRedirectURI); redir != "" {
+		if parsedRedir, rErr := url.Parse(redir); rErr == nil && parsedRedir.Host != "" && (parsedRedir.Scheme == "https" || parsedRedir.Scheme == "http") {
+			q.Set("post_logout_redirect_uri", redir)
+		}
+	}
+	if hint := strings.TrimSpace(idTokenHint); hint != "" {
+		q.Set("id_token_hint", hint)
+	}
+	parsedEnd.RawQuery = q.Encode()
+	return parsedEnd.String()
 }
 
 // CreatePendingOAuth stores a short-lived (10-minute) verified OAuth identity waiting for the user
@@ -1026,6 +1128,7 @@ func (s *Service) ExchangeCodeAndUserInfo(ctx context.Context, code, verifier, r
 	if strings.TrimSpace(info.Sub) == "" {
 		return nil, errors.New("userinfo 响应缺少 sub 身份标识")
 	}
+	info.IDToken = strings.TrimSpace(tok.IDToken)
 	return &info, nil
 }
 

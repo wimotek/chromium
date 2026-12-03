@@ -1272,7 +1272,12 @@ export default function App() {
     setInMemoryAuthToken('');
     pendingOAuthTokenRef.current = '';
     const body = res ? await res.json().catch(() => ({})) : {};
-    if (body?.redirect === '/logged-out') {
+    const redirectTarget = typeof body?.redirect === 'string' ? body.redirect.trim() : '';
+    if (body?.oauth_slo && /^https?:\/\//i.test(redirectTarget)) {
+      window.location.assign(redirectTarget);
+      return;
+    }
+    if (redirectTarget === '/logged-out') {
       window.location.assign('/logged-out');
       return;
     }
