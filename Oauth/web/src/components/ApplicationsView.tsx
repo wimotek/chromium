@@ -20,22 +20,51 @@ import {
   LayoutTemplate,
   Search,
   ShieldCheck,
+  ShieldOff,
   RotateCcw,
+  Clock,
 } from 'lucide-react';
-import type { AppQuotaStatus, AuthUser, Locale, OAuthApplication } from '../types';
+import type { AppQuotaStatus, AuthUser, Locale, OAuthApplication, RedirectUriEntry } from '../types';
 import { TRANSLATIONS } from '../lib/i18n';
 import { toast } from '../lib/toast';
+import { buildRedirectUriEntries, serializeRedirectUriEntries } from '../lib/redirectUriRemarks';
+import {
+  DEFAULT_GLOBAL_SESSION_TTL_HOURS,
+  MAX_SESSION_TTL_HOURS,
+  MIN_SESSION_TTL_HOURS,
+  SESSION_TTL_PRESETS,
+  formatSessionTtlHours,
+  sanitizeAppSessionTtlHours,
+  sanitizeGlobalSessionTtlHours,
+} from '../lib/sessionTtl';
+import { RedirectUriRowsEditor } from './RedirectUriRowsEditor';
 
 interface ApplicationsViewProps {
   locale: Locale;
   applications: OAuthApplication[];
+  globalSessionTtlHours?: number;
   currentUser?: AuthUser | null;
   quota?: AppQuotaStatus | null;
   isSuperAdmin?: boolean;
-  onCreateApp: (payload: { name: string; description: string; redirectUris: string }) => Promise<void>;
+  onCreateApp: (payload: {
+    name: string;
+    description: string;
+    redirectUris: string;
+    redirectUriRemarks?: Record<string, string>;
+    sessionTtlHours?: number | null;
+    requirePkce?: boolean;
+  }) => Promise<void>;
   onUpdateApp: (
     id: string,
-    payload: { name: string; description: string; redirectUris: string; scopes?: string[] }
+    payload: {
+      name: string;
+      description: string;
+      redirectUris: string;
+      redirectUriRemarks?: Record<string, string>;
+      sessionTtlHours?: number | null;
+      requirePkce?: boolean;
+      scopes?: string[];
+    }
   ) => Promise<void>;
   onToggleLock: (id: string, locked: boolean) => Promise<void>;
   onToggleDisable: (id: string, disabled: boolean) => Promise<void>;
@@ -45,9 +74,199 @@ interface ApplicationsViewProps {
   onTestAppFlow?: (clientId: string) => void;
 }
 
+function AppSessionTtlEditor({
+  idPrefix,
+  isZh,
+  globalHours,
+  value,
+  onChange,
+}: {
+  idPrefix: string;
+  isZh: boolean;
+  globalHours: number;
+  value: number | null;
+  onChange: (next: number | null) => void;
+}) {
+  const isCustom = value !== null;
+  const safeGlobal = sanitizeGlobalSessionTtlHours(globalHours, DEFAULT_GLOBAL_SESSION_TTL_HOURS);
+  const customHours = value ?? 24;
+
+  return (
+    <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 p-3.5 space-y-3">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5">
+          <Clock className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+          <span className="text-xs font-medium text-slate-800 dark:text-slate-200">
+            {isZh ? '登录态有效期（会话 TTL）' : 'Session Lifetime Override (TTL)'}
+          </span>
+        </div>
+        <div className="inline-flex rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-0.5 self-start sm:self-auto">
+          <button
+            type="button"
+            aria-pressed={!isCustom}
+            onClick={() => onChange(null)}
+            className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
+              !isCustom
+                ? 'bg-indigo-600 text-white'
+                : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            {isZh ? `跟随全局 · ${formatSessionTtlHours(safeGlobal, true)}` : `Global · ${formatSessionTtlHours(safeGlobal, false)}`}
+          </button>
+          <button
+            type="button"
+            aria-pressed={isCustom}
+            onClick={() => onChange(isCustom ? customHours : 24)}
+            className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
+              isCustom
+                ? 'bg-indigo-600 text-white'
+                : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            {isZh ? '按应用自定义' : 'Custom'}
+          </button>
+        </div>
+      </div>
+
+      {isCustom ? (
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 pt-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {SESSION_TTL_PRESETS.map((preset) => {
+              const active = customHours === preset.hours;
+              return (
+                <button
+                  key={preset.hours}
+                  type="button"
+                  onClick={() => onChange(preset.hours)}
+                  className={`px-2.5 py-1 rounded-md border text-[11px] font-medium transition-colors ${
+                    active
+                      ? 'border-indigo-600 bg-indigo-50 text-indigo-700 dark:border-indigo-500 dark:bg-indigo-950/50 dark:text-indigo-300'
+                      : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {isZh ? preset.labelZh : preset.labelEn}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="w-full sm:w-44 shrink-0">
+            <label
+              htmlFor={`${idPrefix}-session-ttl`}
+              className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1"
+            >
+              {isZh
+                ? `自定义小时数 (${MIN_SESSION_TTL_HOURS}-${MAX_SESSION_TTL_HOURS})`
+                : `Hours (${MIN_SESSION_TTL_HOURS}-${MAX_SESSION_TTL_HOURS})`}
+            </label>
+            <div className="relative">
+              <input
+                id={`${idPrefix}-session-ttl`}
+                type="number"
+                min={MIN_SESSION_TTL_HOURS}
+                max={MAX_SESSION_TTL_HOURS}
+                step={1}
+                value={customHours}
+                onChange={(e) => {
+                  const parsed = Number(e.target.value);
+                  onChange(Number.isFinite(parsed) && parsed > 0 ? Math.min(MAX_SESSION_TTL_HOURS, Math.round(parsed)) : MIN_SESSION_TTL_HOURS);
+                }}
+                className="w-full min-h-[34px] pl-2.5 pr-12 py-1 text-xs font-mono tabular-nums rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
+              />
+              <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] text-slate-400 pointer-events-none">
+                {isZh ? '小时' : 'hrs'}
+              </span>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+          {isZh
+            ? `当前将自动继承安全策略中的全局默认值（${formatSessionTtlHours(safeGlobal, true)}）；高敏应用可切换为「按应用自定义」缩短免登录窗口。`
+            : `Inherits the global Security Policy default (${formatSessionTtlHours(safeGlobal, false)}). Switch to Custom to tighten or extend SSO and Refresh Token lifetime for this app.`}
+        </p>
+      )}
+    </div>
+  );
+}
+
+function AppPkceEditor({
+  isZh,
+  value,
+  onChange,
+}: {
+  isZh: boolean;
+  value: boolean;
+  onChange: (next: boolean) => void;
+}) {
+  return (
+    <div
+      className={`rounded-lg border p-3.5 space-y-2.5 ${
+        value
+          ? 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40'
+          : 'border-amber-200 dark:border-amber-900/60 bg-amber-50/60 dark:bg-amber-950/20'
+      }`}
+    >
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5">
+          {value ? (
+            <ShieldCheck className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+          ) : (
+            <ShieldOff className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+          )}
+          <span className="text-xs font-medium text-slate-800 dark:text-slate-200">
+            {isZh ? 'PKCE (S256) 校验策略' : 'PKCE (S256) Enforcement'}
+          </span>
+        </div>
+        <div className="inline-flex rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-0.5 self-start sm:self-auto">
+          <button
+            type="button"
+            aria-pressed={value}
+            onClick={() => onChange(true)}
+            className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
+              value
+                ? 'bg-indigo-600 text-white'
+                : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            {isZh ? '强制开启 S256（默认）' : 'Enforced S256 (Default)'}
+          </button>
+          <button
+            type="button"
+            aria-pressed={!value}
+            onClick={() => onChange(false)}
+            className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
+              !value
+                ? 'bg-amber-600 text-white'
+                : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            {isZh ? '关闭 PKCE S256' : 'Disable PKCE S256'}
+          </button>
+        </div>
+      </div>
+
+      <p
+        className={`text-[11px] leading-relaxed ${
+          value ? 'text-slate-500 dark:text-slate-400' : 'text-amber-800 dark:text-amber-300'
+        }`}
+      >
+        {value
+          ? isZh
+            ? '默认强制开启：授权请求必须携带 code_challenge 与 code_challenge_method=S256，换取 Token 时强制校验 code_verifier（符合 OAuth 2.1 / RFC 7636 安全基线）。'
+            : 'Enforced by default: /oauth/authorize requires code_challenge with method S256, and /oauth/token verifies code_verifier (OAuth 2.1 / RFC 7636).'
+          : isZh
+            ? '已关闭强制校验：仅建议用于不支持 PKCE 的传统机密客户端（仍强制校验 Client Secret）。若客户端主动携带 code_challenge，服务端依然会严格校验 S256 防止降级攻击。'
+            : 'Enforcement disabled for legacy confidential clients that do not send PKCE parameters (Client Secret is still required). If a client sends code_challenge, S256 verification is still strictly enforced.'}
+      </p>
+    </div>
+  );
+}
+
 export function ApplicationsView({
   locale,
   applications,
+  globalSessionTtlHours = DEFAULT_GLOBAL_SESSION_TTL_HOURS,
   currentUser,
   quota,
   isSuperAdmin = true,
@@ -61,13 +280,21 @@ export function ApplicationsView({
 }: ApplicationsViewProps) {
   const t = TRANSLATIONS[locale];
   const isZh = locale === 'zh-CN' || locale === 'zh-TW';
+  const safeGlobalTtlHours = sanitizeGlobalSessionTtlHours(
+    globalSessionTtlHours,
+    DEFAULT_GLOBAL_SESSION_TTL_HOURS
+  );
   const [ownerFilter, setOwnerFilter] = useState<string>('all');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'disabled' | 'locked' | 'clean_card' | 'oauth_idp_only'>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'disabled' | 'locked' | 'clean_card' | 'oauth_idp_only' | 'pkce_disabled'>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [showCreate, setShowCreate] = useState(false);
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
-  const [redirectUris, setRedirectUris] = useState('https://app.example.com/auth/callback');
+  const [createUriEntries, setCreateUriEntries] = useState<RedirectUriEntry[]>([
+    { uri: 'https://app.example.com/auth/callback', remark: '' },
+  ]);
+  const [createSessionTtlHours, setCreateSessionTtlHours] = useState<number | null>(null);
+  const [createRequirePkce, setCreateRequirePkce] = useState<boolean>(true);
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -75,7 +302,9 @@ export function ApplicationsView({
   const [editingApp, setEditingApp] = useState<OAuthApplication | null>(null);
   const [editName, setEditName] = useState('');
   const [editDescription, setEditDescription] = useState('');
-  const [editRedirectUris, setEditRedirectUris] = useState('');
+  const [editUriEntries, setEditUriEntries] = useState<RedirectUriEntry[]>([]);
+  const [editSessionTtlHours, setEditSessionTtlHours] = useState<number | null>(null);
+  const [editRequirePkce, setEditRequirePkce] = useState<boolean>(true);
   const [savingEdit, setSavingEdit] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
 
@@ -103,13 +332,27 @@ export function ApplicationsView({
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    const { redirectUris, redirectUriList, redirectUriRemarks } = serializeRedirectUriEntries(createUriEntries);
+    if (redirectUriList.length === 0) {
+      setError(isZh ? '请至少填写一条有效的回调地址。' : 'Please provide at least one valid redirect URI.');
+      return;
+    }
     setCreating(true);
     setError(null);
     try {
-      await onCreateApp({ name, description, redirectUris });
+      await onCreateApp({
+        name,
+        description,
+        redirectUris,
+        redirectUriRemarks,
+        sessionTtlHours: sanitizeAppSessionTtlHours(createSessionTtlHours),
+        requirePkce: createRequirePkce,
+      });
       setName('');
       setDescription('');
-      setRedirectUris('https://app.example.com/auth/callback');
+      setCreateUriEntries([{ uri: 'https://app.example.com/auth/callback', remark: '' }]);
+      setCreateSessionTtlHours(null);
+      setCreateRequirePkce(true);
       setShowCreate(false);
       toast.success(isZh ? '新 OIDC 客户端应用已创建。' : 'New OIDC client application created.');
     } catch (err) {
@@ -129,20 +372,30 @@ export function ApplicationsView({
     setEditingApp(app);
     setEditName(app.name);
     setEditDescription(app.description || '');
-    setEditRedirectUris(app.redirectUris.join('\n'));
+    setEditUriEntries(buildRedirectUriEntries(app.redirectUris, app.redirectUriRemarks));
+    setEditSessionTtlHours(sanitizeAppSessionTtlHours(app.sessionTtlHours));
+    setEditRequirePkce(app.requirePkce !== false);
     setEditError(null);
   }
 
   async function handleSaveEdit(e: React.FormEvent) {
     e.preventDefault();
     if (!editingApp) return;
+    const { redirectUris, redirectUriList, redirectUriRemarks } = serializeRedirectUriEntries(editUriEntries);
+    if (redirectUriList.length === 0) {
+      setEditError(isZh ? '请至少保留一条有效的回调地址。' : 'Please provide at least one valid redirect URI.');
+      return;
+    }
     setSavingEdit(true);
     setEditError(null);
     try {
       await onUpdateApp(editingApp.id, {
         name: editName,
         description: editDescription,
-        redirectUris: editRedirectUris,
+        redirectUris,
+        redirectUriRemarks,
+        sessionTtlHours: sanitizeAppSessionTtlHours(editSessionTtlHours),
+        requirePkce: editRequirePkce,
         scopes: editingApp.scopes,
       });
       toast.success(
@@ -308,6 +561,7 @@ export function ApplicationsView({
       if (statusFilter === 'locked' && !a.locked) return false;
       if (statusFilter === 'clean_card' && !(a.loginTheme?.cleanCardMode && a.cleanCardEligible)) return false;
       if (statusFilter === 'oauth_idp_only' && !(a.loginTheme?.oauthIdpOnly && a.cleanCardEligible)) return false;
+      if (statusFilter === 'pkce_disabled' && a.requirePkce !== false) return false;
       if (q) {
         const haystack = [
           a.name,
@@ -317,6 +571,7 @@ export function ApplicationsView({
           a.ownerEmail || '',
           a.ownerId || '',
           ...(a.redirectUris || []),
+          ...Object.values(a.redirectUriRemarks || {}),
         ]
           .join(' ')
           .toLowerCase();
@@ -390,8 +645,8 @@ export function ApplicationsView({
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder={
                 isZh
-                  ? '搜索应用名称、Client ID、回调地址、所属用户姓名或邮箱...'
-                  : 'Search app name, Client ID, redirect URI, or owner name/email...'
+                  ? '搜索应用名称、Client ID、回调地址/备注、所属用户姓名或邮箱...'
+                  : 'Search app name, Client ID, redirect URI/remark, or owner...'
               }
               className="w-full min-h-[38px] pl-9 pr-8 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-500"
             />
@@ -429,7 +684,7 @@ export function ApplicationsView({
               value={statusFilter}
               onChange={(e) =>
                 setStatusFilter(
-                  e.target.value as 'all' | 'active' | 'disabled' | 'locked' | 'clean_card' | 'oauth_idp_only'
+                  e.target.value as 'all' | 'active' | 'disabled' | 'locked' | 'clean_card' | 'oauth_idp_only' | 'pkce_disabled'
                 )
               }
               className="min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-700 dark:text-slate-200"
@@ -440,6 +695,7 @@ export function ApplicationsView({
               <option value="locked">{isZh ? '已锁定' : 'Locked'}</option>
               <option value="clean_card">{isZh ? '纯净卡片页' : 'Clean Card Mode'}</option>
               <option value="oauth_idp_only">{isZh ? '仅 OAuth IdP 登录' : 'OAuth IdP Only'}</option>
+              <option value="pkce_disabled">{isZh ? '已关闭 PKCE S256' : 'PKCE S256 Disabled'}</option>
             </select>
 
             {hasActiveFilters && (
@@ -557,7 +813,7 @@ export function ApplicationsView({
                       isDisabled ? 'bg-slate-50/40 dark:bg-slate-900/30' : ''
                     }`}
                   >
-                    <td className="py-3.5 px-4 align-top max-w-[260px]">
+                    <td className="py-3.5 px-4 align-top min-w-[190px] max-w-[260px]">
                       <div className="flex items-center gap-1.5 flex-wrap">
                         <span
                           className={`font-semibold text-sm ${
@@ -619,6 +875,19 @@ export function ApplicationsView({
                             <span>{isZh ? '仅 OAuth IdP' : 'IdP Only'}</span>
                           </span>
                         )}
+                        {app.requirePkce === false && (
+                          <span
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400"
+                            title={
+                              isZh
+                                ? '已关闭 PKCE S256 强制校验（允许无 code_challenge 的传统机密客户端）'
+                                : 'PKCE S256 enforcement disabled (legacy clients without code_challenge allowed)'
+                            }
+                          >
+                            <ShieldOff className="w-3 h-3" />
+                            <span>{isZh ? 'PKCE 已关闭' : 'PKCE Off'}</span>
+                          </span>
+                        )}
                       </div>
                       {app.description && (
                         <div className="mt-0.5 text-slate-500 dark:text-slate-400">{app.description}</div>
@@ -626,6 +895,54 @@ export function ApplicationsView({
                       <div className="mt-1 text-[11px] text-slate-400 font-mono">
                         {app.scopes.join(' · ')}
                       </div>
+                      {(() => {
+                        const customTtl = sanitizeAppSessionTtlHours(app.sessionTtlHours);
+                        const pkceEnforced = app.requirePkce !== false;
+                        return (
+                          <div className="mt-1 flex flex-col gap-0.5">
+                            <div
+                              className={`inline-flex items-center gap-1 text-[11px] font-mono tabular-nums ${
+                                customTtl !== null
+                                  ? 'text-indigo-600 dark:text-indigo-400 font-medium'
+                                  : 'text-slate-500 dark:text-slate-400'
+                              }`}
+                            >
+                              <Clock className="w-3 h-3 shrink-0" />
+                              <span>
+                                {customTtl !== null
+                                  ? isZh
+                                    ? `登录态: 自定义 ${formatSessionTtlHours(customTtl, true)}`
+                                    : `Session: Custom ${formatSessionTtlHours(customTtl, false)}`
+                                  : isZh
+                                    ? `登录态: 跟随全局 · ${formatSessionTtlHours(safeGlobalTtlHours, true)}`
+                                    : `Session: Global · ${formatSessionTtlHours(safeGlobalTtlHours, false)}`}
+                              </span>
+                            </div>
+                            <div
+                              className={`inline-flex items-center gap-1 text-[11px] font-mono ${
+                                pkceEnforced
+                                  ? 'text-slate-500 dark:text-slate-400'
+                                  : 'text-amber-700 dark:text-amber-400 font-medium'
+                              }`}
+                            >
+                              {pkceEnforced ? (
+                                <ShieldCheck className="w-3 h-3 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                              ) : (
+                                <ShieldOff className="w-3 h-3 shrink-0" />
+                              )}
+                              <span>
+                                {pkceEnforced
+                                  ? isZh
+                                    ? 'PKCE S256: 强制开启'
+                                    : 'PKCE S256: Enforced'
+                                  : isZh
+                                    ? 'PKCE S256: 已关闭（兼容模式）'
+                                    : 'PKCE S256: Disabled (Legacy)'}
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })()}
                     </td>
 
                     {isSuperAdmin && (
@@ -704,13 +1021,29 @@ export function ApplicationsView({
                       </div>
                     </td>
 
-                    <td className="py-3.5 px-4 align-top max-w-[260px]">
-                      <div className="space-y-1 font-mono text-[11px] text-slate-600 dark:text-slate-400">
-                        {app.redirectUris.map((uri) => (
-                          <div key={uri} className="truncate" title={uri}>
-                            {uri}
-                          </div>
-                        ))}
+                    <td className="py-3.5 px-4 align-top max-w-[320px]">
+                      <div className="space-y-1.5 text-[11px]">
+                        {app.redirectUris.map((uri) => {
+                          const remark = app.redirectUriRemarks?.[uri]?.trim();
+                          return (
+                            <div key={uri} className="space-y-0.5">
+                              <div
+                                className="font-mono text-slate-700 dark:text-slate-300 truncate"
+                                title={remark ? `${uri} (${remark})` : uri}
+                              >
+                                {uri}
+                              </div>
+                              {remark && (
+                                <div
+                                  className="pl-2 border-l-2 border-indigo-200 dark:border-indigo-800/70 text-[11px] text-slate-500 dark:text-slate-400 truncate"
+                                  title={remark}
+                                >
+                                  {remark}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
                       </div>
                     </td>
 
@@ -886,7 +1219,7 @@ export function ApplicationsView({
         >
           <form
             onSubmit={handleSubmit}
-            className="w-full max-w-lg bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl overflow-hidden"
+            className="w-full max-w-2xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl overflow-hidden"
           >
             <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
               <h2 className="text-sm font-semibold text-slate-900 dark:text-white">{t.createApp}</h2>
@@ -900,7 +1233,7 @@ export function ApplicationsView({
               </button>
             </div>
 
-            <div className="p-5 space-y-4">
+            <div className="p-5 space-y-4 max-h-[75vh] overflow-y-auto">
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div>
                   <label htmlFor="app-name" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
@@ -932,19 +1265,27 @@ export function ApplicationsView({
                 </div>
               </div>
 
-              <div>
-                <label htmlFor="app-uris" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                  {t.redirectUris}
-                </label>
-                <textarea
-                  id="app-uris"
-                  rows={3}
-                  required
-                  value={redirectUris}
-                  onChange={(e) => setRedirectUris(e.target.value)}
-                  className="w-full px-3.5 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
-                />
-              </div>
+              <RedirectUriRowsEditor
+                idPrefix="create-app"
+                label={isZh ? '回调地址白名单与备注' : 'Redirect URIs & Remarks'}
+                isZh={isZh}
+                entries={createUriEntries}
+                onChange={setCreateUriEntries}
+              />
+
+              <AppSessionTtlEditor
+                idPrefix="create-app"
+                isZh={isZh}
+                globalHours={safeGlobalTtlHours}
+                value={createSessionTtlHours}
+                onChange={setCreateSessionTtlHours}
+              />
+
+              <AppPkceEditor
+                isZh={isZh}
+                value={createRequirePkce}
+                onChange={setCreateRequirePkce}
+              />
 
               {error && (
                 <div className="text-xs text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/50 rounded-lg px-3 py-2">
@@ -983,7 +1324,7 @@ export function ApplicationsView({
         >
           <form
             onSubmit={handleSaveEdit}
-            className="w-full max-w-lg bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl overflow-hidden"
+            className="w-full max-w-2xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl overflow-hidden"
           >
             <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
               <div className="min-w-0">
@@ -1007,7 +1348,7 @@ export function ApplicationsView({
               </button>
             </div>
 
-            <div className="p-5 space-y-4">
+            <div className="p-5 space-y-4 max-h-[75vh] overflow-y-auto">
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div>
                   <label htmlFor="edit-app-name" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
@@ -1037,19 +1378,27 @@ export function ApplicationsView({
                 </div>
               </div>
 
-              <div>
-                <label htmlFor="edit-app-uris" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                  {t.redirectUris}
-                </label>
-                <textarea
-                  id="edit-app-uris"
-                  rows={4}
-                  required
-                  value={editRedirectUris}
-                  onChange={(e) => setEditRedirectUris(e.target.value)}
-                  className="w-full px-3.5 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
-                />
-              </div>
+              <RedirectUriRowsEditor
+                idPrefix="edit-app"
+                label={isZh ? '回调地址白名单与备注' : 'Redirect URIs & Remarks'}
+                isZh={isZh}
+                entries={editUriEntries}
+                onChange={setEditUriEntries}
+              />
+
+              <AppSessionTtlEditor
+                idPrefix="edit-app"
+                isZh={isZh}
+                globalHours={safeGlobalTtlHours}
+                value={editSessionTtlHours}
+                onChange={setEditSessionTtlHours}
+              />
+
+              <AppPkceEditor
+                isZh={isZh}
+                value={editRequirePkce}
+                onChange={setEditRequirePkce}
+              />
 
               {editError && (
                 <div className="text-xs text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/50 rounded-lg px-3 py-2">

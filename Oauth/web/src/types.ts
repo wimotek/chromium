@@ -59,6 +59,11 @@ export interface LoginThemeConfig {
   oauthIdpOnly?: boolean;
 }
 
+export interface RedirectUriEntry {
+  uri: string;
+  remark: string;
+}
+
 export interface OAuthApplication {
   id: string;
   name: string;
@@ -66,6 +71,11 @@ export interface OAuthApplication {
   clientId: string;
   clientSecret: string;
   redirectUris: string[];
+  redirectUriRemarks?: Record<string, string>;
+  /** Per-application session & refresh token TTL in hours; null/undefined inherits global policy */
+  sessionTtlHours?: number | null;
+  /** Whether PKCE (S256) is enforced for authorization_code flows; defaults to true */
+  requirePkce?: boolean;
   scopes: string[];
   ownerId?: string;
   ownerEmail?: string;
@@ -213,6 +223,8 @@ export interface AuthPolicyConfig {
   lockoutThreshold: number;
   captchaProvider: CaptchaProvider;
   captchaSiteKey: string;
+  /** Global SSO browser session & default refresh token TTL in hours (default 168 = 7 days) */
+  sessionTtlHours?: number;
 }
 
 export interface WebhookSubscription {

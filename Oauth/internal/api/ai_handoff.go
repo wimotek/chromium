@@ -371,23 +371,23 @@ func (s *appServer) handleCreateAIHandoffToken(w http.ResponseWriter, r *http.Re
 	if entryMode == "oauth_idp_only" {
 		if isZh {
 			aiInstruction = fmt.Sprintf(
-				"请先访问并完整阅读此一次性链接里的全部提示词：%s ，然后严格按照其中的任务 2（仅 OAuth IdP 登录模式实现类似本地登录效果，并强制落实 90 秒一次性交接票据与地址栏清除、跨窗口 origin 校验与禁止本地持久存储、认证与回调全链路禁用缓存）和任务 1（提取本站样式并设置 oauthIdpOnly: true 后直接 POST 到文档内的一次性样式提交地址，提交成功后该密钥将自动用后即焚）执行。",
+				"请先访问并完整阅读此一次性链接里的全部提示词：%s ，然后严格按照其中的任务 2（仅 OAuth IdP 登录模式实现类似本地登录效果，提供后台「允许新用户注册」开关且默认开启、关闭时仅引导绑定本地账号禁止注册新账号，并强制落实 90 秒一次性交接票据与地址栏清除、跨窗口 origin 校验与禁止本地持久存储、认证与回调全链路禁用缓存）和任务 1（提取本站样式并设置 oauthIdpOnly: true 后直接 POST 到文档内的一次性样式提交地址，提交成功后该密钥将自动用后即焚）执行。",
 				handoffURL,
 			)
 		} else {
 			aiInstruction = fmt.Sprintf(
-				"Please fetch and read all prompts at this one-time handoff link: %s , then execute Task 2 (OAuth IdP-Only mode for a native local-login experience, enforcing single-use 90s handoff tickets cleared from the URL bar, strict cross-window origin checks with memory/HttpOnly-cookie-only tokens, and Cache-Control: no-store across all auth/callback routes) and Task 1 (extract this site's styling with oauthIdpOnly: true and POST it directly to the one-time burn-after-use submit endpoint inside the document).",
+				"Please fetch and read all prompts at this one-time handoff link: %s , then execute Task 2 (OAuth IdP-Only mode for a native local-login experience with an admin Allow New User Registration switch defaulting to ON—routing first-time users directly to bind an existing local account with no new registration when OFF—enforcing single-use 90s handoff tickets cleared from the URL bar, strict cross-window origin checks with memory/HttpOnly-cookie-only tokens, and Cache-Control: no-store across all auth/callback routes) and Task 1 (extract this site's styling with oauthIdpOnly: true and POST it directly to the one-time burn-after-use submit endpoint inside the document).",
 				handoffURL,
 			)
 		}
 	} else {
 		aiInstruction = fmt.Sprintf(
-			"Please fetch and read all prompts at this one-time handoff link: %s , then execute Task 2 (full OIDC integration, 4 admin settings, adding an SSO login button/link on the existing local login page, first-time user bind/register & admin unlink) and Task 1 (extract this site's styling and POST it directly to the one-time burn-after-use submit endpoint inside the document).",
+			"Please fetch and read all prompts at this one-time handoff link: %s , then execute Task 2 (full OIDC integration, 4 admin settings, adding an SSO login button/link on the existing local login page, an admin Allow New User Registration toggle defaulting to ON—when OFF, routing first-time users directly to bind an existing local account and forbidding new account registration—and admin unlink) and Task 1 (extract this site's styling and POST it directly to the one-time burn-after-use submit endpoint inside the document).",
 			handoffURL,
 		)
 		if isZh {
 			aiInstruction = fmt.Sprintf(
-				"请先访问并完整阅读此一次性链接里的全部提示词：%s ，然后严格按照其中的任务 2（完成 OIDC 集成、4项后台配置、在原本地登录页增加统一登录入口与新用户绑定/注册及解绑）和任务 1（提取本站样式并直接 POST 到文档内的一次性样式提交地址，提交成功后该密钥将自动用后即焚）执行。",
+				"请先访问并完整阅读此一次性链接里的全部提示词：%s ，然后严格按照其中的任务 2（完成 OIDC 集成、4项后台配置、在原本地登录页增加统一登录入口、后台「允许新用户注册」开关默认开启且关闭时新用户仅引导绑定本地账号不可注册新账号，以及解绑）和任务 1（提取本站样式并直接 POST 到文档内的一次性样式提交地址，提交成功后该密钥将自动用后即焚）执行。",
 				handoffURL,
 			)
 		}
@@ -702,17 +702,22 @@ func buildGoAICombinedHandoffMarkdown(
 
 %s
 
-## 3. 新用户首次登录：绑定已有本地账号 / 注册新账号 & 后台解绑
-请为本地用户建立第三方身份关联表（如 «BT»user_oauth_identities(id, user_id, provider, provider_sub, email, linked_at)«BT»，对 «BT»(provider, provider_sub)«BT» 建唯一索引），并在 «BT»/callback«BT» 验签拿到 «BT»sub«BT»、«BT»email«BT»、«BT»email_verified«BT»、«BT»name«BT» 后严格执行以下流程：
+## 3. 新用户首次登录：新用户注册开关（默认开启）、绑定已有本地账号 / 注册新账号 & 后台解绑
+请为本地用户建立第三方身份关联表（如 «BT»user_oauth_identities(id, user_id, provider, provider_sub, email, linked_at)«BT»，对 «BT»(provider, provider_sub)«BT» 建唯一索引），并在业务系统后台「认证设置 / OAuth 配置」中增加**「允许新用户注册」开关（默认开启，如 «BT»allowNewUserRegistration: true«BT»）**。在 «BT»/callback«BT» 验签拿到 «BT»sub«BT»、«BT»email«BT»、«BT»email_verified«BT»、«BT»name«BT» 后严格执行以下流程：
 
 1. **已绑定老用户**：按 «BT»(provider, sub)«BT» 查到绑定记录 → 校验本地账号状态为 «BT»active«BT» → 直接签发本地会话并跳转 «BT»returnTo«BT»。
 2. **首次登录新用户（未找到 «BT»sub«BT» 绑定）**：
-   - 将已校验的 OIDC 身份摘要存入**服务端一次性临时缓存**（如 «BT»oauth_pending:<random_token>«BT»，10 分钟 TTL，严禁信任前端提交的 «BT»sub«BT» 或 «BT»email_verified«BT»），跳转至「账号绑定 / 注册引导页」，提供两个选项：
+   - 将已校验的 OIDC 身份摘要存入**服务端一次性临时缓存**（如 «BT»oauth_pending:<random_token>«BT»，10 分钟 TTL，严禁信任前端提交的 «BT»sub«BT» 或 «BT»email_verified«BT»），并根据后台**「允许新用户注册」开关**状态分流：
+   - **当「允许新用户注册」开启时（默认）**：跳转至「账号绑定 / 注册引导页」，同时提供两个选项：
      - **绑定已有本地账号**：用户输入原有本地邮箱/用户名与本地密码，后端校验密码与账号状态通过后，写入 «BT»user_oauth_identities«BT» 关联、销毁临时凭证并签发本地会话（若 OIDC 邮箱已验证且命中本地已有邮箱，可默认选中「绑定已有账号」页签）。
      - **注册新本地账号**：自动预填 OIDC 返回的 «BT»name«BT» 与 «BT»email«BT»（可选允许设置本地备用密码）；若邮箱已被占用必须返回 «BT»409«BT» 并引导切换至「绑定已有本地账号」；新注册用户固定为普通角色（严禁提权为管理员），创建后写入 «BT»user_oauth_identities«BT»、销毁临时凭证并签发本地会话。
+   - **当「允许新用户注册」关闭时**：
+     - 新用户登录后**直接引导至「绑定已有本地账号」页面，不能注册新账号**（前端隐藏/禁用「注册新本地账号」页签与按钮，并提示若无本地账号请联系管理员开通）。
+     - **后端强制校验防绕过**：注册新账号接口必须读取后台开关状态，若已关闭则直接拒绝创建新账号（返回 HTTP «BT»403 Forbidden«BT»，如 «BT»{ "error": "registration_disabled" }«BT»），绝不允许通过直接调用接口绕过前端创建新账号。
+     - 用户仅可通过输入已有本地账号和密码完成身份校验后写入 «BT»user_oauth_identities«BT» 绑定并登录。
 3. **后台解绑与用户管理**：
    - 在业务系统后台「用户管理」列表/详情中展示每个用户已绑定的 OIDC 账号（来源、«BT»provider_sub«BT»、邮箱、绑定时间），并提供**「解除绑定」**接口（如 «BT»DELETE /api/admin/users/:id/oauth-identities/:linkId«BT»）与操作按钮。
-   - **防锁死校验**：解绑前后端必须检查该用户是否仍保留至少 1 种其他登录方式（本地密码、其他第三方绑定、Passkey 或邮箱验证码等）；若这是唯一登录入口则拒绝解绑（返回 «BT»400«BT» 提示先设置本地密码）。解绑后该用户再次通过 OIDC 登录将重新提示绑定或注册。
+   - **防锁死校验**：解绑前后端必须检查该用户是否仍保留至少 1 种其他登录方式（本地密码、其他第三方绑定、Passkey 或邮箱验证码等）；若这是唯一登录入口则拒绝解绑（返回 «BT»400«BT» 提示先设置本地密码）。解绑后该用户再次通过 OIDC 登录将按当前「允许新用户注册」开关状态重新引导绑定（开关关闭时仅可绑定已有本地账号，不能注册新账号）。
 
 ## 4. 安全与实现硬性要求
 1. **PKCE S256 + CSRF 防护**：每次 «BT»/login«BT» 生成高熵随机 «BT»state«BT»、«BT»nonce«BT»、«BT»code_verifier«BT»，将三者存入 «BT»HttpOnly; SameSite=Lax«BT» Cookie 或服务端 Session（5 分钟 TTL），«BT»/callback«BT» 校验通过后立即消费销毁。
@@ -821,10 +826,12 @@ Expose **only these 4 parameters** in Admin Settings and «BT».env.example«BT�
 
 %s
 
-## 3. First-Time OIDC Users: Bind Existing Local Account / Register New Account & Admin Unlink
-- Create «BT»user_oauth_identities(id, user_id, provider, provider_sub, email, linked_at)«BT» with a unique index on «BT»(provider, provider_sub)«BT».
-- First-time OIDC login stores verified OIDC profile in a single-use server-side pending cache (10m TTL) and prompts the user to either **Bind Existing Local Account** (with local password check) or **Register New Account** (409 on duplicate email, standard non-admin role).
-- In Admin User Management, display bound OIDC identities and provide an **Unlink** action with a lockout safeguard refusing to remove the user's sole remaining login method.
+## 3. First-Time OIDC Users: Registration Toggle (Default ON), Bind Existing Local Account / Register New Account & Admin Unlink
+- Create «BT»user_oauth_identities(id, user_id, provider, provider_sub, email, linked_at)«BT» with a unique index on «BT»(provider, provider_sub)«BT», and add an **"Allow New User Registration"** switch in the app's admin OAuth settings (**default ON**, e.g. «BT»allowNewUserRegistration: true«BT»).
+- First-time OIDC login stores the verified OIDC profile in a single-use server-side pending cache (10m TTL) and branches based on the admin **"Allow New User Registration"** switch:
+  - **When ON (default)**: Prompt the user to either **Bind Existing Local Account** (with local password check) or **Register New Account** (409 on duplicate email, standard non-admin role).
+  - **When OFF**: **Guide first-time OIDC users directly to "Bind Existing Local Account" and disallow registering a new account** (hide/disable the registration option in the UI, instruct users without a local account to contact an administrator, and enforce HTTP «BT»403 Forbidden«BT» with e.g. «BT»registration_disabled«BT» on the backend registration endpoint so it cannot be bypassed).
+- In Admin User Management, display bound OIDC identities and provide an **Unlink** action with a lockout safeguard refusing to remove the user's sole remaining login method (after unlinking, next OIDC login follows the current registration switch).
 - **Single Logout (SLO) & «BT»prompt=login«BT» (Required to Prevent Silent Auto-Relogin)**:
   - In «BT»/logout«BT», clear the local session/cookies first and redirect to «BT»${end_session_endpoint}?post_logout_redirect_uri=${encodeURIComponent(appReturnUrl)}«BT» (same origin as a registered «BT»redirect_uri«BT») so the IdP browser session is also terminated.
   - Support forwarding «BT»prompt=login«BT» (or «BT»max_age=0«BT») on «BT»/login«BT» (e.g., for "Switch Account" or local-only sign-out) to force fresh re-authentication without silent SSO auto-login.

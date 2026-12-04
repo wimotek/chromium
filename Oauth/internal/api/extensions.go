@@ -792,9 +792,9 @@ func (s *appServer) handleSocialCallback(w http.ResponseWriter, r *http.Request)
 		}
 		tok := "wm_sess_" + randomHex(18)
 		s.persistSessionLocked(tok, sessUser)
+		s.setSessionCookie(w, r, tok)
 		s.mu.Unlock()
 
-		s.setSessionCookie(w, r, tok)
 		http.Redirect(w, r, target, http.StatusFound)
 		return
 	}

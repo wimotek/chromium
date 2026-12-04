@@ -179,6 +179,7 @@ const DEFAULT_AUTH_POLICY: AuthPolicyConfig = {
   lockoutThreshold: 3,
   captchaProvider: 'turnstile',
   captchaSiteKey: '',
+  sessionTtlHours: 168,
 };
 
 export default function App() {
@@ -795,7 +796,14 @@ export default function App() {
     }
   }
 
-  async function handleCreateApp(payload: { name: string; description: string; redirectUris: string }) {
+  async function handleCreateApp(payload: {
+    name: string;
+    description: string;
+    redirectUris: string;
+    redirectUriRemarks?: Record<string, string>;
+    sessionTtlHours?: number | null;
+    requirePkce?: boolean;
+  }) {
     const res = await authFetch('/api/applications', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -817,7 +825,18 @@ export default function App() {
     }
   }
 
-  async function handleUpdateApp(id: string, payload: { name: string; description: string; redirectUris: string }) {
+  async function handleUpdateApp(
+    id: string,
+    payload: {
+      name: string;
+      description: string;
+      redirectUris: string;
+      redirectUriRemarks?: Record<string, string>;
+      sessionTtlHours?: number | null;
+      requirePkce?: boolean;
+      scopes?: string[];
+    }
+  ) {
     const res = await authFetch(`/api/applications/${encodeURIComponent(id)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -1857,6 +1876,7 @@ export default function App() {
                       <ApplicationsView
                         locale={locale}
                         applications={applications}
+                        globalSessionTtlHours={authPolicy.sessionTtlHours}
                         currentUser={user}
                         quota={appQuota}
                         isSuperAdmin={isSuperAdmin}

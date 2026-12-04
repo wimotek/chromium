@@ -67,16 +67,19 @@ type PlatformUserRecord struct {
 }
 
 type OAuthApplicationRecord struct {
-	ID               string
-	Name             string
-	Description      string
-	ClientID         string
-	EncryptedSecret  string
-	RedirectUrisJSON string
-	ScopesJSON       string
-	LoginThemeJSON   string
-	OwnerID          string
-	CreatedAt        int64
+	ID                     string
+	Name                   string
+	Description            string
+	ClientID               string
+	EncryptedSecret        string
+	RedirectUrisJSON       string
+	RedirectUriRemarksJSON string
+	SessionTtlHours        *int
+	RequirePkce            bool
+	ScopesJSON             string
+	LoginThemeJSON         string
+	OwnerID                string
+	CreatedAt              int64
 }
 
 type SocialConnectorRecord struct {
@@ -222,6 +225,9 @@ func (r *SQLRepository) Migrate(ctx context.Context) error {
 			client_id VARCHAR(128) NOT NULL UNIQUE,
 			encrypted_secret TEXT NOT NULL,
 			redirect_uris TEXT NOT NULL,
+			redirect_uri_remarks_json TEXT,
+			session_ttl_hours INT NULL,
+			require_pkce TINYINT(1) NOT NULL DEFAULT 1,
 			scopes_json TEXT,
 			login_theme_json TEXT,
 			owner_id VARCHAR(64) NOT NULL DEFAULT '',
@@ -274,6 +280,9 @@ func (r *SQLRepository) Migrate(ctx context.Context) error {
 		`ALTER TABLE users ADD COLUMN last_login_at BIGINT NOT NULL DEFAULT 0`,
 		`ALTER TABLE user_identities ADD COLUMN provider_label VARCHAR(128) NOT NULL DEFAULT ''`,
 		`ALTER TABLE oauth_applications ADD COLUMN description TEXT`,
+		`ALTER TABLE oauth_applications ADD COLUMN redirect_uri_remarks_json TEXT`,
+		`ALTER TABLE oauth_applications ADD COLUMN session_ttl_hours INT NULL`,
+		`ALTER TABLE oauth_applications ADD COLUMN require_pkce TINYINT(1) NOT NULL DEFAULT 1`,
 		`ALTER TABLE oauth_applications ADD COLUMN scopes_json TEXT`,
 		`ALTER TABLE oauth_applications ADD COLUMN login_theme_json TEXT`,
 		`ALTER TABLE oauth_applications ADD COLUMN owner_id VARCHAR(64) NOT NULL DEFAULT ''`,
@@ -354,7 +363,7 @@ func (r *SQLRepository) SetSetting(ctx context.Context, key, val string) error {
 func (r *SQLRepository) ListApplications(ctx context.Context) ([]OAuthApplicationRecord, error) {
 	rows, err := r.db.QueryContext(ctx, `
 		SELECT id, name, COALESCE(description, ''), client_id, encrypted_secret,
-		       redirect_uris, COALESCE(scopes_json, ''), COALESCE(login_theme_json, ''), COALESCE(owner_id, ''), created_at
+		       redirect_uris, COALESCE(redirect_uri_remarks_json, ''), session_ttl_hours, COALESCE(require_pkce, 1), COALESCE(scopes_json, ''), COALESCE(login_theme_json, ''), COALESCE(owner_id, ''), created_at
 		FROM oauth_applications
 		ORDER BY created_at DESC
 	`)
@@ -366,49 +375,70 @@ func (r *SQLRepository) ListApplications(ctx context.Context) ([]OAuthApplicatio
 	out := make([]OAuthApplicationRecord, 0)
 	for rows.Next() {
 		var rec OAuthApplicationRecord
+		var sessionTTL sql.NullInt64
+		var requirePkceInt int
 		if err := rows.Scan(
 			&rec.ID, &rec.Name, &rec.Description, &rec.ClientID, &rec.EncryptedSecret,
-			&rec.RedirectUrisJSON, &rec.ScopesJSON, &rec.LoginThemeJSON, &rec.OwnerID, &rec.CreatedAt,
+			&rec.RedirectUrisJSON, &rec.RedirectUriRemarksJSON, &sessionTTL, &requirePkceInt, &rec.ScopesJSON, &rec.LoginThemeJSON, &rec.OwnerID, &rec.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
+		if sessionTTL.Valid && sessionTTL.Int64 > 0 {
+			v := int(sessionTTL.Int64)
+			rec.SessionTtlHours = &v
+		}
+		rec.RequirePkce = requirePkceInt != 0
 		out = append(out, rec)
 	}
 	return out, rows.Err()
 }
 
 func (r *SQLRepository) UpsertApplication(ctx context.Context, rec OAuthApplicationRecord) error {
+	var sessionTTL any
+	if rec.SessionTtlHours != nil {
+		sessionTTL = *rec.SessionTtlHours
+	}
+	requirePkceInt := 0
+	if rec.RequirePkce {
+		requirePkceInt = 1
+	}
 	if r.driver == "mysql" {
 		_, err := r.db.ExecContext(ctx, `
 			INSERT INTO oauth_applications
-			(id, name, description, client_id, encrypted_secret, redirect_uris, scopes_json, login_theme_json, owner_id, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			(id, name, description, client_id, encrypted_secret, redirect_uris, redirect_uri_remarks_json, session_ttl_hours, require_pkce, scopes_json, login_theme_json, owner_id, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON DUPLICATE KEY UPDATE
 				name = VALUES(name),
 				description = VALUES(description),
 				client_id = VALUES(client_id),
 				encrypted_secret = VALUES(encrypted_secret),
 				redirect_uris = VALUES(redirect_uris),
+				redirect_uri_remarks_json = VALUES(redirect_uri_remarks_json),
+				session_ttl_hours = VALUES(session_ttl_hours),
+				require_pkce = VALUES(require_pkce),
 				scopes_json = VALUES(scopes_json),
 				login_theme_json = VALUES(login_theme_json),
 				owner_id = VALUES(owner_id)
-		`, rec.ID, rec.Name, rec.Description, rec.ClientID, rec.EncryptedSecret, rec.RedirectUrisJSON, rec.ScopesJSON, rec.LoginThemeJSON, rec.OwnerID, rec.CreatedAt)
+		`, rec.ID, rec.Name, rec.Description, rec.ClientID, rec.EncryptedSecret, rec.RedirectUrisJSON, rec.RedirectUriRemarksJSON, sessionTTL, requirePkceInt, rec.ScopesJSON, rec.LoginThemeJSON, rec.OwnerID, rec.CreatedAt)
 		return err
 	}
 	_, err := r.db.ExecContext(ctx, `
 		INSERT INTO oauth_applications
-		(id, name, description, client_id, encrypted_secret, redirect_uris, scopes_json, login_theme_json, owner_id, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		(id, name, description, client_id, encrypted_secret, redirect_uris, redirect_uri_remarks_json, session_ttl_hours, require_pkce, scopes_json, login_theme_json, owner_id, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			description = excluded.description,
 			client_id = excluded.client_id,
 			encrypted_secret = excluded.encrypted_secret,
 			redirect_uris = excluded.redirect_uris,
+			redirect_uri_remarks_json = excluded.redirect_uri_remarks_json,
+			session_ttl_hours = excluded.session_ttl_hours,
+			require_pkce = excluded.require_pkce,
 			scopes_json = excluded.scopes_json,
 			login_theme_json = excluded.login_theme_json,
 			owner_id = excluded.owner_id
-	`, rec.ID, rec.Name, rec.Description, rec.ClientID, rec.EncryptedSecret, rec.RedirectUrisJSON, rec.ScopesJSON, rec.LoginThemeJSON, rec.OwnerID, rec.CreatedAt)
+	`, rec.ID, rec.Name, rec.Description, rec.ClientID, rec.EncryptedSecret, rec.RedirectUrisJSON, rec.RedirectUriRemarksJSON, sessionTTL, requirePkceInt, rec.ScopesJSON, rec.LoginThemeJSON, rec.OwnerID, rec.CreatedAt)
 	return err
 }
 

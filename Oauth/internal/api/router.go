@@ -18,6 +18,7 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -53,14 +54,16 @@ type apiConfigPayload struct {
 }
 
 type authUser struct {
-	Sub      string          `json:"sub"`
-	Email    string          `json:"email"`
-	Name     string          `json:"name"`
-	Role     string          `json:"role"`
-	Provider string          `json:"provider"`
-	TierID   string          `json:"tierId,omitempty"`
-	TierName string          `json:"tierName,omitempty"`
-	Quota    *appQuotaStatus `json:"quota,omitempty"`
+	Sub       string          `json:"sub"`
+	Email     string          `json:"email"`
+	Name      string          `json:"name"`
+	Role      string          `json:"role"`
+	Provider  string          `json:"provider"`
+	TierID    string          `json:"tierId,omitempty"`
+	TierName  string          `json:"tierName,omitempty"`
+	Quota     *appQuotaStatus `json:"quota,omitempty"`
+	AuthTime  int64           `json:"authTime,omitempty"`
+	ExpiresAt int64           `json:"expiresAt,omitempty"`
 }
 
 type authPolicyConfig struct {
@@ -74,6 +77,7 @@ type authPolicyConfig struct {
 	LockoutThreshold         int    `json:"lockoutThreshold"`
 	CaptchaProvider          string `json:"captchaProvider"`
 	CaptchaSiteKey           string `json:"captchaSiteKey"`
+	SessionTtlHours          int    `json:"sessionTtlHours"`
 }
 
 type loginThemeConfig struct {
@@ -104,6 +108,9 @@ type oauthApplication struct {
 	ClientID            string            `json:"clientId"`
 	ClientSecret        string            `json:"clientSecret"`
 	RedirectUris        []string          `json:"redirectUris"`
+	RedirectUriRemarks  map[string]string `json:"redirectUriRemarks,omitempty"`
+	SessionTtlHours     *int              `json:"sessionTtlHours"`
+	RequirePkce         bool              `json:"requirePkce"`
 	Scopes              []string          `json:"scopes"`
 	OwnerID             string            `json:"ownerId,omitempty"`
 	OwnerEmail          string            `json:"ownerEmail,omitempty"`
@@ -305,6 +312,7 @@ func NewRouter(cfgMgr *config.Manager, keys *crypto.KeyManager, certSources ...s
 			LockoutThreshold:         5,
 			CaptchaProvider:          "none",
 			CaptchaSiteKey:           "",
+			SessionTtlHours:          defaultGlobalSessionTtlHours,
 		},
 		backupCfg:       defaultBackupSettings(),
 		platformTiers:   defaultPlatformTiers(),
@@ -982,7 +990,7 @@ func (s *appServer) issueSessionForUserLocked(r *http.Request, matched identityU
 		Provider: providerLabel,
 	}
 	sessionTok := "wm_sess_" + randomHex(18)
-	s.persistSessionLocked(sessionTok, u)
+	s.persistSessionForClientLocked(sessionTok, u, clientID)
 
 	elapsed := time.Since(started).Milliseconds()
 	if elapsed < 1 {
@@ -1175,6 +1183,39 @@ func (s *appServer) issueAuthorizationCodeRedirectLocked(
 	http.Redirect(w, r, target.String(), http.StatusFound)
 }
 
+func validateAuthorizePKCE(requirePkce bool, challenge, method string) (string, string, bool) {
+	c := strings.TrimSpace(challenge)
+	m := strings.TrimSpace(method)
+	if requirePkce {
+		if m != "S256" || c == "" {
+			return "", "PKCE S256 code_challenge is required", false
+		}
+		return c, "", true
+	}
+	if c == "" && m == "" {
+		return "", "", true
+	}
+	if m != "S256" || c == "" {
+		return "", "Only PKCE S256 is supported when code_challenge is provided", false
+	}
+	return c, "", true
+}
+
+func validateTokenPKCE(requirePkce bool, expectedChallenge, verifier string) (string, bool) {
+	c := strings.TrimSpace(expectedChallenge)
+	v := strings.TrimSpace(verifier)
+	if requirePkce || c != "" {
+		if !oidc.VerifyPKCES256(v, c) {
+			return "PKCE S256 verification failed", false
+		}
+		return "", true
+	}
+	if v != "" {
+		return "Unexpected code_verifier for authorization code without PKCE challenge", false
+	}
+	return "", true
+}
+
 func (s *appServer) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, private")
 	w.Header().Set("Pragma", "no-cache")
@@ -1215,19 +1256,22 @@ func (s *appServer) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "access_denied", "error_description": "This OAuth application is currently disabled by an administrator"})
 		return
 	}
-	if method != "S256" || challenge == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_request", "error_description": "PKCE S256 code_challenge is required"})
+	validatedChallenge, pkceErrDesc, pkceOK := validateAuthorizePKCE(matchedApp.RequirePkce, challenge, method)
+	if !pkceOK {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_request", "error_description": pkceErrDesc})
 		return
 	}
+	challenge = validatedChallenge
 
 	u, authed, clearCookie := s.resolveActiveBrowserSessionLocked(r)
 	if clearCookie {
 		s.clearSessionCookie(w, r)
 	}
 
-	forceLogin := prompt == "login" || maxAge == "0"
+	sessionFresh := authed && s.isSessionFreshForAppLocked(u.AuthTime, matchedApp, maxAge)
+	forceLogin := prompt == "login" || maxAge == "0" || (authed && !sessionFresh)
 	if !authed || forceLogin {
-		if !authed && prompt == "none" {
+		if (!authed || !sessionFresh) && prompt == "none" {
 			target, _ := url.Parse(redirectURI)
 			params := target.Query()
 			params.Set("error", "login_required")
@@ -1331,6 +1375,10 @@ func (s *appServer) handleAuthorizeResume(w http.ResponseWriter, r *http.Request
 		http.Redirect(w, r, "/?auth_error="+url.QueryEscape("OAuth application is unavailable, disabled, or redirect URI is no longer permitted."), http.StatusFound)
 		return
 	}
+	if matchedApp.RequirePkce && strings.TrimSpace(pending.CodeChallenge) == "" {
+		http.Redirect(w, r, "/?auth_error="+url.QueryEscape("PKCE S256 is required for this application. Please sign in again."), http.StatusFound)
+		return
+	}
 
 	s.issueAuthorizationCodeRedirectLocked(w, r, matchedApp.ClientID, pending.RedirectURI, pending.CodeChallenge, pending.Nonce, pending.Scope, pending.State, u)
 }
@@ -1397,12 +1445,19 @@ func (s *appServer) handleToken(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_grant"})
 			return
 		}
+		if !rec.ExpiresAt.IsZero() && now.After(rec.ExpiresAt) {
+			delete(s.refreshToks, body.RefreshToken)
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_grant", "error_description": "Refresh token expired"})
+			return
+		}
 		if body.ClientID != "" && body.ClientID != rec.ClientID {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid_client"})
 			return
 		}
+		var rtApp *oauthApplication
 		for i := range s.apps {
 			if s.apps[i].ClientID == rec.ClientID {
+				rtApp = &s.apps[i]
 				if s.apps[i].ClientSecret != "" && body.ClientSecret != "" &&
 					subtle.ConstantTimeCompare([]byte(s.apps[i].ClientSecret), []byte(body.ClientSecret)) != 1 {
 					writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid_client"})
@@ -1422,6 +1477,8 @@ func (s *appServer) handleToken(w http.ResponseWriter, r *http.Request) {
 		}
 		delete(s.refreshToks, body.RefreshToken)
 		nextRT := "wm_rt_" + randomHex(14)
+		ttlHours := s.effectiveAppSessionTtlHoursLocked(rtApp)
+		rec.ExpiresAt = now.Add(time.Duration(ttlHours) * time.Hour)
 		s.refreshToks[nextRT] = rec
 		at, _ := s.signJWT(jwt.MapClaims{"iss": issuer, "sub": rec.Sub, "aud": rec.ClientID, "scope": rec.Scope, "email": rec.Email, "name": rec.Name, "role": defaultStr(rec.Role, "member"), "provider": rec.Provider, "iat": now.Unix(), "exp": now.Add(time.Hour).Unix()})
 		idt, _ := s.signJWT(jwt.MapClaims{"iss": issuer, "sub": rec.Sub, "aud": rec.ClientID, "email": rec.Email, "email_verified": rec.EmailVerified, "name": rec.Name, "role": defaultStr(rec.Role, "member"), "provider": rec.Provider, "iat": now.Unix(), "exp": now.Add(time.Hour).Unix()})
@@ -1507,8 +1564,12 @@ func (s *appServer) handleToken(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_grant", "error_description": "Authorization code expired"})
 		return
 	}
-	if rec.ClientID != body.ClientID || rec.RedirectURI != body.RedirectURI || !oidc.VerifyPKCES256(body.CodeVerifier, rec.CodeChallenge) {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_grant", "error_description": "PKCE S256 or client verification failed"})
+	if rec.ClientID != body.ClientID || rec.RedirectURI != body.RedirectURI {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_grant", "error_description": "client_id or redirect_uri mismatch"})
+		return
+	}
+	if pkceErrDesc, pkceOK := validateTokenPKCE(matchedApp.RequirePkce, rec.CodeChallenge, body.CodeVerifier); !pkceOK {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_grant", "error_description": pkceErrDesc})
 		return
 	}
 	if !isUserActiveLocked(rec.Sub) {
@@ -1523,7 +1584,9 @@ func (s *appServer) handleToken(w http.ResponseWriter, r *http.Request) {
 	}
 	idt, _ := s.signJWT(idClaims)
 	rt := "wm_rt_" + randomHex(14)
-	s.refreshToks[rt] = rec
+	rtRec := rec
+	rtRec.ExpiresAt = now.Add(time.Duration(s.effectiveAppSessionTtlHoursLocked(matchedApp)) * time.Hour)
+	s.refreshToks[rt] = rtRec
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"token_type":    "Bearer",
@@ -2617,33 +2680,192 @@ func (s *appServer) handleListApps(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+const (
+	defaultGlobalSessionTtlHours = 168
+	minSessionTtlHours           = 1
+	maxSessionTtlHours           = 2160
+)
+
+func sanitizeGlobalSessionTtlHours(raw int) int {
+	if raw <= 0 {
+		return defaultGlobalSessionTtlHours
+	}
+	if raw < minSessionTtlHours {
+		return minSessionTtlHours
+	}
+	if raw > maxSessionTtlHours {
+		return maxSessionTtlHours
+	}
+	return raw
+}
+
+func sanitizeAppSessionTtlHours(raw *int) *int {
+	if raw == nil || *raw <= 0 {
+		return nil
+	}
+	v := *raw
+	if v < minSessionTtlHours {
+		v = minSessionTtlHours
+	}
+	if v > maxSessionTtlHours {
+		v = maxSessionTtlHours
+	}
+	return &v
+}
+
+func (s *appServer) globalSessionTtlHoursLocked() int {
+	return sanitizeGlobalSessionTtlHours(s.policy.SessionTtlHours)
+}
+
+func (s *appServer) effectiveAppSessionTtlHoursLocked(app *oauthApplication) int {
+	if app != nil {
+		if override := sanitizeAppSessionTtlHours(app.SessionTtlHours); override != nil {
+			return *override
+		}
+	}
+	return s.globalSessionTtlHoursLocked()
+}
+
+func (s *appServer) browserCookieSessionTtlHoursLocked(clientID string) int {
+	globalHours := s.globalSessionTtlHoursLocked()
+	if clientID == "" {
+		return globalHours
+	}
+	for i := range s.apps {
+		if s.apps[i].ClientID == clientID {
+			if override := sanitizeAppSessionTtlHours(s.apps[i].SessionTtlHours); override != nil && *override > globalHours {
+				return *override
+			}
+			break
+		}
+	}
+	return globalHours
+}
+
+func (s *appServer) sessionCookieMaxAgeSecLocked(tok string) int {
+	if u, ok := s.sessions[tok]; ok && u.ExpiresAt > 0 {
+		remaining := int(u.ExpiresAt - time.Now().UTC().Unix())
+		if remaining < 60 {
+			return 60
+		}
+		return remaining
+	}
+	return s.globalSessionTtlHoursLocked() * 3600
+}
+
+func (s *appServer) isSessionFreshForAppLocked(authTimeUnix int64, app *oauthApplication, maxAgeRaw string) bool {
+	if authTimeUnix <= 0 {
+		// Legacy sessions created prior to AuthTime tracking remain valid until ExpiresAt unless OIDC max_age is specified.
+		if strings.TrimSpace(maxAgeRaw) == "" {
+			return true
+		}
+		return false
+	}
+	effectiveSec := int64(s.effectiveAppSessionTtlHoursLocked(app)) * 3600
+	if trimmed := strings.TrimSpace(maxAgeRaw); trimmed != "" {
+		if parsed, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+			if parsed <= 0 {
+				return false
+			}
+			if parsed < effectiveSec {
+				effectiveSec = parsed
+			}
+		}
+	}
+	ageSec := time.Now().UTC().Unix() - authTimeUnix
+	return ageSec <= effectiveSec
+}
+
+func sanitizeRedirectUriRemarkValue(raw string) string {
+	fields := strings.Fields(raw)
+	if len(fields) == 0 {
+		return ""
+	}
+	return truncateRunes(strings.Join(fields, " "), 120)
+}
+
+func sanitizeRedirectUriRemarks(uris []string, raw map[string]string) map[string]string {
+	if len(uris) == 0 || len(raw) == 0 {
+		return nil
+	}
+	normalized := make(map[string]string, len(raw))
+	for k, v := range raw {
+		tk := strings.TrimSpace(k)
+		tv := sanitizeRedirectUriRemarkValue(v)
+		if tk != "" && tv != "" {
+			normalized[tk] = tv
+		}
+	}
+	out := make(map[string]string)
+	for _, uri := range uris {
+		if remark, ok := normalized[uri]; ok && remark != "" {
+			out[uri] = remark
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func parseRedirectUrisPayload(raw json.RawMessage) ([]string, string) {
+	var candidates []string
+	var asStr string
+	if err := json.Unmarshal(raw, &asStr); err == nil {
+		for _, line := range strings.Split(asStr, "\n") {
+			if trimmed := strings.TrimSpace(line); trimmed != "" {
+				candidates = append(candidates, trimmed)
+			}
+		}
+	} else {
+		var asSlice []string
+		if err2 := json.Unmarshal(raw, &asSlice); err2 == nil {
+			for _, item := range asSlice {
+				if trimmed := strings.TrimSpace(item); trimmed != "" {
+					candidates = append(candidates, trimmed)
+				}
+			}
+		}
+	}
+	seen := make(map[string]bool, len(candidates))
+	var uris []string
+	for _, candidate := range candidates {
+		if seen[candidate] {
+			continue
+		}
+		if u, err := url.Parse(candidate); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return nil, candidate
+		}
+		seen[candidate] = true
+		uris = append(uris, candidate)
+	}
+	return uris, ""
+}
+
 func (s *appServer) handleCreateApp(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Name         string `json:"name"`
-		Description  string `json:"description"`
-		RedirectUris string `json:"redirectUris"`
+		Name               string            `json:"name"`
+		Description        string            `json:"description"`
+		RedirectUris       json.RawMessage   `json:"redirectUris"`
+		RedirectUriRemarks map[string]string `json:"redirectUriRemarks"`
+		SessionTtlHours    *int              `json:"sessionTtlHours"`
+		RequirePkce        *bool             `json:"requirePkce"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	if strings.TrimSpace(body.Name) == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_name", "message": "Application name is required"})
 		return
 	}
-	var uris []string
-	for _, line := range strings.Split(body.RedirectUris, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			continue
-		}
-		if u, err := url.Parse(trimmed); err != nil || (u.Scheme != "http" && u.Scheme != "https") {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_uri", "message": "Invalid redirect URI: " + trimmed})
-			return
-		}
-		uris = append(uris, trimmed)
+	uris, badURI := parseRedirectUrisPayload(body.RedirectUris)
+	if badURI != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_uri", "message": "Invalid redirect URI: " + badURI})
+		return
 	}
 	if len(uris) == 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_uris", "message": "At least one http(s) redirect URI is required"})
 		return
 	}
+	remarks := sanitizeRedirectUriRemarks(uris, body.RedirectUriRemarks)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2658,18 +2880,26 @@ func (s *appServer) handleCreateApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	requirePkce := true
+	if body.RequirePkce != nil {
+		requirePkce = *body.RequirePkce
+	}
+
 	appTheme := defaultLoginTheme(strings.TrimSpace(body.Name))
 	created := oauthApplication{
-		ID:           "app_" + randomHex(4),
-		Name:         strings.TrimSpace(body.Name),
-		Description:  strings.TrimSpace(body.Description),
-		ClientID:     "wimotek_" + randomHex(6),
-		ClientSecret: "wms_" + randomHex(14),
-		RedirectUris: uris,
-		Scopes:       []string{"openid", "profile", "email", "offline_access"},
-		OwnerID:      actor.Sub,
-		CreatedAt:    time.Now().UTC().Format(time.RFC3339),
-		LoginTheme:   &appTheme,
+		ID:                 "app_" + randomHex(4),
+		Name:               strings.TrimSpace(body.Name),
+		Description:        strings.TrimSpace(body.Description),
+		ClientID:           "wimotek_" + randomHex(6),
+		ClientSecret:       "wms_" + randomHex(14),
+		RedirectUris:       uris,
+		RedirectUriRemarks: remarks,
+		SessionTtlHours:    sanitizeAppSessionTtlHours(body.SessionTtlHours),
+		RequirePkce:        requirePkce,
+		Scopes:             []string{"openid", "profile", "email", "offline_access"},
+		OwnerID:            actor.Sub,
+		CreatedAt:          time.Now().UTC().Format(time.RFC3339),
+		LoginTheme:         &appTheme,
 	}
 	s.apps = append([]oauthApplication{created}, s.apps...)
 	s.persistAppLocked(created)
@@ -2683,31 +2913,39 @@ func (s *appServer) handleCreateApp(w http.ResponseWriter, r *http.Request) {
 func (s *appServer) handleUpdateApp(w http.ResponseWriter, r *http.Request) {
 	key := strings.TrimSpace(r.PathValue("id"))
 	var body struct {
-		Name                string   `json:"name"`
-		Description         string   `json:"description"`
-		RedirectUris        string   `json:"redirectUris"`
-		Scopes              []string `json:"scopes"`
-		CleanCardAuthorized *bool    `json:"cleanCardAuthorized"`
+		Name                string            `json:"name"`
+		Description         string            `json:"description"`
+		RedirectUris        json.RawMessage   `json:"redirectUris"`
+		RedirectUriRemarks  map[string]string `json:"redirectUriRemarks"`
+		HasRemarks          bool              `json:"-"`
+		SessionTtlHours     *int              `json:"sessionTtlHours"`
+		HasSessionTtl       bool              `json:"-"`
+		RequirePkce         *bool             `json:"requirePkce"`
+		Scopes              []string          `json:"scopes"`
+		CleanCardAuthorized *bool             `json:"cleanCardAuthorized"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	rawBody, err := io.ReadAll(r.Body)
+	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json", "message": "Invalid JSON payload"})
 		return
+	}
+	if err := json.Unmarshal(rawBody, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json", "message": "Invalid JSON payload"})
+		return
+	}
+	var rawMap map[string]json.RawMessage
+	if json.Unmarshal(rawBody, &rawMap) == nil {
+		_, body.HasRemarks = rawMap["redirectUriRemarks"]
+		_, body.HasSessionTtl = rawMap["sessionTtlHours"]
 	}
 	if strings.TrimSpace(body.Name) == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_name", "message": "Application name is required"})
 		return
 	}
-	var uris []string
-	for _, line := range strings.Split(body.RedirectUris, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			continue
-		}
-		if u, err := url.Parse(trimmed); err != nil || (u.Scheme != "http" && u.Scheme != "https") {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_uri", "message": "Invalid redirect URI: " + trimmed})
-			return
-		}
-		uris = append(uris, trimmed)
+	uris, badURI := parseRedirectUrisPayload(body.RedirectUris)
+	if badURI != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_uri", "message": "Invalid redirect URI: " + badURI})
+		return
 	}
 	if len(uris) == 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_uris", "message": "At least one http(s) redirect URI is required"})
@@ -2729,6 +2967,17 @@ func (s *appServer) handleUpdateApp(w http.ResponseWriter, r *http.Request) {
 			s.apps[i].Name = strings.TrimSpace(body.Name)
 			s.apps[i].Description = strings.TrimSpace(body.Description)
 			s.apps[i].RedirectUris = uris
+			if body.HasRemarks {
+				s.apps[i].RedirectUriRemarks = sanitizeRedirectUriRemarks(uris, body.RedirectUriRemarks)
+			} else {
+				s.apps[i].RedirectUriRemarks = sanitizeRedirectUriRemarks(uris, s.apps[i].RedirectUriRemarks)
+			}
+			if body.HasSessionTtl {
+				s.apps[i].SessionTtlHours = sanitizeAppSessionTtlHours(body.SessionTtlHours)
+			}
+			if body.RequirePkce != nil {
+				s.apps[i].RequirePkce = *body.RequirePkce
+			}
 			if len(body.Scopes) > 0 {
 				s.apps[i].Scopes = body.Scopes
 			}
@@ -3494,8 +3743,10 @@ func (s *appServer) handleDeleteWebhook(w http.ResponseWriter, r *http.Request) 
 
 func (s *appServer) handleGetPolicy(w http.ResponseWriter, _ *http.Request) {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	writeJSON(w, http.StatusOK, map[string]any{"policy": s.policy})
+	policy := s.policy
+	policy.SessionTtlHours = s.globalSessionTtlHoursLocked()
+	s.mu.RUnlock()
+	writeJSON(w, http.StatusOK, map[string]any{"policy": policy})
 }
 
 func (s *appServer) handleUpdatePolicy(w http.ResponseWriter, r *http.Request) {
@@ -3505,6 +3756,11 @@ func (s *appServer) handleUpdatePolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
+	if next.SessionTtlHours <= 0 {
+		next.SessionTtlHours = s.globalSessionTtlHoursLocked()
+	} else {
+		next.SessionTtlHours = sanitizeGlobalSessionTtlHours(next.SessionTtlHours)
+	}
 	s.policy = next
 	s.persistPolicyLocked()
 	s.mu.Unlock()

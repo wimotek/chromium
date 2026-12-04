@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -188,6 +189,7 @@ func (s *appServer) loadStateFromDBLocked(ctx context.Context) {
 	if rawPolicy, ok, err := s.repo.GetSetting(ctx, "auth_policy"); err == nil && ok && rawPolicy != "" {
 		var p authPolicyConfig
 		if json.Unmarshal([]byte(rawPolicy), &p) == nil {
+			p.SessionTtlHours = sanitizeGlobalSessionTtlHours(p.SessionTtlHours)
 			s.policy = p
 		}
 	}
@@ -205,6 +207,11 @@ func (s *appServer) loadStateFromDBLocked(ctx context.Context) {
 			if uris == nil {
 				uris = []string{}
 			}
+			var rawRemarks map[string]string
+			if rec.RedirectUriRemarksJSON != "" {
+				_ = json.Unmarshal([]byte(rec.RedirectUriRemarksJSON), &rawRemarks)
+			}
+			remarks := sanitizeRedirectUriRemarks(uris, rawRemarks)
 			var scopes []string
 			if rec.ScopesJSON != "" {
 				_ = json.Unmarshal([]byte(rec.ScopesJSON), &scopes)
@@ -225,16 +232,19 @@ func (s *appServer) loadStateFromDBLocked(ctx context.Context) {
 				themePtr = &t
 			}
 			apps = append(apps, oauthApplication{
-				ID:           rec.ID,
-				Name:         rec.Name,
-				Description:  rec.Description,
-				ClientID:     rec.ClientID,
-				ClientSecret: plainSecret,
-				RedirectUris: uris,
-				Scopes:       scopes,
-				OwnerID:      rec.OwnerID,
-				CreatedAt:    formatUnixISO(rec.CreatedAt),
-				LoginTheme:   themePtr,
+				ID:                 rec.ID,
+				Name:               rec.Name,
+				Description:        rec.Description,
+				ClientID:           rec.ClientID,
+				ClientSecret:       plainSecret,
+				RedirectUris:       uris,
+				RedirectUriRemarks: remarks,
+				SessionTtlHours:    sanitizeAppSessionTtlHours(rec.SessionTtlHours),
+				RequirePkce:        rec.RequirePkce,
+				Scopes:             scopes,
+				OwnerID:            rec.OwnerID,
+				CreatedAt:          formatUnixISO(rec.CreatedAt),
+				LoginTheme:         themePtr,
 			})
 		}
 		s.apps = apps
@@ -460,6 +470,12 @@ func (s *appServer) persistAppLocked(a oauthApplication) {
 		encSecret = a.ClientSecret
 	}
 	urisJSON, _ := json.Marshal(a.RedirectUris)
+	remarksJSON := ""
+	if cleanedRemarks := sanitizeRedirectUriRemarks(a.RedirectUris, a.RedirectUriRemarks); len(cleanedRemarks) > 0 {
+		if b, err := json.Marshal(cleanedRemarks); err == nil {
+			remarksJSON = string(b)
+		}
+	}
 	scopesJSON, _ := json.Marshal(a.Scopes)
 	themeJSON := ""
 	if a.LoginTheme != nil {
@@ -468,16 +484,19 @@ func (s *appServer) persistAppLocked(a oauthApplication) {
 		}
 	}
 	_ = s.repo.UpsertApplication(context.Background(), store.OAuthApplicationRecord{
-		ID:               a.ID,
-		Name:             a.Name,
-		Description:      a.Description,
-		ClientID:         a.ClientID,
-		EncryptedSecret:  encSecret,
-		RedirectUrisJSON: string(urisJSON),
-		ScopesJSON:       string(scopesJSON),
-		LoginThemeJSON:   themeJSON,
-		OwnerID:          a.OwnerID,
-		CreatedAt:        parseISOUnix(a.CreatedAt),
+		ID:                     a.ID,
+		Name:                   a.Name,
+		Description:            a.Description,
+		ClientID:               a.ClientID,
+		EncryptedSecret:        encSecret,
+		RedirectUrisJSON:       string(urisJSON),
+		RedirectUriRemarksJSON: remarksJSON,
+		SessionTtlHours:        sanitizeAppSessionTtlHours(a.SessionTtlHours),
+		RequirePkce:            a.RequirePkce,
+		ScopesJSON:             string(scopesJSON),
+		LoginThemeJSON:         themeJSON,
+		OwnerID:                a.OwnerID,
+		CreatedAt:              parseISOUnix(a.CreatedAt),
 	})
 }
 
@@ -631,12 +650,22 @@ func (s *appServer) persistDeleteWebhookLocked(id string) {
 }
 
 func (s *appServer) persistSessionLocked(tok string, u authUser) {
+	s.persistSessionForClientLocked(tok, u, "")
+}
+
+func (s *appServer) persistSessionForClientLocked(tok string, u authUser, clientID string) {
+	nowUnix := time.Now().UTC().Unix()
+	if u.AuthTime <= 0 {
+		u.AuthTime = nowUnix
+	}
+	ttlHours := s.browserCookieSessionTtlHoursLocked(clientID)
+	u.ExpiresAt = nowUnix + int64(ttlHours)*3600
 	s.sessions[tok] = u
 	if s.repo == nil {
 		return
 	}
 	if raw, err := json.Marshal(u); err == nil {
-		_ = s.repo.SaveSession(context.Background(), tok, string(raw), time.Now().UTC().Add(7*24*time.Hour).Unix())
+		_ = s.repo.SaveSession(context.Background(), tok, string(raw), u.ExpiresAt)
 	}
 }
 
@@ -644,13 +673,25 @@ func (s *appServer) resolveSessionLocked(tok string) (authUser, bool) {
 	if strings.HasPrefix(tok, "wmk_pat_") {
 		return s.verifyAdminAPITokenLocked(tok)
 	}
+	nowUnix := time.Now().UTC().Unix()
 	if u, ok := s.sessions[tok]; ok {
+		if u.ExpiresAt > 0 && nowUnix > u.ExpiresAt {
+			delete(s.sessions, tok)
+			if s.repo != nil {
+				_ = s.repo.DeleteSession(context.Background(), tok)
+			}
+			return authUser{}, false
+		}
 		return u, true
 	}
 	if s.repo != nil {
 		if raw, ok, err := s.repo.LoadSession(context.Background(), tok); err == nil && ok {
 			var u authUser
 			if json.Unmarshal([]byte(raw), &u) == nil && u.Sub != "" {
+				if u.ExpiresAt > 0 && nowUnix > u.ExpiresAt {
+					_ = s.repo.DeleteSession(context.Background(), tok)
+					return authUser{}, false
+				}
 				s.sessions[tok] = u
 				return u, true
 			}
@@ -677,15 +718,16 @@ func isEmbeddedCrossSiteRequest(r *http.Request) bool {
 }
 
 func (s *appServer) setSessionCookie(w http.ResponseWriter, r *http.Request, tok string) {
+	maxAge := strconv.Itoa(s.sessionCookieMaxAgeSecLocked(tok))
 	if isHTTPSRequest(r) {
 		if isEmbeddedCrossSiteRequest(r) {
-			w.Header().Add("Set-Cookie", adminSessionCookieName+"="+tok+"; Path=/; Max-Age=604800; HttpOnly; Secure; SameSite=None; Partitioned")
+			w.Header().Add("Set-Cookie", adminSessionCookieName+"="+tok+"; Path=/; Max-Age="+maxAge+"; HttpOnly; Secure; SameSite=None; Partitioned")
 			return
 		}
-		w.Header().Add("Set-Cookie", adminSessionCookieName+"="+tok+"; Path=/; Max-Age=604800; HttpOnly; Secure; SameSite=Lax")
+		w.Header().Add("Set-Cookie", adminSessionCookieName+"="+tok+"; Path=/; Max-Age="+maxAge+"; HttpOnly; Secure; SameSite=Lax")
 		return
 	}
-	w.Header().Add("Set-Cookie", adminSessionCookieName+"="+tok+"; Path=/; Max-Age=604800; HttpOnly; SameSite=Lax")
+	w.Header().Add("Set-Cookie", adminSessionCookieName+"="+tok+"; Path=/; Max-Age="+maxAge+"; HttpOnly; SameSite=Lax")
 }
 
 func (s *appServer) clearSessionCookie(w http.ResponseWriter, r *http.Request) {

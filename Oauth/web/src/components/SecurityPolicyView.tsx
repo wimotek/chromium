@@ -5,10 +5,19 @@ import {
   Lock,
   Activity,
   Bot,
+  Clock,
 } from 'lucide-react';
 import type { AuthPolicyConfig, CaptchaProvider, Locale } from '../types';
 import { TRANSLATIONS } from '../lib/i18n';
 import { toast } from '../lib/toast';
+import {
+  DEFAULT_GLOBAL_SESSION_TTL_HOURS,
+  MAX_SESSION_TTL_HOURS,
+  MIN_SESSION_TTL_HOURS,
+  SESSION_TTL_PRESETS,
+  formatSessionTtlHours,
+  sanitizeGlobalSessionTtlHours,
+} from '../lib/sessionTtl';
 import { TotpEnrollModal, type TotpEnrollDraft } from './QrCodeSvg';
 import { AdminApiTokensSection } from './AdminApiTokensSection';
 
@@ -73,9 +82,15 @@ export function SecurityPolicyView({
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
+    const normalizedPolicy: AuthPolicyConfig = {
+      ...draft,
+      sessionTtlHours: sanitizeGlobalSessionTtlHours(draft.sessionTtlHours, DEFAULT_GLOBAL_SESSION_TTL_HOURS),
+    };
+    draftRef.current = normalizedPolicy;
+    setDraft(normalizedPolicy);
     setSaving(true);
     try {
-      await onSavePolicy(draft);
+      await onSavePolicy(normalizedPolicy);
       toast.success(isZh ? '安全策略与风控参数已保存生效。' : 'Security policy saved and applied.');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : isZh ? '保存安全策略失败' : 'Failed to save security policy');
@@ -278,6 +293,92 @@ export function SecurityPolicyView({
               </div>
             );
           })}
+        </section>
+
+        {/* Global SSO Session & Refresh Token Lifetime */}
+        <section className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Clock className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                {isZh ? '全局默认登录态有效期 (SSO 会话 TTL)' : 'Global Default Session Lifetime (SSO TTL)'}
+              </h2>
+            </div>
+            <span className="text-xs font-mono tabular-nums text-indigo-600 dark:text-indigo-400">
+              {isZh ? '当前配置：' : 'Effective: '}
+              {formatSessionTtlHours(
+                sanitizeGlobalSessionTtlHours(draft.sessionTtlHours, DEFAULT_GLOBAL_SESSION_TTL_HOURS),
+                isZh
+              )}
+            </span>
+          </div>
+
+          <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+            {isZh
+              ? '控制用户登录后浏览器 SSO Cookie、服务端会话及 Refresh Token 的默认有效时长。单个业务应用可在「业务应用」中单独覆盖此默认值。'
+              : 'Controls the default lifetime for SSO browser session cookies, server-side sessions, and Refresh Tokens. Individual applications can override this default in Business Applications.'}
+          </p>
+
+          <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+            <div className="space-y-1.5">
+              <span className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                {isZh ? '快捷时长' : 'Quick Presets'}
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                {SESSION_TTL_PRESETS.map((preset) => {
+                  const active =
+                    sanitizeGlobalSessionTtlHours(draft.sessionTtlHours, DEFAULT_GLOBAL_SESSION_TTL_HOURS) ===
+                    preset.hours;
+                  return (
+                    <button
+                      key={preset.hours}
+                      type="button"
+                      onClick={() => setDraft((p) => ({ ...p, sessionTtlHours: preset.hours }))}
+                      className={`min-h-[34px] px-3 py-1 rounded-lg border text-xs font-medium transition-colors ${
+                        active
+                          ? 'border-indigo-600 bg-indigo-50 text-indigo-700 dark:border-indigo-500 dark:bg-indigo-950/50 dark:text-indigo-300'
+                          : 'border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {isZh ? preset.labelZh : preset.labelEn}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="w-full md:w-56 shrink-0">
+              <label
+                htmlFor="policy-session-ttl"
+                className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
+              >
+                {isZh
+                  ? `自定义时长（小时，${MIN_SESSION_TTL_HOURS}-${MAX_SESSION_TTL_HOURS}）`
+                  : `Custom Duration (hours, ${MIN_SESSION_TTL_HOURS}-${MAX_SESSION_TTL_HOURS})`}
+              </label>
+              <div className="relative">
+                <input
+                  id="policy-session-ttl"
+                  type="number"
+                  min={MIN_SESSION_TTL_HOURS}
+                  max={MAX_SESSION_TTL_HOURS}
+                  step={1}
+                  value={draft.sessionTtlHours ?? DEFAULT_GLOBAL_SESSION_TTL_HOURS}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setDraft((p) => ({
+                      ...p,
+                      sessionTtlHours: val === '' ? DEFAULT_GLOBAL_SESSION_TTL_HOURS : Number(val),
+                    }));
+                  }}
+                  className="w-full min-h-[38px] pl-3 pr-14 py-1.5 text-sm font-mono tabular-nums rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                />
+                <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-slate-400 pointer-events-none">
+                  {isZh ? '小时' : 'hrs'}
+                </span>
+              </div>
+            </div>
+          </div>
         </section>
 
         {/* Invisible Risk Control & Anti-Abuse Settings */}
