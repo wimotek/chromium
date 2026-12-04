@@ -9,11 +9,11 @@ on:
       - "v*"
     paths:
       - "sn/**"
-      - ".github/workflows/public_sn.yml"   # 改成你仓库里工作流的真实文件名
+      - ".github/workflows/pulic_sn.yml"
   pull_request:
     paths:
       - "sn/**"
-      - ".github/workflows/public_sn.yml"
+      - ".github/workflows/pulic_sn.yml"
   workflow_dispatch:
 
 env:
@@ -21,6 +21,7 @@ env:
   WORKING_DIR: sn
   GHCR_REGISTRY: ghcr.io
   DOCKERHUB_REGISTRY: docker.io
+  DEFAULT_DOCKERHUB_USER: wimotek
 
 # 同一分支/PR 只保留最新一次运行；PR 被新提交覆盖时取消旧的
 concurrency:
@@ -29,7 +30,6 @@ concurrency:
 
 jobs:
   build-and-push:
-    # 注意：jobs.<id>.name 不支持 env 上下文，必须硬编码或使用 vars
     name: Build & Push (sn)
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -37,7 +37,6 @@ jobs:
       contents: write   # 自动推送版本 tag 需要
       packages: write   # 推送 GHCR 需要
     env:
-      # 将 secrets 提升到 job 级 env，才能在下方的 step `if` 中安全判断
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 
@@ -57,21 +56,63 @@ jobs:
           DEFAULT_BUMP: patch
           WITH_V: true
 
+      - name: Resolve registry and version configuration
+        id: config
+        env:
+          RAW_OWNER: ${{ github.repository_owner }}
+          RAW_NEW_TAG: ${{ steps.tag_version.outputs.new_tag }}
+        run: |
+          GHCR_OWNER="$(printf '%s' "${RAW_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          DOCKERHUB_USER="$(printf '%s' "${DOCKERHUB_USERNAME:-${DEFAULT_DOCKERHUB_USER}}" | tr '[:upper:]' '[:lower:]')"
+          DOCKERHUB_REPO="${DOCKERHUB_USER}/${PROJECT_NAME}"
+
+          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ] && [ -n "${DOCKERHUB_TOKEN}" ]; then
+            DOCKERHUB_ENABLED="true"
+          else
+            DOCKERHUB_ENABLED="false"
+            if [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then
+              echo "::warning::DOCKERHUB_TOKEN secret is not set; skipping Docker Hub push (${DOCKERHUB_REPO}). Only pushing to ${GHCR_REGISTRY}/${GHCR_OWNER}/${PROJECT_NAME}."
+            fi
+          fi
+
+          NEW_TAG="${RAW_NEW_TAG}"
+          NEW_VERSION="${NEW_TAG#v}"
+
+          {
+            echo "ghcr_owner=${GHCR_OWNER}"
+            echo "dockerhub_user=${DOCKERHUB_USER}"
+            echo "dockerhub_repo=${DOCKERHUB_REPO}"
+            echo "dockerhub_enabled=${DOCKERHUB_ENABLED}"
+            echo "new_tag=${NEW_TAG}"
+            echo "new_version=${NEW_VERSION}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "GHCR target: ${GHCR_REGISTRY}/${GHCR_OWNER}/${PROJECT_NAME}"
+          echo "Docker Hub target: ${DOCKERHUB_REGISTRY}/${DOCKERHUB_REPO} (enabled=${DOCKERHUB_ENABLED})"
+
+      - name: Sync frontend sources into sn/web if absent
+        run: |
+          if [ ! -f "${WORKING_DIR}/web/index.html" ] && [ -f "index.html" ] && [ -d "src" ]; then
+            echo "Syncing root frontend sources into ${WORKING_DIR}/web/..."
+            cp index.html "${WORKING_DIR}/web/index.html"
+            [ -f tsconfig.json ] && cp tsconfig.json "${WORKING_DIR}/web/tsconfig.json"
+            mkdir -p "${WORKING_DIR}/web/src"
+            cp -R src/. "${WORKING_DIR}/web/src/"
+            find "${WORKING_DIR}/web/src" -name '*.test.ts' -delete
+            printf 'export function SimulationBar() { return null; }\n' > "${WORKING_DIR}/web/src/components/SimulationBar.tsx"
+          fi
+
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Compute lowercase repository owner
-        id: owner
-        run: echo "value=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
-
       - name: Log in to Docker Hub
-        if: github.event_name != 'pull_request' && env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
+        if: steps.config.outputs.dockerhub_enabled == 'true'
         uses: docker/login-action@v3
         with:
-          username: ${{ env.DOCKERHUB_USERNAME }}
+          username: ${{ steps.config.outputs.dockerhub_user }}
           password: ${{ env.DOCKERHUB_TOKEN }}
 
       - name: Log in to GitHub Container Registry (GHCR)
@@ -87,16 +128,16 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: |
-            ${{ env.DOCKERHUB_USERNAME || 'dockerhub-placeholder' }}/${{ env.PROJECT_NAME }}
-            ${{ env.GHCR_REGISTRY }}/${{ steps.owner.outputs.value }}/${{ env.PROJECT_NAME }}
+            name=${{ env.DOCKERHUB_REGISTRY }}/${{ steps.config.outputs.dockerhub_repo }},enable=${{ steps.config.outputs.dockerhub_enabled }}
+            name=${{ env.GHCR_REGISTRY }}/${{ steps.config.outputs.ghcr_owner }}/${{ env.PROJECT_NAME }},enable=true
           tags: |
             type=ref,event=branch
             type=ref,event=pr
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
-            type=raw,value=${{ steps.tag_version.outputs.new_tag }},enable=${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') }}
-            type=raw,value=${{ steps.tag_version.outputs.new_version }},enable=${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') }}
+            type=raw,value=${{ steps.config.outputs.new_tag }},enable=${{ steps.config.outputs.new_tag != '' }}
+            type=raw,value=${{ steps.config.outputs.new_version }},enable=${{ steps.config.outputs.new_version != '' }}
             type=raw,value=latest,enable={{is_default_branch}}
 
       - name: Build and push multi-architecture image
@@ -114,3 +155,14 @@ jobs:
           build-args: |
             APP_NAME=${{ env.PROJECT_NAME }}
             GIT_SHA=${{ github.sha }}
+
+      - name: Update Docker Hub Description
+        if: steps.config.outputs.dockerhub_enabled == 'true'
+        continue-on-error: true
+        uses: peter-evans/dockerhub-description@v4
+        with:
+          username: ${{ steps.config.outputs.dockerhub_user }}
+          password: ${{ env.DOCKERHUB_TOKEN }}
+          repository: ${{ steps.config.outputs.dockerhub_repo }}
+          readme-filepath: ${{ env.WORKING_DIR }}/README.md
+          short-description: "Single-binary Go + React commercial anti-counterfeit & GS1 traceability platform"

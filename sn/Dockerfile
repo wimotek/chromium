@@ -32,7 +32,8 @@ COPY internal/ ./internal/
 COPY web/embed.go ./web/embed.go
 COPY --from=web-builder /build/web/dist ./web/dist
 
-RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+RUN if [ ! -f go.sum ]; then go mod tidy; fi && \
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath -ldflags="-s -w -X main.BuildCommit=${GIT_SHA}" \
     -o /out/sn ./cmd/sn
 
