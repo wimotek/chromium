@@ -7,8 +7,11 @@ FROM --platform=$BUILDPLATFORM node:22-alpine AS web-builder
 WORKDIR /build/web
 
 COPY web/package.json web/package-lock.json* ./
-RUN if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
-
+RUN if [ -f package-lock.json ]; then \
+      npm ci --no-audit --no-fund --legacy-peer-deps; \
+    else \
+      npm install --no-audit --no-fund --legacy-peer-deps; \
+    fi
 COPY web/ ./
 RUN npm run build
 
