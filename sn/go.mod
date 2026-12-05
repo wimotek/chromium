@@ -1,4 +1,4 @@
-module github.com/sn-platform/sn
+module github.com/wimotek/sn
 
 go 1.24
 
