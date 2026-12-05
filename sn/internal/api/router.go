@@ -11,11 +11,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sn-platform/sn/internal/auth"
-	"github.com/sn-platform/sn/internal/cache"
-	"github.com/sn-platform/sn/internal/config"
-	sncrypto "github.com/sn-platform/sn/internal/crypto"
-	"github.com/sn-platform/sn/internal/db"
+	"github.com/wimotek/sn/internal/auth"
+	"github.com/wimotek/sn/internal/cache"
+	"github.com/wimotek/sn/internal/config"
+	sncrypto "github.com/wimotek/sn/internal/crypto"
+	"github.com/wimotek/sn/internal/db"
 )
 
 type Server struct {
