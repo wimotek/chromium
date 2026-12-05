@@ -12,9 +12,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/sn-platform/sn/internal/api"
-	"github.com/sn-platform/sn/internal/config"
-	"github.com/sn-platform/sn/web"
+	"github.com/wimotek/sn/internal/api"
+	"github.com/wimotek/sn/internal/config"
+	"github.com/wimotek/sn/web"
 )
 
 var BuildCommit = "dev"
