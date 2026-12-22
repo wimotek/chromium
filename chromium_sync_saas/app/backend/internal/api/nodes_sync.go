@@ -1,0 +1,734 @@
+package api
+
+import (
+	"context"
+	"encoding/csv"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/wimotek/chromium-sync-saas/internal/store"
+	"github.com/wimotek/hubcore/pkg/chromiumsync"
+	"github.com/wimotek/hubcore/pkg/edgeagent"
+	"github.com/wimotek/hubcore/pkg/hubnet"
+)
+
+// --- Tenant Nodes & Edge Agent Reverse Tunnel ---
+
+func (s *Server) handleNodeGroups(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	writeJSON(w, http.StatusOK, map[string]any{"groups": s.store.ListNodeGroups(u.ID)})
+}
+
+func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	nodes, _ := s.store.ListNodes(u.ID)
+	for i := range nodes {
+		nodes[i].TunnelActive = s.tunnel.IsConnected(nodes[i].ID)
+		if nodes[i].TunnelActive {
+			nodes[i].Status = "online"
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"nodes": nodes})
+}
+
+func (s *Server) requireOwnedNode(w http.ResponseWriter, r *http.Request) (*store.User, *store.Node, bool) {
+	u := currentUser(r)
+	id, ok := pathID(r, "id")
+	if !ok {
+		writeError(w, http.StatusBadRequest, "无效节点 ID")
+		return nil, nil, false
+	}
+	node, _ := s.store.GetNode(id)
+	if node == nil || (node.OwnerID != u.ID && u.Role != "admin") {
+		writeError(w, http.StatusNotFound, "节点不存在或无权限访问")
+		return nil, nil, false
+	}
+	return u, node, true
+}
+
+func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
+	_, node, ok := s.requireOwnedNode(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Name       string `json:"name"`
+		GroupName  string `json:"group_name"`
+		AutoTunnel *int   `json:"auto_tunnel"`
+		Enabled    *int   `json:"enabled"`
+		IsSource   *int   `json:"is_source"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	if strings.TrimSpace(body.Name) != "" {
+		node.Name = strings.TrimSpace(body.Name)
+	}
+	if strings.TrimSpace(body.GroupName) != "" {
+		node.GroupName = strings.TrimSpace(body.GroupName)
+	}
+	if body.AutoTunnel != nil {
+		node.AutoTunnel = *body.AutoTunnel
+	}
+	if body.Enabled != nil {
+		node.Enabled = *body.Enabled
+	}
+	if body.IsSource != nil {
+		node.IsSource = *body.IsSource
+	}
+	if err := s.store.UpdateNode(*node); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"node": node})
+}
+
+func (s *Server) handleUpdateNodeShare(w http.ResponseWriter, r *http.Request) {
+	u, node, ok := s.requireOwnedNode(w, r)
+	if !ok {
+		return
+	}
+	if strings.EqualFold(node.ClientType, "android") {
+		writeError(w, http.StatusBadRequest, "Android 移动端节点不支持对外出租共享")
+		return
+	}
+	var body struct {
+		ShareEnabled        bool   `json:"share_enabled"`
+		ShareTitle          string `json:"share_title"`
+		ShareRegion         string `json:"share_region"`
+		ShareTags           string `json:"share_tags"`
+		SellerPricePerHour  any    `json:"seller_price_per_hour_yuan"`
+		SellerPricePerGB    any    `json:"seller_price_per_gb_yuan"`
+		MaxConcurrentLeases int    `json:"max_concurrent_leases"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	if body.ShareEnabled {
+		node.ShareEnabled = 1
+	} else {
+		node.ShareEnabled = 0
+	}
+	node.ShareTitle = strings.TrimSpace(body.ShareTitle)
+	if strings.TrimSpace(body.ShareRegion) != "" {
+		node.ShareRegion = strings.TrimSpace(body.ShareRegion)
+	}
+	node.ShareTags = strings.TrimSpace(body.ShareTags)
+	if hr := store.ParseYuanAny(body.SellerPricePerHour); hr > 0 {
+		node.SellerPricePerHour = hr
+	}
+	if gb := store.ParseYuanAny(body.SellerPricePerGB); gb > 0 {
+		node.SellerPricePerGB = gb
+	}
+	if body.MaxConcurrentLeases > 0 && body.MaxConcurrentLeases <= 10 {
+		node.MaxConcurrentLeases = body.MaxConcurrentLeases
+	}
+	_ = s.store.UpdateNode(*node)
+	s.store.RecordAudit(u.ID, u.Username, "node.share_config", "node", strconv.FormatInt(node.ID, 10), hubnet.GetClientIP(r), "ok", map[string]any{"share_enabled": body.ShareEnabled})
+	writeJSON(w, http.StatusOK, map[string]any{"node": node})
+}
+
+func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
+	u, node, ok := s.requireOwnedNode(w, r)
+	if !ok {
+		return
+	}
+	if node.ActiveLeaseCount > 0 {
+		writeError(w, http.StatusConflict, "该节点当前有活跃租约，无法删除")
+		return
+	}
+	s.tunnel.StopTunnel(node.ID)
+	_ = s.store.DeleteNode(node.ID)
+	s.store.RecordAudit(u.ID, u.Username, "node.delete", "node", strconv.FormatInt(node.ID, 10), hubnet.GetClientIP(r), "ok", nil)
+	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted"})
+}
+
+func (s *Server) handleDetectMode(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		PublicIPv4 string `json:"public_ipv4"`
+		PublicIPv6 string `json:"public_ipv6"`
+		WSSPort    int    `json:"wss_port"`
+	}
+	if r.Method == http.MethodPost {
+		_ = decodeJSON(r, &body)
+	} else {
+		body.PublicIPv4 = r.URL.Query().Get("ipv4")
+		body.PublicIPv6 = r.URL.Query().Get("ipv6")
+		body.WSSPort, _ = strconv.Atoi(r.URL.Query().Get("wss_port"))
+	}
+	if body.WSSPort <= 0 {
+		body.WSSPort = 9443
+	}
+	if body.PublicIPv4 == "" && body.PublicIPv6 == "" {
+		ip := hubnet.GetClientIP(r)
+		if strings.Contains(ip, ":") {
+			body.PublicIPv6 = ip
+		} else {
+			body.PublicIPv4 = ip
+		}
+	}
+	res := edgeagent.DetectNetworkMode(r.Context(), edgeagent.ProbeRequest{
+		PublicIPv4: body.PublicIPv4,
+		PublicIPv6: body.PublicIPv6,
+		WSSPort:    body.WSSPort,
+		Timeout:    3 * time.Second,
+	})
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleAutoRegister(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ClusterJoinToken string `json:"cluster_join_token"`
+		JoinToken        string `json:"join_token"`
+		SessionTicket    string `json:"session_ticket"`
+		NodeUUID         string `json:"node_uuid"`
+		Name             string `json:"name"`
+		GroupName        string `json:"group_name"`
+		Fingerprint      string `json:"fingerprint"`
+		ClientType       string `json:"client_type"`
+		PublicIPv4       string `json:"public_ipv4"`
+		PublicIPv6       string `json:"public_ipv6"`
+		WSSPort          int    `json:"wss_port"`
+		EdgeWSSSecret    string `json:"edge_wss_secret"`
+		RemoteCDPPort    int    `json:"remote_cdp_port"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "注册载荷无效")
+		return
+	}
+	tok := strings.TrimSpace(body.ClusterJoinToken)
+	if tok == "" {
+		tok = strings.TrimSpace(body.JoinToken)
+	}
+	if tok == "" {
+		tok = extractBearer(r)
+	}
+
+	var owner *store.User
+	if body.SessionTicket != "" {
+		if claims, err := s.tickets.Verify(body.SessionTicket); err == nil && claims.OwnerID > 0 {
+			owner, _ = s.store.GetUserByID(claims.OwnerID)
+			if body.NodeUUID == "" {
+				body.NodeUUID = claims.NodeUUID
+			}
+		}
+	}
+	if owner == nil && tok != "" {
+		owner, _ = s.store.GetUserByJoinToken(tok)
+	}
+	if owner == nil || owner.Status != "active" {
+		writeError(w, http.StatusUnauthorized, "无效的租户集群加入令牌或会话票据")
+		return
+	}
+
+	if strings.TrimSpace(body.NodeUUID) == "" {
+		body.NodeUUID = edgeagent.GeneratePrefixedToken("edge_", 10)
+	}
+	if strings.TrimSpace(body.Name) == "" {
+		body.Name = "Edge-" + body.NodeUUID[:8]
+	}
+	if body.ClientType == "" {
+		body.ClientType = "desktop"
+	}
+
+	clientIP := hubnet.GetClientIP(r)
+	probe := edgeagent.DetectNetworkMode(r.Context(), edgeagent.ProbeRequest{
+		PublicIPv4: body.PublicIPv4,
+		PublicIPv6: body.PublicIPv6,
+		WSSPort:    body.WSSPort,
+		Timeout:    3 * time.Second,
+	})
+
+	existing, _ := s.store.GetNodeByOwnerAndUUID(owner.ID, body.NodeUUID)
+	var nodeID int64
+	if existing != nil {
+		existing.Name = body.Name
+		existing.Fingerprint = body.Fingerprint
+		existing.ClientType = body.ClientType
+		existing.NetworkMode = probe.NetworkMode
+		existing.ConnType = probe.NetworkMode
+		existing.RecommendedEndpoint = probe.RecommendedEndpoint
+		existing.WSSEndpoint = probe.RecommendedEndpoint
+		existing.EdgeWSSSecret = body.EdgeWSSSecret
+		existing.LastIP = clientIP
+		if probe.IPv4Reachable {
+			existing.IPv4Reachable = 1
+		}
+		if probe.IPv6Reachable {
+			existing.IPv6Reachable = 1
+		}
+		if existing.ShareRegion == "" || existing.ShareRegion == "Global" {
+			existing.ShareRegion = s.geoip.LookupRegion(clientIP)
+		}
+		_ = s.store.UpdateNode(*existing)
+		nodeID = existing.ID
+	} else {
+		plan, _ := s.store.GetPlan(owner.PlanID)
+		if plan != nil && s.store.CountUserNodes(owner.ID) >= plan.MaxNodes {
+			writeError(w, http.StatusForbidden, fmt.Sprintf("已达到套餐节点上限 (%d)", plan.MaxNodes))
+			return
+		}
+		v4, v6 := 0, 0
+		if probe.IPv4Reachable {
+			v4 = 1
+		}
+		if probe.IPv6Reachable {
+			v6 = 1
+		}
+		var err error
+		nodeID, err = s.store.CreateNode(store.Node{
+			OwnerID:             owner.ID,
+			Name:                body.Name,
+			GroupName:           body.GroupName,
+			Enabled:             1,
+			ConnType:            probe.NetworkMode,
+			NodeUUID:            body.NodeUUID,
+			Fingerprint:         body.Fingerprint,
+			RemoteCDPPort:       body.RemoteCDPPort,
+			AutoTunnel:          1,
+			Status:              "registered",
+			NetworkMode:         probe.NetworkMode,
+			RecommendedEndpoint: probe.RecommendedEndpoint,
+			WSSEndpoint:         probe.RecommendedEndpoint,
+			EdgeWSSSecret:       body.EdgeWSSSecret,
+			LastIP:              clientIP,
+			IPv4Reachable:       v4,
+			IPv6Reachable:       v6,
+			ClientType:          body.ClientType,
+			APIEnabled:          1,
+			ShareRegion:         s.geoip.LookupRegion(clientIP),
+		})
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+
+	if probe.NetworkMode == "public_wss" && probe.RecommendedEndpoint != "" {
+		s.tunnel.StartPublicDialer(nodeID)
+	}
+
+	ticket, _ := s.tickets.Issue(body.NodeUUID, edgeagent.DefaultTicketTTLSeconds, owner.ID)
+	access := hubnet.ResolveHubAccessInfo(r, s.cfg.PublicURL, s.cfg.SSLEnabled, s.cfg.Port)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":               "registered",
+		"node_id":              nodeID,
+		"node_uuid":            body.NodeUUID,
+		"session_ticket":       ticket,
+		"network_mode":         probe.NetworkMode,
+		"recommended_endpoint": probe.RecommendedEndpoint,
+		"reverse_ws_url":       access.WSBaseURL + "/api/nodes/reverse-tunnel",
+	})
+}
+
+func (s *Server) handleReverseTunnelWS(w http.ResponseWriter, r *http.Request) {
+	ip := hubnet.GetClientIP(r)
+	if !s.cache.AcquireWSConn(ip, s.cfg.MaxWSPerIP) {
+		writeError(w, http.StatusTooManyRequests, "WebSocket 并发连接超限")
+		return
+	}
+	defer s.cache.ReleaseWSConn(ip)
+
+	ticket := strings.TrimSpace(r.URL.Query().Get("session_ticket"))
+	if ticket == "" {
+		ticket = strings.TrimSpace(r.URL.Query().Get("token"))
+	}
+	if ticket == "" {
+		ticket = extractBearer(r)
+	}
+	nodeUUID := strings.TrimSpace(r.URL.Query().Get("node_uuid"))
+
+	var node *store.Node
+	if claims, err := s.tickets.VerifyForNode(ticket, nodeUUID); err == nil && claims.OwnerID > 0 {
+		node, _ = s.store.GetNodeByOwnerAndUUID(claims.OwnerID, claims.NodeUUID)
+	} else if ticket != "" {
+		if owner, _ := s.store.GetUserByJoinToken(ticket); owner != nil && nodeUUID != "" {
+			node, _ = s.store.GetNodeByOwnerAndUUID(owner.ID, nodeUUID)
+		}
+	}
+	if node == nil || node.Enabled != 1 {
+		writeError(w, http.StatusUnauthorized, "节点票据无效或节点已禁用")
+		return
+	}
+
+	conn, err := s.upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	sess := s.tunnel.RegisterSession(node.ID, node.OwnerID, conn, "reverse")
+	<-sess.Done()
+}
+
+func (s *Server) handleNodeCookieDetails(w http.ResponseWriter, r *http.Request) {
+	_, node, ok := s.requireOwnedNode(w, r)
+	if !ok {
+		return
+	}
+	if node.ActiveLeaseCount > 0 {
+		writeError(w, http.StatusForbidden, "节点正在出租中，为保障租客隐私已锁定 Cookie 读取")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	cookies, err := chromiumsync.FetchCookiesNative(ctx, node.ToDescriptor(), s.tunnel)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	summary := chromiumsync.SummarizeCookiesByDomain(cookies)
+	cnt := len(cookies)
+	s.store.UpdateNodeStatus(node.ID, "online", &cnt, false)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"node_id":      node.ID,
+		"cookie_count": cnt,
+		"domains":      summary,
+	})
+}
+
+func (s *Server) handleNodeProbe(w http.ResponseWriter, r *http.Request) {
+	_, node, ok := s.requireOwnedNode(w, r)
+	if !ok {
+		return
+	}
+	if !s.tunnel.IsConnected(node.ID) {
+		writeJSON(w, http.StatusOK, map[string]any{"online": false, "status": "offline"})
+		return
+	}
+	if node.ActiveLeaseCount > 0 {
+		writeJSON(w, http.StatusOK, map[string]any{"online": true, "status": "leased", "cookie_count": node.CookieCount})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	cnt, err := chromiumsync.ProbeNodeCookies(ctx, node.ToDescriptor(), s.tunnel)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"online": true, "status": "degraded", "error": err.Error()})
+		return
+	}
+	s.store.UpdateNodeStatus(node.ID, "online", &cnt, false)
+	writeJSON(w, http.StatusOK, map[string]any{"online": true, "status": "online", "cookie_count": cnt})
+}
+
+func (s *Server) handleNodeToggleTunnel(w http.ResponseWriter, r *http.Request) {
+	_, node, ok := s.requireOwnedNode(w, r)
+	if !ok {
+		return
+	}
+	if s.tunnel.IsConnected(node.ID) {
+		s.tunnel.StopTunnel(node.ID)
+		writeJSON(w, http.StatusOK, map[string]any{"tunnel_active": false})
+		return
+	}
+	if node.ConnType == "public_wss" || node.NetworkMode == "public_wss" {
+		s.tunnel.StartPublicDialer(node.ID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tunnel_active": s.tunnel.IsConnected(node.ID)})
+}
+
+func (s *Server) handleNodeToggleSource(w http.ResponseWriter, r *http.Request) {
+	_, node, ok := s.requireOwnedNode(w, r)
+	if !ok {
+		return
+	}
+	if node.IsSource == 1 {
+		node.IsSource = 0
+	} else {
+		node.IsSource = 1
+	}
+	_ = s.store.UpdateNode(*node)
+	writeJSON(w, http.StatusOK, map[string]any{"is_source": node.IsSource})
+}
+
+func (s *Server) handleNodeToggleEnabled(w http.ResponseWriter, r *http.Request) {
+	_, node, ok := s.requireOwnedNode(w, r)
+	if !ok {
+		return
+	}
+	if node.Enabled == 1 {
+		node.Enabled = 0
+		s.tunnel.StopTunnel(node.ID)
+	} else {
+		node.Enabled = 1
+	}
+	_ = s.store.UpdateNode(*node)
+	writeJSON(w, http.StatusOK, map[string]any{"enabled": node.Enabled})
+}
+
+func (s *Server) handleNodeDetectRegion(w http.ResponseWriter, r *http.Request) {
+	_, node, ok := s.requireOwnedNode(w, r)
+	if !ok {
+		return
+	}
+	region := s.geoip.LookupRegion(node.LastIP)
+	_ = s.store.UpdateNodeRegion(node.ID, region)
+	writeJSON(w, http.StatusOK, map[string]any{"region": region, "ip": node.LastIP})
+}
+
+func (s *Server) handleNodeToggleAPI(w http.ResponseWriter, r *http.Request) {
+	_, node, ok := s.requireOwnedNode(w, r)
+	if !ok {
+		return
+	}
+	if strings.EqualFold(node.ClientType, "android") {
+		writeError(w, http.StatusBadRequest, "Android 节点禁止开启 API 网关")
+		return
+	}
+	if node.APIEnabled == 1 {
+		node.APIEnabled = 0
+	} else {
+		node.APIEnabled = 1
+	}
+	_ = s.store.UpdateNode(*node)
+	writeJSON(w, http.StatusOK, map[string]any{"api_enabled": node.APIEnabled})
+}
+
+// --- Sync Policies, Cookie Policy & Logs ---
+
+func (s *Server) handleListSyncPolicies(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	policies, _ := s.store.ListSyncPolicies(u.ID)
+	writeJSON(w, http.StatusOK, map[string]any{"policies": policies})
+}
+
+func (s *Server) handleCreateSyncPolicy(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	var p store.SyncPolicy
+	if err := decodeJSON(r, &p); err != nil {
+		writeError(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	p.OwnerID = u.ID
+	if p.Name == "" {
+		p.Name = "默认同步策略"
+	}
+	id, err := s.store.CreateSyncPolicy(p)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.syncer.RescheduleAll()
+	p.ID = id
+	writeJSON(w, http.StatusOK, map[string]any{"policy": p})
+}
+
+func (s *Server) handleUpdateSyncPolicy(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	id, ok := pathID(r, "id")
+	if !ok {
+		writeError(w, http.StatusBadRequest, "无效策略 ID")
+		return
+	}
+	var p store.SyncPolicy
+	if err := decodeJSON(r, &p); err != nil {
+		writeError(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	p.ID = id
+	p.OwnerID = u.ID
+	if err := s.store.UpdateSyncPolicy(p); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.syncer.RescheduleAll()
+	writeJSON(w, http.StatusOK, map[string]any{"policy": p})
+}
+
+func (s *Server) handleDeleteSyncPolicy(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	id, ok := pathID(r, "id")
+	if !ok {
+		writeError(w, http.StatusBadRequest, "无效策略 ID")
+		return
+	}
+	_ = s.store.DeleteSyncPolicy(id, u.ID)
+	s.syncer.RescheduleAll()
+	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted"})
+}
+
+func (s *Server) handleToggleSyncPolicy(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	id, ok := pathID(r, "id")
+	if !ok {
+		writeError(w, http.StatusBadRequest, "无效策略 ID")
+		return
+	}
+	p, _ := s.store.GetSyncPolicy(id)
+	if p == nil || p.OwnerID != u.ID {
+		writeError(w, http.StatusNotFound, "策略不存在")
+		return
+	}
+	if p.Enabled == 1 {
+		p.Enabled = 0
+	} else {
+		p.Enabled = 1
+	}
+	_ = s.store.UpdateSyncPolicy(*p)
+	s.syncer.RescheduleAll()
+	writeJSON(w, http.StatusOK, map[string]any{"enabled": p.Enabled})
+}
+
+func (s *Server) handleRunSyncPolicy(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	id, ok := pathID(r, "id")
+	if !ok {
+		writeError(w, http.StatusBadRequest, "无效策略 ID")
+		return
+	}
+	res, err := s.syncer.ExecutePolicy(r.Context(), u.ID, id)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleGetCookiePolicy(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	writeJSON(w, http.StatusOK, s.store.GetCookiePolicy(u.ID))
+}
+
+func (s *Server) handleSaveCookiePolicy(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	var p chromiumsync.CookiePolicyConfig
+	if err := decodeJSON(r, &p); err != nil {
+		writeError(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	s.store.SaveCookiePolicy(u.ID, p)
+	writeJSON(w, http.StatusOK, map[string]any{"status": "saved", "policy": p})
+}
+
+func (s *Server) handleCleanupNow(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	res, err := s.syncer.CleanupOwnerNodes(r.Context(), u.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleListSyncLogs(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	logs, _ := s.store.ListSyncLogs(u.ID, 100)
+	writeJSON(w, http.StatusOK, map[string]any{"logs": logs})
+}
+
+func (s *Server) handleClearSyncLogs(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	_ = s.store.ClearSyncLogs(u.ID)
+	writeJSON(w, http.StatusOK, map[string]any{"status": "cleared"})
+}
+
+// --- Notifications & Audit ---
+
+func (s *Server) handleListNotifyChannels(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"channels": s.notify.ListChannels()})
+}
+
+func (s *Server) handleSaveNotifyChannel(w http.ResponseWriter, r *http.Request) {
+	chID := strings.TrimSpace(r.PathValue("channel_id"))
+	var body struct {
+		Enabled bool           `json:"enabled"`
+		Config  map[string]any `json:"config"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	if err := s.notify.SaveChannel(chID, body.Enabled, body.Config); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "saved"})
+}
+
+func (s *Server) handleTestNotifyChannel(w http.ResponseWriter, r *http.Request) {
+	chID := strings.TrimSpace(r.PathValue("channel_id"))
+	var body struct {
+		Target string `json:"target"`
+	}
+	_ = decodeJSON(r, &body)
+	if err := s.notify.TestChannel(chID, body.Target); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "message": "测试通知发送成功"})
+}
+
+func (s *Server) handleGetNotifySettings(w http.ResponseWriter, r *http.Request) {
+	channels := s.notify.ListChannels()
+	if len(channels) > 0 {
+		writeJSON(w, http.StatusOK, map[string]any{"enabled": channels[0].Enabled, "config": channels[0].Config, "channels": channels})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"channels": channels})
+}
+
+func (s *Server) handleSaveNotifySettings(w http.ResponseWriter, r *http.Request) {
+	var body map[string]any
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	enabled, _ := body["enabled"].(bool)
+	_ = s.notify.SaveChannel("email", enabled, body)
+	writeJSON(w, http.StatusOK, map[string]any{"status": "saved"})
+}
+
+func (s *Server) handleTestNotifyEmail(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		To string `json:"to"`
+	}
+	_ = decodeJSON(r, &body)
+	if err := s.notify.TestChannel("email", body.To); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+}
+
+func (s *Server) handleAuditLogs(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	var actorFilter int64
+	if u.Role != "admin" {
+		actorFilter = u.ID
+	}
+	action := strings.TrimSpace(r.URL.Query().Get("action"))
+	status := strings.TrimSpace(r.URL.Query().Get("status"))
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	logs, _ := s.store.QueryAuditLogs(actorFilter, action, status, limit)
+	writeJSON(w, http.StatusOK, map[string]any{"logs": logs})
+}
+
+func (s *Server) handleAuditExport(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	var actorFilter int64
+	if u.Role != "admin" {
+		actorFilter = u.ID
+	}
+	logs, _ := s.store.QueryAuditLogs(actorFilter, "", "", 1000)
+	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+	if format == "json" {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Disposition", `attachment; filename="audit_logs.json"`)
+		_ = json.NewEncoder(w).Encode(logs)
+		return
+	}
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="audit_logs.csv"`)
+	cw := csv.NewWriter(w)
+	_ = cw.Write([]string{"id", "created_at", "actor_username", "action", "target_type", "target_id", "ip", "status", "detail_json"})
+	for _, l := range logs {
+		_ = cw.Write([]string{
+			strconv.FormatInt(l.ID, 10), l.CreatedAt, l.ActorUsername, l.Action, l.TargetType, l.TargetID, l.IP, l.Status, l.DetailJSON,
+		})
+	}
+	cw.Flush()
+}

@@ -1,4 +1,4 @@
-name: Build and Push KasmVNC Edition (Binary)
+name: Build and Push KasmVNC Edition (Rust Native Node)
 
 on:
   push:
@@ -6,7 +6,8 @@ on:
     paths:
       - "chromium/chromium_kasmvnc/**"
       - ".github/workflows/*kasm*.yml"
-      - "chromium/common/**"
+      - "chromium/common/edge-node-rust/**"
+      - "chromium/common/desktop/**"
     tags: [ "v*.*.*" ]
   workflow_dispatch:
     inputs:
@@ -16,13 +17,13 @@ on:
         type: string
         default: "linux/amd64,linux/arm64"
 
-# 必须赋予 packages: write 权限才能推送到 ghcr.io
 permissions:
   contents: read
   packages: write
 
 env:
-  WORKING_DIR: ./chromium/chromium_kasmvnc
+  BUILD_CONTEXT: ./chromium
+  DOCKERFILE_PATH: ./chromium/chromium_kasmvnc/Dockerfile
 
 jobs:
   build-kasmvnc:
@@ -30,15 +31,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Prepare common client & pre-build checks
-        run: |
-          cp chromium/common/edge_node_client.py chromium/chromium_kasmvnc/edge_node_client.py
-          cp chromium/common/build_edge_binary.py chromium/chromium_kasmvnc/build_edge_binary.py
-          rm -rf chromium/chromium_kasmvnc/desktop
-          cp -r chromium/common/desktop chromium/chromium_kasmvnc/desktop
-          bash -n chromium/chromium_kasmvnc/entrypoint.sh
-          python3 -m py_compile chromium/common/edge_node_client.py chromium/common/build_edge_binary.py
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -90,7 +82,6 @@ jobs:
             echo "dockerhub_enabled=${DOCKERHUB_ENABLED}"
           } >> "$GITHUB_OUTPUT"
 
-      # 1. 登录到 GitHub Packages (GHCR)
       - name: Log in to GHCR
         uses: docker/login-action@v3
         with:
@@ -98,7 +89,6 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # 2. 登录到 Docker Hub
       - name: Log in to Docker Hub
         if: steps.meta.outputs.dockerhub_enabled == 'true'
         uses: docker/login-action@v3
@@ -106,40 +96,41 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME || 'wimotek' }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      # 3. 执行多架构构建并双端同时推送
-      - name: Build and push KasmVNC
+      - name: Build and push KasmVNC (Rust Native)
         uses: docker/build-push-action@v6
         with:
-          context: ${{ env.WORKING_DIR }}
-          file: ${{ env.WORKING_DIR }}/Dockerfile
+          context: ${{ env.BUILD_CONTEXT }}
+          file: ${{ env.DOCKERFILE_PATH }}
           platforms: ${{ steps.meta.outputs.platforms }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           labels: |
-            org.opencontainers.image.title=Chromium KasmVNC Edge Node (Binary)
+            org.opencontainers.image.title=Chromium KasmVNC Edge Node (Rust Native)
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
 
-      - name: Verify built linux/amd64 image contains compiled edge binary only
+      - name: Verify built linux/amd64 image
         uses: docker/build-push-action@v6
         with:
-          context: ${{ env.WORKING_DIR }}
-          file: ${{ env.WORKING_DIR }}/Dockerfile
+          context: ${{ env.BUILD_CONTEXT }}
+          file: ${{ env.DOCKERFILE_PATH }}
           platforms: linux/amd64
           load: true
-          tags: kasmvnc-binary-verify:local
+          tags: kasmvnc-rust-verify:local
           cache-from: type=gha
 
-      - name: Assert edge binary self-test & no source leak
+      - name: Assert Rust PID 1 binary, zero entrypoint.sh, zero dumb-init/gosu/socat/Python
         run: |
-          docker run --rm --entrypoint sh kasmvnc-binary-verify:local -c '
+          docker run --rm --entrypoint sh kasmvnc-rust-verify:local -c '
             set -e
-            test ! -f /opt/edge_node_client.py
-            PY_LEFT=$(find /opt -maxdepth 1 -type f \( -name "*.py" -o -name "*.pyc" -o -name "*.pyx" -o -name "*.c" \) | wc -l)
-            echo "Edge /opt source/intermediate files found: ${PY_LEFT}"
-            test "${PY_LEFT}" = "0"
-            test -x /opt/edge-node-client
-            /opt/edge-node-client --self-test
+            test ! -d /opt/venv
+            test ! -f /entrypoint.sh
+            test ! -x /usr/bin/dumb-init
+            test ! -x /usr/sbin/gosu
+            test ! -x /usr/bin/socat
+            test -x /opt/chromium-kasmvnc
+            /opt/chromium-kasmvnc --version
+            /opt/chromium-kasmvnc --self-test
           '

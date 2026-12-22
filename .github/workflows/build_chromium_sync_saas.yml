@@ -1,4 +1,4 @@
-name: Build & Push Chromium SaaS Hub (Closed-Source Binary Image)
+name: Build & Push Chromium SaaS Hub (Go Native)
 
 on:
   push:
@@ -7,6 +7,7 @@ on:
       - master
     paths:
       - "chromium/chromium_sync_saas/**"
+      - "chromium/common/hubcore/**"
       - ".github/workflows/build_chromium_sync_saas.yml"
     tags:
       - "saas-v*"
@@ -18,7 +19,7 @@ on:
         type: string
         default: "linux/amd64,linux/arm64"
       extra_tag:
-        description: "Optional additional tag (e.g. saas-v1.0.0)"
+        description: "Optional additional tag (e.g. saas-v2.0.0)"
         required: false
         type: string
         default: ""
@@ -28,21 +29,27 @@ permissions:
   packages: write
 
 env:
-  WORKING_DIR: ./chromium/chromium_sync_saas
+  BUILD_CONTEXT: ./chromium
+  DOCKERFILE_PATH: ./chromium/chromium_sync_saas/Dockerfile
 
 jobs:
   build-and-push-saas:
-    name: Build & Push SaaS Binary Image (Docker Hub + GHCR)
+    name: Build & Push Go Native SaaS Hub (Docker Hub + GHCR)
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Pre-build syntax & script checks
+      - name: Set up Go 1.23
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Pre-build hubcore unit tests & Go vet
         run: |
-          bash -n ${{ env.WORKING_DIR }}/entrypoint.sh
-          find ${{ env.WORKING_DIR }}/app/backend -type f -name "*.py" -exec python3 -B -m py_compile {} +
+          (cd chromium/common/hubcore && go mod tidy && go test ./... -v)
+          (cd chromium/chromium_sync_saas/app/backend && mkdir -p webui/dist && touch webui/dist/.gitkeep && go mod tidy && go vet ./...)
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -86,7 +93,7 @@ jobs:
             fi
           else
             DOCKERHUB_ENABLED="false"
-            echo "::warning::未配置 DOCKERHUB_TOKEN Secret，本次仅推送 GHCR (${GHCR_REPO}:saas)；请在仓库 Secrets 中添加 DOCKERHUB_TOKEN（可选 DOCKERHUB_USERNAME，默认 wimotek）以同步推送 ${DOCKERHUB_REPO}:saas"
+            echo "::warning::未配置 DOCKERHUB_TOKEN Secret，本次仅推送 GHCR (${GHCR_REPO}:saas)"
           fi
 
           {
@@ -114,48 +121,50 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME || 'wimotek' }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Build and push closed-source binary SaaS image
+      - name: Build and push pure-Go SaaS Hub image
         id: push
         uses: docker/build-push-action@v6
         with:
-          context: ${{ env.WORKING_DIR }}
-          file: ${{ env.WORKING_DIR }}/Dockerfile
+          context: ${{ env.BUILD_CONTEXT }}
+          file: ${{ env.DOCKERFILE_PATH }}
           platforms: ${{ steps.meta.outputs.platforms }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           labels: |
-            org.opencontainers.image.title=Chromium Sync SaaS Hub (Binary)
+            org.opencontainers.image.title=Chromium Sync SaaS Hub (Go Native + hubcore)
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
 
-      - name: Verify built linux/amd64 image contains only compiled binaries (no .py sources)
+      - name: Verify built linux/amd64 image (pure Go binary, zero Python)
         uses: docker/build-push-action@v6
         with:
-          context: ${{ env.WORKING_DIR }}
-          file: ${{ env.WORKING_DIR }}/Dockerfile
+          context: ${{ env.BUILD_CONTEXT }}
+          file: ${{ env.DOCKERFILE_PATH }}
           platforms: linux/amd64
           load: true
-          tags: saas-binary-verify:local
+          tags: saas-go-verify:local
           cache-from: type=gha
 
-      - name: Assert runtime closed-source layout & binary self-test
+      - name: Assert zero Python/shell entrypoint & embedded frontend export
         run: |
-          docker run --rm --entrypoint sh saas-binary-verify:local -c '
+          docker run --rm --entrypoint sh saas-go-verify:local -c '
             set -e
-            PY_LEFT=$(find /app/backend -type f \( -name "*.py" -o -name "*.pyc" -o -name "*.c" -o -name "*.pyx" \) | wc -l)
-            echo "Backend source/intermediate files found: ${PY_LEFT}"
-            test "${PY_LEFT}" = "0"
+            test ! -d /opt/venv
+            test ! -f /entrypoint.sh
+            test ! -d /app/frontend/dist
             test -x /app/backend/chromium-sync-saas
-            file /app/backend/chromium-sync-saas || true
-            DATA_DIR=/tmp/verify_saas /app/backend/chromium-sync-saas --self-test
+            /app/backend/chromium-sync-saas --version
+            /app/backend/chromium-sync-saas --self-test
+            /app/backend/chromium-sync-saas --export-frontend /tmp/exported_saas_ui
+            test -f /tmp/exported_saas_ui/index.html
           '
 
       - name: Write workflow summary
         run: |
           {
-            echo "### Chromium Sync SaaS 闭源二进制镜像构建完成"
+            echo "### Chromium Sync SaaS 前后端合一纯 Go 单二进制镜像构建完成"
             echo ""
             echo "- **GHCR**: \`${{ steps.meta.outputs.ghcr_image }}\`"
             if [[ "${{ steps.meta.outputs.dockerhub_enabled }}" == "true" ]]; then
@@ -164,5 +173,5 @@ jobs:
               echo "- **Docker Hub**: 未推送（缺少 \`DOCKERHUB_TOKEN\` Secret）"
             fi
             echo "- **构建架构**: \`${{ steps.meta.outputs.platforms }}\`"
-            echo "- **二进制校验**: \`/app/backend/chromium-sync-saas\` ELF 启动器与剥离符号 \`.so\` 模块自检通过，运行时镜像 \`/app/backend\` 源码残留为 0。"
+            echo "- **引擎栈**: Vue 3 内嵌单二进制纯 Go 1.23 (\`CGO_ENABLED=0\` + \`//go:embed\`)，零 \`entrypoint.sh\`、零 Python，支持 \`--api-only\` / \`--export-frontend\` 前后端分离部署。"
           } >> "$GITHUB_STEP_SUMMARY"

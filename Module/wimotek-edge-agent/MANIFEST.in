@@ -1,5 +1,0 @@
-include README.md
-include LICENSE
-include pyproject.toml
-include setup.py
-recursive-include wimotek_edge_agent *.py py.typed

@@ -1,4 +1,4 @@
-name: Build and Push noVNC Edition (Binary)
+name: Build and Push noVNC Edition (Rust Native Node)
 
 on:
   push:
@@ -6,7 +6,8 @@ on:
     paths:
       - "chromium/chromium_novnc/**"
       - ".github/workflows/build_chromium_novnc.yml"
-      - "chromium/common/**"
+      - "chromium/common/edge-node-rust/**"
+      - "chromium/common/desktop/**"
     tags: [ "v*.*.*" ]
   workflow_dispatch:
     inputs:
@@ -21,7 +22,8 @@ permissions:
   packages: write
 
 env:
-  WORKING_DIR: ./chromium/chromium_novnc
+  BUILD_CONTEXT: ./chromium
+  DOCKERFILE_PATH: ./chromium/chromium_novnc/Dockerfile
 
 jobs:
   build-novnc:
@@ -29,15 +31,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Prepare common client & pre-build checks
-        run: |
-          cp chromium/common/edge_node_client.py chromium/chromium_novnc/edge_node_client.py
-          cp chromium/common/build_edge_binary.py chromium/chromium_novnc/build_edge_binary.py
-          rm -rf chromium/chromium_novnc/desktop
-          cp -r chromium/common/desktop chromium/chromium_novnc/desktop
-          bash -n chromium/chromium_novnc/entrypoint.sh
-          python3 -m py_compile chromium/common/edge_node_client.py chromium/common/build_edge_binary.py
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -103,41 +96,44 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME || 'wimotek' }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Build and push noVNC
+      - name: Build and push noVNC (Rust Native)
         uses: docker/build-push-action@v6
         with:
-          context: ${{ env.WORKING_DIR }}
-          file: ${{ env.WORKING_DIR }}/Dockerfile
+          context: ${{ env.BUILD_CONTEXT }}
+          file: ${{ env.DOCKERFILE_PATH }}
           platforms: ${{ steps.meta.outputs.platforms }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           labels: |
-            org.opencontainers.image.title=Chromium noVNC Edge Node (Binary)
+            org.opencontainers.image.title=Chromium noVNC Edge Node (Rust Native)
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
 
-      - name: Verify built linux/amd64 image contains compiled edge binary only
+      - name: Verify built linux/amd64 image
         uses: docker/build-push-action@v6
         with:
-          context: ${{ env.WORKING_DIR }}
-          file: ${{ env.WORKING_DIR }}/Dockerfile
+          context: ${{ env.BUILD_CONTEXT }}
+          file: ${{ env.DOCKERFILE_PATH }}
           platforms: linux/amd64
           load: true
-          tags: novnc-binary-verify:local
+          tags: novnc-rust-verify:local
           cache-from: type=gha
 
-      - name: Assert edge binary self-test & no source leak
+      - name: Assert Rust PID 1 binary, zero entrypoint.sh, zero dumb-init/gosu/socat/fcitx5
         run: |
-          docker run --rm --entrypoint sh novnc-binary-verify:local -c '
+          docker run --rm --entrypoint sh novnc-rust-verify:local -c '
             set -e
-            test ! -f /opt/edge_node_client.py
-            PY_LEFT=$(find /opt -maxdepth 1 -type f \( -name "*.py" -o -name "*.pyc" -o -name "*.pyx" -o -name "*.c" \) | wc -l)
-            echo "Edge /opt source/intermediate files found: ${PY_LEFT}"
-            test "${PY_LEFT}" = "0"
-            test -x /opt/edge-node-client
-            /opt/edge-node-client --self-test
+            test ! -d /opt/venv
+            test ! -f /entrypoint.sh
+            test ! -x /usr/bin/dumb-init
+            test ! -x /usr/bin/fcitx5
+            test ! -x /usr/sbin/gosu
+            test ! -x /usr/bin/socat
+            test -x /opt/chromium-novnc
+            /opt/chromium-novnc --version
+            /opt/chromium-novnc --self-test
           '
 
       - name: Update Docker Hub Description
@@ -147,5 +143,5 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME || 'wimotek' }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
           repository: ${{ steps.meta.outputs.dockerhub_repo }}
-          readme-filepath: ${{ env.WORKING_DIR }}/README.md
-          short-description: "Minimal Chromium with KasmVNC/noVNC, CDP, and Clipboard sync"
+          readme-filepath: ./chromium/chromium_novnc/README.md
+          short-description: "Minimal Chromium with noVNC, CDP, Clipboard sync & Pure-Rust Supervisor/Edge Binary"

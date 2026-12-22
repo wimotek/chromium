@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+EXTRA_FLAGS=()
+GPU_MODE="${CHROME_GPU_MODE:-auto}"
+GPU_MODE="${GPU_MODE,,}"
+
+has_dri() {
+  compgen -G "/dev/dri/renderD*" >/dev/null 2>&1
+}
+
+case "$GPU_MODE" in
+  disable|off|none)
+    EXTRA_FLAGS+=(--disable-gpu)
+    ;;
+  hardware|hw|gpu)
+    EXTRA_FLAGS+=(--ignore-gpu-blocklist)
+    ;;
+  swiftshader|sw|software)
+    EXTRA_FLAGS+=(--ignore-gpu-blocklist --use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader)
+    ;;
+  *)
+    if has_dri; then
+      EXTRA_FLAGS+=(--ignore-gpu-blocklist)
+    else
+      EXTRA_FLAGS+=(--ignore-gpu-blocklist --use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader)
+    fi
+    ;;
+esac
+
+case "${CHROME_IGNORE_CERT_ERRORS,,}" in
+  1|true|yes|on)
+    EXTRA_FLAGS+=(--ignore-certificate-errors --allow-running-insecure-content)
+    ;;
+esac
+
+exec chromium \
+  --no-sandbox \
+  --test-type \
+  --disable-blink-features=AutomationControlled \
+  --password-store=basic \
+  --no-first-run \
+  --no-default-browser-check \
+  --user-data-dir=/data \
+  "${EXTRA_FLAGS[@]}" \
+  --new-window \
+  "$@" >/dev/null 2>&1 &

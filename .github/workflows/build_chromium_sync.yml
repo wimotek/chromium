@@ -1,10 +1,11 @@
-name: Build and Push Sync Docker Image (Binary)
+name: Build and Push Sync Hub Docker Image (Go Native)
 
 on:
   push:
     branches: [ "main", "master" ]
     paths:
       - "chromium/chromium_sync/**"
+      - "chromium/common/hubcore/**"
       - ".github/workflows/build_chromium_sync.yml"
     tags:
       - "sync-v*"
@@ -16,7 +17,7 @@ on:
         type: string
         default: "linux/amd64,linux/arm64"
       extra_tag:
-        description: "Optional additional tag (e.g. sync-v1.0.0)"
+        description: "Optional additional tag (e.g. sync-v2.0.0)"
         required: false
         type: string
         default: ""
@@ -26,25 +27,27 @@ permissions:
   packages: write
 
 env:
-  WORKING_DIR: ./chromium/chromium_sync
+  BUILD_CONTEXT: ./chromium
+  DOCKERFILE_PATH: ./chromium/chromium_sync/Dockerfile
 
 jobs:
   build-and-push:
-    name: Build & Push Sync Binary Image (Docker Hub + GHCR)
+    name: Build & Push Go Native Sync Hub (Docker Hub + GHCR)
     runs-on: ubuntu-latest
 
     steps:
       - name: 检出仓库代码
         uses: actions/checkout@v4
 
-      - name: 构建前语法与脚本检查
+      - name: 安装 Go 1.23 并执行 hubcore 单元测试与构建检查
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: 构建前 Go 单元测试与静态检查
         run: |
-          bash -n ${{ env.WORKING_DIR }}/entrypoint.sh
-          python3 -m py_compile \
-            ${{ env.WORKING_DIR }}/app/backend/*.py \
-            ${{ env.WORKING_DIR }}/app/backend/core/*.py \
-            ${{ env.WORKING_DIR }}/app/backend/services/*.py \
-            ${{ env.WORKING_DIR }}/app/backend/routers/*.py
+          (cd chromium/common/hubcore && go mod tidy && go test ./... -v)
+          (cd chromium/chromium_sync/app/backend && mkdir -p webui/dist && touch webui/dist/.gitkeep && go mod tidy && go vet ./...)
 
       - name: 设置 QEMU
         uses: docker/setup-qemu-action@v3
@@ -115,38 +118,41 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME || 'wimotek' }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: 编译并推送闭源二进制 Sync 镜像
+      - name: 交叉编译并推送 Go 原生 Sync Hub 镜像
         uses: docker/build-push-action@v6
         with:
-          context: ${{ env.WORKING_DIR }}
-          file: ${{ env.WORKING_DIR }}/Dockerfile
+          context: ${{ env.BUILD_CONTEXT }}
+          file: ${{ env.DOCKERFILE_PATH }}
           platforms: ${{ steps.meta.outputs.platforms }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           labels: |
-            org.opencontainers.image.title=Chromium Sync Hub (Binary)
+            org.opencontainers.image.title=Chromium Sync Hub (Go Native + hubcore)
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
 
-      - name: 校验 linux/amd64 二进制运行时镜像与无源码残留
+      - name: 校验 linux/amd64 纯 Go 运行时镜像
         uses: docker/build-push-action@v6
         with:
-          context: ${{ env.WORKING_DIR }}
-          file: ${{ env.WORKING_DIR }}/Dockerfile
+          context: ${{ env.BUILD_CONTEXT }}
+          file: ${{ env.DOCKERFILE_PATH }}
           platforms: linux/amd64
           load: true
-          tags: sync-binary-verify:local
+          tags: sync-go-verify:local
           cache-from: type=gha
 
-      - name: 执行容器内二进制自检
+      - name: 执行容器内单二进制自检、零 Shell 校验与内嵌前端导出验证
         run: |
-          docker run --rm --entrypoint sh sync-binary-verify:local -c '
+          docker run --rm --entrypoint sh sync-go-verify:local -c '
             set -e
-            PY_LEFT=$(find /app/backend -type f \( -name "*.py" -o -name "*.pyc" -o -name "*.c" -o -name "*.pyx" \) | wc -l)
-            echo "Backend source/intermediate files found: ${PY_LEFT}"
-            test "${PY_LEFT}" = "0"
+            test ! -d /opt/venv
+            test ! -f /entrypoint.sh
+            test ! -d /app/frontend/dist
             test -x /app/backend/chromium-sync
-            DATA_DIR=/tmp/verify_sync /app/backend/chromium-sync --self-test
+            /app/backend/chromium-sync --version
+            /app/backend/chromium-sync --self-test
+            /app/backend/chromium-sync --export-frontend /tmp/exported_ui
+            test -f /tmp/exported_ui/index.html
           '

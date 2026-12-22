@@ -1,1 +1,0 @@
-# Commercial Modular Domain Package

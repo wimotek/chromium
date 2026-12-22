@@ -1,0 +1,438 @@
+package api
+
+import (
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/gorilla/websocket"
+	"github.com/wimotek/chromium-sync-saas/internal/billing"
+	"github.com/wimotek/chromium-sync-saas/internal/config"
+	"github.com/wimotek/chromium-sync-saas/internal/geoip"
+	"github.com/wimotek/chromium-sync-saas/internal/notify"
+	"github.com/wimotek/chromium-sync-saas/internal/store"
+	"github.com/wimotek/chromium-sync-saas/internal/syncer"
+	"github.com/wimotek/chromium-sync-saas/internal/tunnel"
+	"github.com/wimotek/chromium-sync-saas/webui"
+	"github.com/wimotek/hubcore/pkg/cache"
+	"github.com/wimotek/hubcore/pkg/edgeagent"
+	"github.com/wimotek/hubcore/pkg/hubnet"
+)
+
+type ctxKey string
+
+const userCtxKey ctxKey = "saas_user"
+
+// Server wires all HTTP, WebSocket, CDP Gateway, and MCP routes for the multi-tenant SaaS Hub.
+type Server struct {
+	cfg      *config.Config
+	store    *store.Store
+	cache    *cache.Manager
+	billing  *billing.Service
+	tunnel   *tunnel.Manager
+	syncer   *syncer.Service
+	notify   *notify.Service
+	geoip    *geoip.Service
+	tickets  *edgeagent.SessionTicketManager
+	upgrader websocket.Upgrader
+	mux      *http.ServeMux
+}
+
+func NewServer(
+	cfg *config.Config,
+	st *store.Store,
+	cm *cache.Manager,
+	bs *billing.Service,
+	tm *tunnel.Manager,
+	ss *syncer.Service,
+	ns *notify.Service,
+	gs *geoip.Service,
+) *Server {
+	s := &Server{
+		cfg:     cfg,
+		store:   st,
+		cache:   cm,
+		billing: bs,
+		tunnel:  tm,
+		syncer:  ss,
+		notify:  ns,
+		geoip:   gs,
+		tickets: edgeagent.NewSessionTicketManager(cfg.JWTSecret),
+		upgrader: websocket.Upgrader{
+			ReadBufferSize:  64 * 1024,
+			WriteBufferSize: 64 * 1024,
+			CheckOrigin: func(r *http.Request) bool {
+				origin := strings.TrimSpace(r.Header.Get("Origin"))
+				if origin == "" {
+					return true
+				}
+				return strings.Contains(origin, r.Host) || (cfg.PublicURL != "" && strings.HasPrefix(cfg.PublicURL, origin))
+			},
+		},
+		mux: http.NewServeMux(),
+	}
+	s.registerRoutes()
+	return s
+}
+
+func (s *Server) registerRoutes() {
+	m := s.mux
+
+	// Health
+	m.HandleFunc("GET /health", s.handleHealth)
+
+	// Setup Wizard
+	m.HandleFunc("GET /api/setup/status", s.handleSetupStatus)
+	m.HandleFunc("POST /api/setup/test-db", s.handleSetupTestDB)
+	m.HandleFunc("POST /api/setup/test-redis", s.handleSetupTestRedis)
+	m.HandleFunc("POST /api/setup/test-smtp", s.handleSetupTestSMTP)
+	m.HandleFunc("POST /api/setup/complete", s.handleSetupComplete)
+
+	// Auth, Users, Profile, Referrals
+	m.HandleFunc("GET /api/auth/status", s.handleAuthStatus)
+	m.HandleFunc("GET /api/captcha", s.handleCaptcha)
+	m.HandleFunc("POST /api/auth/send-email-code", s.handleSendEmailCode)
+	m.HandleFunc("POST /api/register", s.handleRegister)
+	m.HandleFunc("POST /api/login", s.handleLogin)
+	m.HandleFunc("GET /api/profile", s.requireUser(s.handleGetProfile))
+	m.HandleFunc("GET /api/referrals/overview", s.requireUser(s.handleReferralOverview))
+	m.HandleFunc("POST /api/profile/rotate-credentials", s.requireUser(s.handleRotateCredentials))
+	m.HandleFunc("POST /api/user/password", s.requireUser(s.handleChangePassword))
+
+	// Announcements
+	m.HandleFunc("GET /api/announcements/public", s.handlePublicAnnouncements)
+	m.HandleFunc("GET /api/announcements", s.requireUser(s.handleUserAnnouncements))
+	m.HandleFunc("GET /api/admin/announcements", s.requireAdmin(s.handleAdminListAnnouncements))
+	m.HandleFunc("POST /api/admin/announcements", s.requireAdmin(s.handleAdminCreateAnnouncement))
+	m.HandleFunc("PUT /api/admin/announcements/{id}", s.requireAdmin(s.handleAdminUpdateAnnouncement))
+	m.HandleFunc("DELETE /api/admin/announcements/{id}", s.requireAdmin(s.handleAdminDeleteAnnouncement))
+
+	// Audit Logs
+	m.HandleFunc("GET /api/audit/logs", s.requireUser(s.handleAuditLogs))
+	m.HandleFunc("GET /api/audit/export", s.requireUser(s.handleAuditExport))
+
+	// Plans, Billing, Promos & Recharges
+	m.HandleFunc("GET /api/plans", s.handleListPlans)
+	m.HandleFunc("POST /api/plans/subscribe", s.requireUser(s.handleSubscribePlan))
+	m.HandleFunc("GET /api/billing/overview", s.requireUser(s.handleBillingOverview))
+	m.HandleFunc("POST /api/billing/promo/monthly-claim", s.requireUser(s.handleMonthlyClaim))
+	m.HandleFunc("POST /api/billing/promo/daily-checkin", s.requireUser(s.handleDailyCheckin))
+	m.HandleFunc("POST /api/billing/recharge/create", s.requireUser(s.handleCreateRechargeOrder))
+	m.HandleFunc("GET /api/billing/recharge/orders", s.requireUser(s.handleListMyRechargeOrders))
+	m.HandleFunc("GET /api/billing/recharge/orders/{order_no}", s.requireUser(s.handleGetMyRechargeOrder))
+	m.HandleFunc("POST /api/billing/recharge/orders/{order_no}/cancel", s.requireUser(s.handleCancelMyRechargeOrder))
+	m.HandleFunc("POST /api/billing/recharge/{order_no}/sandbox-pay", s.requireUser(s.handleSandboxPay))
+	m.HandleFunc("POST /api/billing/recharge/notify/{channel}", s.handlePaymentWebhook)
+	m.HandleFunc("POST /api/billing/recharge", s.requireUser(s.handleQuickRecharge))
+
+	// Shared Node Market, Leases & Traffic
+	m.HandleFunc("GET /api/market/nodes", s.requireUser(s.handleListMarketNodes))
+	m.HandleFunc("POST /api/market/nodes/{id}/lease", s.requireUser(s.handleLeaseMarketNode))
+	m.HandleFunc("POST /api/market/lease/batch-random", s.requireUser(s.handleBatchRandomLease))
+	m.HandleFunc("GET /api/leases", s.requireUser(s.handleListMyLeases))
+	m.HandleFunc("POST /api/leases/{id}/stop", s.requireUser(s.handleStopLease))
+	m.HandleFunc("GET /api/traffic/summary", s.requireUser(s.handleTrafficSummary))
+
+	// Tenant Nodes & Edge Agent Reverse Tunnel
+	m.HandleFunc("GET /api/node-groups", s.requireUser(s.handleNodeGroups))
+	m.HandleFunc("GET /api/nodes", s.requireUser(s.handleListNodes))
+	m.HandleFunc("PUT /api/nodes/{id}", s.requireUser(s.handleUpdateNode))
+	m.HandleFunc("POST /api/nodes/{id}/share", s.requireUser(s.handleUpdateNodeShare))
+	m.HandleFunc("DELETE /api/nodes/{id}", s.requireUser(s.handleDeleteNode))
+	m.HandleFunc("GET /api/nodes/detect-mode", s.handleDetectMode)
+	m.HandleFunc("POST /api/nodes/detect-mode", s.handleDetectMode)
+	m.HandleFunc("POST /api/nodes/auto-register", s.handleAutoRegister)
+	m.HandleFunc("GET /api/nodes/reverse-tunnel", s.handleReverseTunnelWS)
+	m.HandleFunc("GET /api/nodes/{id}/cookie-details", s.requireUser(s.handleNodeCookieDetails))
+	m.HandleFunc("POST /api/nodes/{id}/probe", s.requireUser(s.handleNodeProbe))
+	m.HandleFunc("POST /api/nodes/{id}/toggle-tunnel", s.requireUser(s.handleNodeToggleTunnel))
+	m.HandleFunc("POST /api/nodes/{id}/toggle-source", s.requireUser(s.handleNodeToggleSource))
+	m.HandleFunc("POST /api/nodes/{id}/toggle-enabled", s.requireUser(s.handleNodeToggleEnabled))
+	m.HandleFunc("POST /api/nodes/{id}/detect-region", s.requireUser(s.handleNodeDetectRegion))
+	m.HandleFunc("POST /api/nodes/{id}/toggle-api", s.requireUser(s.handleNodeToggleAPI))
+
+	// Sync Policies & Cookie Policy & Logs
+	m.HandleFunc("GET /api/sync/policies", s.requireUser(s.handleListSyncPolicies))
+	m.HandleFunc("POST /api/sync/policies", s.requireUser(s.handleCreateSyncPolicy))
+	m.HandleFunc("PUT /api/sync/policies/{id}", s.requireUser(s.handleUpdateSyncPolicy))
+	m.HandleFunc("DELETE /api/sync/policies/{id}", s.requireUser(s.handleDeleteSyncPolicy))
+	m.HandleFunc("POST /api/sync/policies/{id}/toggle", s.requireUser(s.handleToggleSyncPolicy))
+	m.HandleFunc("POST /api/sync/policies/{id}/run", s.requireUser(s.handleRunSyncPolicy))
+	m.HandleFunc("GET /api/cookie-policy", s.requireUser(s.handleGetCookiePolicy))
+	m.HandleFunc("POST /api/cookie-policy", s.requireUser(s.handleSaveCookiePolicy))
+	m.HandleFunc("POST /api/cookie-policy/cleanup-now", s.requireUser(s.handleCleanupNow))
+	m.HandleFunc("GET /api/sync/logs", s.requireUser(s.handleListSyncLogs))
+	m.HandleFunc("DELETE /api/sync/logs", s.requireUser(s.handleClearSyncLogs))
+
+	// Notifications
+	m.HandleFunc("GET /api/notifications/channels", s.requireAdmin(s.handleListNotifyChannels))
+	m.HandleFunc("POST /api/notifications/channels/{channel_id}", s.requireAdmin(s.handleSaveNotifyChannel))
+	m.HandleFunc("POST /api/notifications/channels/{channel_id}/test", s.requireAdmin(s.handleTestNotifyChannel))
+	m.HandleFunc("GET /api/notifications/settings", s.requireAdmin(s.handleGetNotifySettings))
+	m.HandleFunc("POST /api/notifications/settings", s.requireAdmin(s.handleSaveNotifySettings))
+	m.HandleFunc("POST /api/notifications/test-email", s.requireAdmin(s.handleTestNotifyEmail))
+
+	// Admin & System
+	m.HandleFunc("GET /api/admin/settings", s.requireAdmin(s.handleAdminGetSettings))
+	m.HandleFunc("POST /api/admin/settings", s.requireAdmin(s.handleAdminSaveSettings))
+	m.HandleFunc("GET /api/admin/overview", s.requireAdmin(s.handleAdminOverview))
+	m.HandleFunc("GET /api/admin/users", s.requireAdmin(s.handleAdminListUsers))
+	m.HandleFunc("POST /api/admin/users", s.requireAdmin(s.handleAdminCreateUser))
+	m.HandleFunc("PUT /api/admin/users/{uid}", s.requireAdmin(s.handleAdminUpdateUser))
+	m.HandleFunc("DELETE /api/admin/users/{uid}", s.requireAdmin(s.handleAdminDeleteUser))
+	m.HandleFunc("GET /api/admin/referrals", s.requireAdmin(s.handleAdminListReferrals))
+	m.HandleFunc("GET /api/admin/levels", s.requireAdmin(s.handleAdminListLevels))
+	m.HandleFunc("PUT /api/admin/levels/{id}", s.requireAdmin(s.handleAdminUpdateLevel))
+	m.HandleFunc("POST /api/admin/levels/evaluate", s.requireAdmin(s.handleAdminEvaluateLevels))
+	m.HandleFunc("PUT /api/admin/plans/{pid}", s.requireAdmin(s.handleAdminUpdatePlan))
+	m.HandleFunc("POST /api/admin/leases/{id}/revoke", s.requireAdmin(s.handleAdminRevokeLease))
+	m.HandleFunc("GET /api/admin/recharges", s.requireAdmin(s.handleAdminListRecharges))
+	m.HandleFunc("POST /api/admin/recharges/{id}/confirm", s.requireAdmin(s.handleAdminConfirmRecharge))
+	m.HandleFunc("POST /api/admin/recharges/{id}/query", s.requireAdmin(s.handleAdminQueryRecharge))
+	m.HandleFunc("POST /api/admin/recharges/{id}/cancel", s.requireAdmin(s.handleAdminCancelRecharge))
+	m.HandleFunc("POST /api/admin/recharges/{id}/refund", s.requireAdmin(s.handleAdminRefundRecharge))
+	m.HandleFunc("DELETE /api/admin/recharges/{id}", s.requireAdmin(s.handleAdminDeleteRecharge))
+	m.HandleFunc("GET /api/system/cache/status", s.requireAdmin(s.handleCacheStatus))
+	m.HandleFunc("POST /api/system/cache/test", s.requireAdmin(s.handleCacheTest))
+	m.HandleFunc("POST /api/system/cache/reload", s.requireAdmin(s.handleCacheReload))
+	m.HandleFunc("GET /api/admin/geoip/status", s.requireAdmin(s.handleGeoIPStatus))
+	m.HandleFunc("POST /api/admin/geoip/update", s.requireAdmin(s.handleGeoIPUpdate))
+
+	// Open API v1, CDP Gateway & Native MCP Streamable HTTP
+	m.HandleFunc("GET /api/v1/nodes", s.requireAPIUser(s.handleV1Nodes))
+	m.HandleFunc("GET /api/v1/nodes/{id}/cookies", s.requireAPIUser(s.handleV1GetCookies))
+	m.HandleFunc("POST /api/v1/nodes/{id}/cookies", s.requireAPIUser(s.handleV1SetCookies))
+	m.HandleFunc("POST /api/v1/sync", s.requireAPIUser(s.handleV1Sync))
+
+	m.HandleFunc("GET /cdp/{id}/json/version", s.requireAPIUser(s.handleCDPVersion))
+	m.HandleFunc("GET /cdp/{id}/json/list", s.requireAPIUser(s.handleCDPList))
+	m.HandleFunc("GET /cdp/{id}/json", s.requireAPIUser(s.handleCDPList))
+	m.HandleFunc("GET /cdp/{id}/ws", s.requireAPIUser(s.handleCDPWebSocket))
+
+	m.HandleFunc("POST /mcp", s.requireAPIUser(s.handleMCP))
+	m.HandleFunc("GET /mcp", s.requireAPIUser(s.handleMCP))
+	m.HandleFunc("DELETE /mcp", s.requireAPIUser(s.handleMCP))
+	m.HandleFunc("POST /mcp/", s.requireAPIUser(s.handleMCP))
+	m.HandleFunc("GET /mcp/", s.requireAPIUser(s.handleMCP))
+	m.HandleFunc("DELETE /mcp/", s.requireAPIUser(s.handleMCP))
+
+	// Frontend SPA
+	m.HandleFunc("/", s.handleSPA)
+}
+
+func (s *Server) Handler() http.Handler {
+	return s.securityAndRateLimitMiddleware(s.gzipMiddleware(s.mux))
+}
+
+func (s *Server) securityAndRateLimitMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+
+		// Reflect only same-origin or explicitly configured public URL (never wildcard on authenticated routes)
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			if strings.Contains(origin, r.Host) || (s.cfg.PublicURL != "" && strings.HasPrefix(s.cfg.PublicURL, origin)) {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Vary", "Origin")
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, Mcp-Session-Id")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+			}
+		}
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+
+		// Rate limit API endpoints (skip WebSocket upgrades & health)
+		if strings.HasPrefix(r.URL.Path, "/api/") && !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			ip := hubnet.GetClientIP(r)
+			cnt, rem := s.cache.IncrWindow(r.Context(), "saas_ip:"+ip, time.Minute)
+			if cnt > int64(s.cfg.RateLimitPerMin) {
+				w.Header().Set("Retry-After", strconv.FormatInt(rem, 10))
+				writeError(w, http.StatusTooManyRequests, "请求过于频繁，请稍后重试")
+				return
+			}
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+type gzipResponseWriter struct {
+	io.Writer
+	http.ResponseWriter
+}
+
+func (g *gzipResponseWriter) Write(b []byte) (int, error) {
+	return g.Writer.Write(b)
+}
+
+func (s *Server) gzipMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") || !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("Content-Encoding", "gzip")
+		gz := gzip.NewWriter(w)
+		defer gz.Close()
+		next.ServeHTTP(&gzipResponseWriter{Writer: gz, ResponseWriter: w}, r)
+	})
+}
+
+// --- JWT & Auth Middlewares ---
+
+func (s *Server) issueJWT(u *store.User) (string, error) {
+	claims := jwt.MapClaims{
+		"sub":  u.ID,
+		"user": u.Username,
+		"role": u.Role,
+		"exp":  time.Now().Add(7 * 24 * time.Hour).Unix(),
+		"iat":  time.Now().Unix(),
+	}
+	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	return tok.SignedString([]byte(s.cfg.JWTSecret))
+}
+
+func (s *Server) parseJWTUser(tokenStr string) *store.User {
+	tok, err := jwt.Parse(tokenStr, func(t *jwt.Token) (any, error) {
+		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
+			return nil, jwt.ErrSignatureInvalid
+		}
+		return []byte(s.cfg.JWTSecret), nil
+	})
+	if err != nil || !tok.Valid {
+		return nil
+	}
+	claims, ok := tok.Claims.(jwt.MapClaims)
+	if !ok {
+		return nil
+	}
+	subF, ok := claims["sub"].(float64)
+	if !ok || subF <= 0 {
+		return nil
+	}
+	u, err := s.store.GetUserByID(int64(subF))
+	if err != nil || u == nil || u.Status != "active" {
+		return nil
+	}
+	return u
+}
+
+func extractBearer(r *http.Request) string {
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+		return strings.TrimSpace(auth[7:])
+	}
+	if q := strings.TrimSpace(r.URL.Query().Get("token")); q != "" {
+		return q
+	}
+	return ""
+}
+
+func (s *Server) requireUser(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		tok := extractBearer(r)
+		if tok == "" {
+			writeError(w, http.StatusUnauthorized, "未提供登录凭证")
+			return
+		}
+		u := s.parseJWTUser(tok)
+		if u == nil {
+			writeError(w, http.StatusUnauthorized, "登录凭证无效或账户已被禁用")
+			return
+		}
+		next(w, r.WithContext(context.WithValue(r.Context(), userCtxKey, u)))
+	}
+}
+
+func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
+	return s.requireUser(func(w http.ResponseWriter, r *http.Request) {
+		u := currentUser(r)
+		if u == nil || u.Role != "admin" {
+			writeError(w, http.StatusForbidden, "需要平台管理员权限")
+			return
+		}
+		next(w, r)
+	})
+}
+
+func (s *Server) requireAPIUser(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimSpace(r.Header.Get("X-API-Key"))
+		if key == "" {
+			key = strings.TrimSpace(r.URL.Query().Get("api_key"))
+		}
+		if key == "" {
+			key = extractBearer(r)
+		}
+		if key == "" {
+			writeError(w, http.StatusUnauthorized, "缺少 API Key 或 Bearer Token")
+			return
+		}
+		if u, err := s.store.GetUserByAPIKey(key); err == nil && u != nil && u.Status == "active" {
+			next(w, r.WithContext(context.WithValue(r.Context(), userCtxKey, u)))
+			return
+		}
+		if u := s.parseJWTUser(key); u != nil {
+			next(w, r.WithContext(context.WithValue(r.Context(), userCtxKey, u)))
+			return
+		}
+		writeError(w, http.StatusUnauthorized, "API Key 或 Token 无效")
+	}
+}
+
+func currentUser(r *http.Request) *store.User {
+	if u, ok := r.Context().Value(userCtxKey).(*store.User); ok {
+		return u
+	}
+	return nil
+}
+
+// --- Shared JSON & Path Helpers ---
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]any{"detail": msg, "error": msg})
+}
+
+func decodeJSON(r *http.Request, dst any) error {
+	defer r.Body.Close()
+	return json.NewDecoder(io.LimitReader(r.Body, 4*1024*1024)).Decode(dst)
+}
+
+func pathID(r *http.Request, name string) (int64, bool) {
+	id, err := strconv.ParseInt(strings.TrimSpace(r.PathValue(name)), 10, 64)
+	return id, err == nil && id > 0
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":         "ok",
+		"edition":        "saas-go",
+		"version":        s.cfg.Version,
+		"db_type":        s.store.DBType(),
+		"cache_backend":  s.cache.Status().Backend,
+		"setup_required": s.store.IsSetupRequired(s.cfg),
+	})
+}
+
+func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
+	hubnet.ServeEmbeddedSPA(w, r, webui.DistFS(), s.cfg.FrontendDistDir, s.cfg.ServeFrontend, map[string]any{
+		"service": "Wimotek Chromium Sync SaaS Hub (Go Native API Mode)",
+		"version": s.cfg.Version,
+		"mode":    "api-only",
+	})
+}

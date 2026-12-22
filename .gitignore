@@ -1,12 +1,5 @@
 node_modules/
-build/
 dist/
-coverage/
-.DS_Store
 *.log
 .env*
 !.env.example
-chromium/chromium_novnc/desktop/
-chromium/chromium_kasmvnc/desktop/
-chromium/chromium_novnc/edge_node_client.py
-chromium/chromium_kasmvnc/edge_node_client.py

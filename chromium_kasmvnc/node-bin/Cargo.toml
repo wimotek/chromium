@@ -1,0 +1,19 @@
+[package]
+name = "chromium-kasmvnc"
+version = "2.1.0"
+edition = "2021"
+description = "Thin Rust supervisor & edge agent binary for Wimotek Chromium KasmVNC node"
+
+[[bin]]
+name = "chromium-kasmvnc"
+path = "src/main.rs"
+
+[dependencies]
+edge-node-core = { path = "../../common/edge-node-rust" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
