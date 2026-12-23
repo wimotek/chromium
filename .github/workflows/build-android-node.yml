@@ -6,7 +6,7 @@ on:
       - main
       - master
     paths:
-      - "chromium/chromium_android/**"
+      - "chromium_android/**"
       - ".github/workflows/build-android-node.yml"
     tags:
       - "android-v*"
@@ -25,6 +25,9 @@ on:
 
 permissions:
   contents: write
+
+env:
+  WORKING_DIR: ./chromium_android
 
 jobs:
   build-android:
@@ -99,15 +102,15 @@ jobs:
           echo "should_release=$SHOULD" >> "$GITHUB_OUTPUT"
 
       - name: Build Android Release APK
-        working-directory: chromium/chromium_android
+        working-directory: ${{ env.WORKING_DIR }}
         run: gradle assembleRelease --no-daemon -PappVersionCode=${{ github.run_number }} -PappVersionName=${{ steps.rel_meta.outputs.app_version }}
 
       - name: Package release assets & SHA256SUMS
         run: |
           mkdir -p release_assets_android
-          cp chromium/chromium_android/app/build/outputs/apk/release/app-release.apk \
+          cp "${WORKING_DIR}/app/build/outputs/apk/release/app-release.apk" \
             release_assets_android/WimotekEdgeNode-android.apk
-          cp chromium/chromium_android/README.md release_assets_android/README.md
+          cp "${WORKING_DIR}/README.md" release_assets_android/README.md
           (cd release_assets_android && sha256sum WimotekEdgeNode-android.apk > SHA256SUMS.txt)
           ls -lh release_assets_android/
           cat release_assets_android/SHA256SUMS.txt

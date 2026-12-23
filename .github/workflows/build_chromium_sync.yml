@@ -4,8 +4,8 @@ on:
   push:
     branches: [ "main", "master" ]
     paths:
-      - "chromium/chromium_sync/**"
-      - "chromium/common/hubcore/**"
+      - "chromium_sync/**"
+      - "common/hubcore/**"
       - ".github/workflows/build_chromium_sync.yml"
     tags:
       - "sync-v*"
@@ -27,8 +27,8 @@ permissions:
   packages: write
 
 env:
-  BUILD_CONTEXT: ./chromium
-  DOCKERFILE_PATH: ./chromium/chromium_sync/Dockerfile
+  BUILD_CONTEXT: .
+  WORKING_DIR: ./chromium_sync
 
 jobs:
   build-and-push:
@@ -46,8 +46,8 @@ jobs:
 
       - name: 构建前 Go 单元测试与静态检查
         run: |
-          (cd chromium/common/hubcore && go mod tidy && go test ./... -v)
-          (cd chromium/chromium_sync/app/backend && mkdir -p webui/dist && touch webui/dist/.gitkeep && go mod tidy && go vet ./...)
+          (cd common/hubcore && go mod tidy && go test ./... -v)
+          (cd "${WORKING_DIR}/app/backend" && mkdir -p webui/dist && touch webui/dist/.gitkeep && go mod tidy && go vet ./...)
 
       - name: 设置 QEMU
         uses: docker/setup-qemu-action@v3
@@ -122,7 +122,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: ${{ env.BUILD_CONTEXT }}
-          file: ${{ env.DOCKERFILE_PATH }}
+          file: ${{ env.WORKING_DIR }}/Dockerfile
           platforms: ${{ steps.meta.outputs.platforms }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
@@ -137,7 +137,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: ${{ env.BUILD_CONTEXT }}
-          file: ${{ env.DOCKERFILE_PATH }}
+          file: ${{ env.WORKING_DIR }}/Dockerfile
           platforms: linux/amd64
           load: true
           tags: sync-go-verify:local

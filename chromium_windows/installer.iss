@@ -12,7 +12,7 @@ DefaultGroupName=Wimotek Edge CDP Node
 AllowNoIcons=yes
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
-OutputDir=..\..\release_assets
+OutputDir=..\release_assets
 OutputBaseFilename=WimotekEdgeNode-Setup-win64
 Compression=lzma2
 SolidCompression=yes
@@ -28,7 +28,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
-Source: "..\..\release_stage\WimotekEdgeNode\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\release_stage\WimotekEdgeNode\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\Wimotek Edge CDP Node"; Filename: "{app}\WimotekEdgeNode.exe"

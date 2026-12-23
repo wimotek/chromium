@@ -4,10 +4,10 @@ on:
   push:
     branches: [ "main", "master" ]
     paths:
-      - "chromium/chromium_kasmvnc/**"
+      - "chromium_kasmvnc/**"
       - ".github/workflows/*kasm*.yml"
-      - "chromium/common/edge-node-rust/**"
-      - "chromium/common/desktop/**"
+      - "common/edge-node-rust/**"
+      - "common/desktop/**"
     tags: [ "v*.*.*" ]
   workflow_dispatch:
     inputs:
@@ -22,8 +22,8 @@ permissions:
   packages: write
 
 env:
-  BUILD_CONTEXT: ./chromium
-  DOCKERFILE_PATH: ./chromium/chromium_kasmvnc/Dockerfile
+  BUILD_CONTEXT: .
+  WORKING_DIR: ./chromium_kasmvnc
 
 jobs:
   build-kasmvnc:
@@ -100,7 +100,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: ${{ env.BUILD_CONTEXT }}
-          file: ${{ env.DOCKERFILE_PATH }}
+          file: ${{ env.WORKING_DIR }}/Dockerfile
           platforms: ${{ steps.meta.outputs.platforms }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
@@ -115,7 +115,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: ${{ env.BUILD_CONTEXT }}
-          file: ${{ env.DOCKERFILE_PATH }}
+          file: ${{ env.WORKING_DIR }}/Dockerfile
           platforms: linux/amd64
           load: true
           tags: kasmvnc-rust-verify:local
