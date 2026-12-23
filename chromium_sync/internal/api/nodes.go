@@ -422,21 +422,29 @@ func (s *Server) handleAutoRegister(w http.ResponseWriter, r *http.Request) {
 
 	existing, _ := s.store.GetNodeByUUID(req.NodeUUID)
 	if existing != nil {
-		ep := req.WSSEndpoint
+		prevEP := strings.TrimSpace(existing.WSSEndpoint)
+		if prevEP == "" {
+			prevEP = strings.TrimSpace(existing.RecommendedEndpoint)
+		}
+		prevSecret := existing.EdgeWSSSecret
+		ep := strings.TrimSpace(req.WSSEndpoint)
 		if ep == "" {
-			ep = req.RecommendedEndpoint
+			ep = strings.TrimSpace(req.RecommendedEndpoint)
 		}
 		if req.NetworkMode != "" {
 			_ = s.store.UpdateNodeNetwork(existing.ID, req.NetworkMode, req.RecommendedEndpoint, ep, v4, v6)
 		}
+		secretChanged := false
 		if req.EdgeWSSSecret != "" && req.EdgeWSSSecret != existing.EdgeWSSSecret {
 			existing.EdgeWSSSecret = req.EdgeWSSSecret
 			_ = s.store.UpdateNode(*existing)
+			secretChanged = prevSecret != req.EdgeWSSSecret
 		}
+		epChanged := ep != "" && ep != prevEP
 		var ticket string
 		if existing.ApprovalStatus == "approved" {
 			ticket, _ = s.tickets.Issue(existing.NodeUUID, edgeagent.DefaultTicketTTLSeconds)
-			if req.NetworkMode == "public_wss" && ep != "" && !s.tunnel.IsConnected(existing.ID) {
+			if req.NetworkMode == "public_wss" && ep != "" && (!s.tunnel.IsConnected(existing.ID) || epChanged || secretChanged) {
 				_ = s.tunnel.StartTunnel(existing.ID)
 			}
 		}

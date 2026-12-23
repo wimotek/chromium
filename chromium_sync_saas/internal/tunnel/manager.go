@@ -164,6 +164,7 @@ type Manager struct {
 	mu            sync.RWMutex
 	sessions      map[int64]*Session
 	publicCancels map[int64]context.CancelFunc
+	publicTargets map[int64]string
 	stopCh        chan struct{}
 }
 
@@ -172,6 +173,7 @@ func NewManager(st *store.Store) *Manager {
 		store:         st,
 		sessions:      make(map[int64]*Session),
 		publicCancels: make(map[int64]context.CancelFunc),
+		publicTargets: make(map[int64]string),
 		stopCh:        make(chan struct{}),
 	}
 	go m.watchdogLoop()
@@ -354,6 +356,30 @@ func (m *Manager) SendCommand(ctx context.Context, nodeID int64, action string, 
 	return sess.SendCommand(ctx, action, payload, timeout)
 }
 
+// EnsurePublicDialer starts a public_wss dialer only if none is running or if endpoint/secret changed.
+func (m *Manager) EnsurePublicDialer(nodeID int64) {
+	node, err := m.store.GetNode(nodeID)
+	if err != nil || node == nil {
+		return
+	}
+	ep := strings.TrimSpace(node.WSSEndpoint)
+	if ep == "" {
+		ep = strings.TrimSpace(node.RecommendedEndpoint)
+	}
+	if ep == "" {
+		return
+	}
+	target := ep + "\x00" + node.EdgeWSSSecret
+	m.mu.RLock()
+	_, running := m.publicCancels[nodeID]
+	sameTarget := m.publicTargets[nodeID] == target
+	m.mu.RUnlock()
+	if running && sameTarget {
+		return
+	}
+	m.StartPublicDialer(nodeID)
+}
+
 func (m *Manager) StartPublicDialer(nodeID int64) {
 	node, err := m.store.GetNode(nodeID)
 	if err != nil || node == nil {
@@ -366,10 +392,12 @@ func (m *Manager) StartPublicDialer(nodeID int64) {
 	if ep == "" {
 		return
 	}
+	target := ep + "\x00" + node.EdgeWSSSecret
 	m.StopPublicDialer(nodeID)
 	ctx, cancel := context.WithCancel(context.Background())
 	m.mu.Lock()
 	m.publicCancels[nodeID] = cancel
+	m.publicTargets[nodeID] = target
 	m.mu.Unlock()
 
 	go func() {
@@ -427,6 +455,7 @@ func (m *Manager) StopPublicDialer(nodeID int64) {
 		c()
 		delete(m.publicCancels, nodeID)
 	}
+	delete(m.publicTargets, nodeID)
 	m.mu.Unlock()
 }
 
@@ -477,6 +506,9 @@ func (m *Manager) Stop() {
 	for id, c := range m.publicCancels {
 		c()
 		delete(m.publicCancels, id)
+	}
+	for id := range m.publicTargets {
+		delete(m.publicTargets, id)
 	}
 	for id, s := range m.sessions {
 		s.Close()

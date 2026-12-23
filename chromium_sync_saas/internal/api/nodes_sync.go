@@ -273,6 +273,9 @@ func (s *Server) handleAutoRegister(w http.ResponseWriter, r *http.Request) {
 		body.ClientType = "desktop"
 	}
 
+	if body.WSSPort <= 0 {
+		body.WSSPort = 9443
+	}
 	clientIP := hubnet.GetClientIP(r)
 	probe := edgeagent.DetectNetworkMode(r.Context(), edgeagent.ProbeRequest{
 		PublicIPv4: body.PublicIPv4,
@@ -291,7 +294,9 @@ func (s *Server) handleAutoRegister(w http.ResponseWriter, r *http.Request) {
 		existing.ConnType = probe.NetworkMode
 		existing.RecommendedEndpoint = probe.RecommendedEndpoint
 		existing.WSSEndpoint = probe.RecommendedEndpoint
-		existing.EdgeWSSSecret = body.EdgeWSSSecret
+		if strings.TrimSpace(body.EdgeWSSSecret) != "" {
+			existing.EdgeWSSSecret = body.EdgeWSSSecret
+		}
 		existing.LastIP = clientIP
 		if probe.IPv4Reachable {
 			existing.IPv4Reachable = 1
@@ -347,7 +352,7 @@ func (s *Server) handleAutoRegister(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if probe.NetworkMode == "public_wss" && probe.RecommendedEndpoint != "" {
-		s.tunnel.StartPublicDialer(nodeID)
+		s.tunnel.EnsurePublicDialer(nodeID)
 	}
 
 	ticket, _ := s.tickets.Issue(body.NodeUUID, edgeagent.DefaultTicketTTLSeconds, owner.ID)
