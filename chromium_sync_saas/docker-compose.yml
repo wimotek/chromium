@@ -9,56 +9,72 @@ services:
     container_name: cdp_sync_saas_hub
     restart: unless-stopped
     ports:
-      # 注意：ports 中的 ${...} 在宿主机解析，只读取同目录 .env 文件或启动命令传入的环境变量（不能引用下方 environment: 里写死的值）。
-      # - HUB_BIND_ADDR：宿主机绑定网卡，默认 0.0.0.0；前置 Nginx/宝塔反代时建议设 127.0.0.1（如 HUB_BIND_ADDR=127.0.0.1 docker compose up -d）
+      # 注意：ports 中的 ${...} 在宿主机解析，只读取同目录 .env 文件或启动命令传入的环境变量。
+      # - HUB_BIND_ADDR：宿主机绑定网卡，默认 0.0.0.0；前置 Nginx/宝塔反代时建议设 127.0.0.1
       # - HUB_HOST_PORT：宿主机对外暴露端口，未设置时依次回退 HUB_EXTERNAL_PORT -> HUB_PORT -> 8443
       - "${HUB_BIND_ADDR:-0.0.0.0}:${HUB_HOST_PORT:-${HUB_EXTERNAL_PORT:-${HUB_PORT:-8443}}}:${HUB_PORT:-8443}"
     volumes:
       # 持久化目录：单二进制内建纯 Go 引导自动修正属主为 hubuser(1000:1000) 并降权运行（无需 entrypoint.sh）
       - ./data:/data
+      # 可选：自定义 SSL 证书目录（仅一体模式 HUB_SERVE_FRONTEND=true 加载；外部面板托管 TLS 时可注释）
       - ./certs:/certs:ro
-    # 如需以命令行参数直接开启前后端分离纯 API 模式，可取消注释：
+    # 可选：如需以命令行参数直接开启前后端分离纯 API 模式，可取消注释：
     # command: ["--api-only"]
     environment:
+      # ===== 核心监听与分离模式 =====
+      # 监听地址（默认 "::" 双栈监听；未开启 IPv6 时自动回退 0.0.0.0）
       - HUB_HOST=${HUB_HOST:-::}
+      # 容器内部监听端口（默认 8443）
       - HUB_PORT=${HUB_PORT:-8443}
       # true=单二进制直接托管内嵌 Vue 3 SaaS 前端+内置TLS；false(或传参 --api-only)=前后端分离纯 API/WS(HTTP)
       - HUB_SERVE_FRONTEND=${HUB_SERVE_FRONTEND:-true}
-      # 可选：指定外部前端静态目录热覆盖（留空默认服务单二进制内嵌包；可用 --export-frontend /out 导出给 Nginx/CDN 单独部署）
-      - FRONTEND_DIST_DIR=${FRONTEND_DIST_DIR:-}
-      - HUB_EXTERNAL_PORT=${HUB_EXTERNAL_PORT:-}
-      - HUB_PUBLIC_HOST=${HUB_PUBLIC_HOST:-}
-      # SaaS 开放运营与平台差价抽成配置
-      - SAAS_ALLOW_PUBLIC_REGISTER=${SAAS_ALLOW_PUBLIC_REGISTER:-true}
-      - SAAS_ALLOW_SELF_RECHARGE=${SAAS_ALLOW_SELF_RECHARGE:-true}
-      # 平台加价率（基点 bps：2000 = 买家在卖家底价基础上加价 20%，差价归平台利润）
-      - SAAS_PLATFORM_FEE_BPS=${SAAS_PLATFORM_FEE_BPS:-2000}
-      # 新注册用户赠送体验余额（单位：毫厘 0.0001 元；50000 = 5.00 元）
-      - SAAS_WELCOME_BONUS_UNITS=${SAAS_WELCOME_BONUS_UNITS:-50000}
-      # 主数据库与高速缓存配置（Go 原生 SQLite WAL / MySQL + Redis）
-      - DB_TYPE=${DB_TYPE:-sqlite}
-      - MYSQL_HOST=${MYSQL_HOST:-127.0.0.1}
-      - MYSQL_PORT=${MYSQL_PORT:-3306}
-      - MYSQL_USER=${MYSQL_USER:-root}
-      - MYSQL_PASSWORD=${MYSQL_PASSWORD:-}
-      - MYSQL_DATABASE=${MYSQL_DATABASE:-chromium_sync_saas}
-      - REDIS_URL=${REDIS_URL:-}
-      - REDIS_KEY_PREFIX=${REDIS_KEY_PREFIX:-wmtk_saas:}
-      # wimotek/Oauth 统一登录 (OIDC 1.0 + PKCE S256，仅需 4 个参数，端点自动发现)
-      - OAUTH_ISSUER=${OAUTH_ISSUER:-https://auth.wimotek.com}
-      - OAUTH_CLIENT_ID=${OAUTH_CLIENT_ID:-}
-      - OAUTH_CLIENT_SECRET=${OAUTH_CLIENT_SECRET:-}
-      - OAUTH_REDIRECT_URI=${OAUTH_REDIRECT_URI:-}
-      - ALLOW_NEW_USER_REGISTRATION=${ALLOW_NEW_USER_REGISTRATION:-true}
-      # MCP / CDP 网关默认选路策略与三项必做保护
-      - ROUTER_DEFAULT_STRATEGY=${ROUTER_DEFAULT_STRATEGY:-health_first}
-      - ROUTER_FAILURE_THRESHOLD=${ROUTER_FAILURE_THRESHOLD:-3}
-      - ROUTER_OPEN_COOLDOWN_SEC=${ROUTER_OPEN_COOLDOWN_SEC:-30}
-      - ROUTER_PROBE_TIMEOUT_SEC=${ROUTER_PROBE_TIMEOUT_SEC:-3}
-      - ROUTER_STICKY_TTL_MIN=${ROUTER_STICKY_TTL_MIN:-30}
-      - EDGE_AGENT_ALLOW_NON_PUBLIC_PROBE=${EDGE_AGENT_ALLOW_NON_PUBLIC_PROBE:-false}
+
+      # ===== 可选：外部前端覆盖与对外地址推导 =====
+      # 可选：指定外部前端静态目录热覆盖（留空默认服务单二进制内嵌包；可用 --export-frontend /out 导出）
+      # - FRONTEND_DIST_DIR=${FRONTEND_DIST_DIR:-}
+      # 可选：宿主机对外映射端口（留空自动从 Host/X-Forwarded-* 请求头提取）
+      # - HUB_EXTERNAL_PORT=${HUB_EXTERNAL_PORT:-}
+      # 可选：强制指定对外拼接域名/IP（适用于多级反代改写 Host 时）
+      # - HUB_PUBLIC_HOST=${HUB_PUBLIC_HOST:-}
+
+      # ===== 可选：SaaS 开放运营与平台差价抽成（也可在管理后台动态调整）=====
+      # - SAAS_ALLOW_PUBLIC_REGISTER=${SAAS_ALLOW_PUBLIC_REGISTER:-true}
+      # - SAAS_ALLOW_SELF_RECHARGE=${SAAS_ALLOW_SELF_RECHARGE:-true}
+      # 可选：平台加价率（基点 bps：2000 = 买家在卖家底价基础上加价 20%）
+      # - SAAS_PLATFORM_FEE_BPS=${SAAS_PLATFORM_FEE_BPS:-2000}
+      # 可选：新注册用户赠送体验余额（单位：毫厘 0.0001 元；50000 = 5.00 元）
+      # - SAAS_WELCOME_BONUS_UNITS=${SAAS_WELCOME_BONUS_UNITS:-50000}
+
+      # ===== 可选：主数据库引擎（默认纯 Go SQLite WAL /data/app.db）=====
+      # - DB_TYPE=${DB_TYPE:-sqlite}
+      # - MYSQL_HOST=${MYSQL_HOST:-127.0.0.1}
+      # - MYSQL_PORT=${MYSQL_PORT:-3306}
+      # - MYSQL_USER=${MYSQL_USER:-root}
+      # - MYSQL_PASSWORD=${MYSQL_PASSWORD:-}
+      # - MYSQL_DATABASE=${MYSQL_DATABASE:-chromium_sync_saas}
+
+      # ===== 可选：Redis 高速缓存（留空或不可达时自动熔断回退 /data/cache.db）=====
+      # - REDIS_URL=${REDIS_URL:-}
+      # - REDIS_KEY_PREFIX=${REDIS_KEY_PREFIX:-wmtk_saas:}
+
+      # ===== 可选：wimotek/OAuth 统一登录（OIDC 1.0 + PKCE S256；也可在后台配置并测试连通后启用）=====
+      # - OAUTH_ISSUER=${OAUTH_ISSUER:-https://auth.wimotek.com}
+      # - OAUTH_CLIENT_ID=${OAUTH_CLIENT_ID:-}
+      # - OAUTH_CLIENT_SECRET=${OAUTH_CLIENT_SECRET:-}
+      # - OAUTH_REDIRECT_URI=${OAUTH_REDIRECT_URI:-}
+      # - ALLOW_NEW_USER_REGISTRATION=${ALLOW_NEW_USER_REGISTRATION:-true}
+
+      # ===== 可选：MCP / CDP 网关默认选路策略与熔断/粘滞保护 =====
+      # - ROUTER_DEFAULT_STRATEGY=${ROUTER_DEFAULT_STRATEGY:-health_first}
+      # - ROUTER_FAILURE_THRESHOLD=${ROUTER_FAILURE_THRESHOLD:-3}
+      # - ROUTER_OPEN_COOLDOWN_SEC=${ROUTER_OPEN_COOLDOWN_SEC:-30}
+      # - ROUTER_PROBE_TIMEOUT_SEC=${ROUTER_PROBE_TIMEOUT_SEC:-3}
+      # - ROUTER_STICKY_TTL_MIN=${ROUTER_STICKY_TTL_MIN:-30}
+
+      # ===== 可选：内网/私网联调开关（生产公网务必保持 false 防 SSRF）=====
+      # - EDGE_AGENT_ALLOW_NON_PUBLIC_PROBE=${EDGE_AGENT_ALLOW_NON_PUBLIC_PROBE:-false}
     healthcheck:
-      test: ["CMD", "/app/backend/chromium-sync-saas", "--healthcheck"]
+      test: ["CMD", "/app/chromium-sync-saas", "--healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 3

@@ -11,51 +11,58 @@ services:
     ports:
       # HUB_BIND_ADDR 默认 0.0.0.0 (一体直连)；使用外部 Nginx / 宝塔反代时建议设为 127.0.0.1 仅本机监听
       - "${HUB_BIND_ADDR:-0.0.0.0}:${HUB_HOST_PORT:-${HUB_EXTERNAL_PORT:-${HUB_PORT:-8443}}}:${HUB_PORT:-8443}"
-      # 本地转发的 CDP 端口段 (Go 原生 SSH 隧道绑定)
-      - "19200-19250:19200-19250"
+      # 可选：本地转发的 CDP 端口段（仅使用 SSH 隧道绑定模式时取消注释）
+      # - "19200-19250:19200-19250"
     volumes:
       # 持久化目录：单二进制内建纯 Go 引导会自动修正属主为 hubuser(1000:1000) 并降权运行（无需 entrypoint.sh）
       - ./data:/data
-      # 仅一体模式 (HUB_SERVE_FRONTEND=true) 加载；分离前端或外部面板托管 TLS 时会被后端自动忽略
+      # 可选：自定义 SSL 证书目录（仅一体模式 HUB_SERVE_FRONTEND=true 加载；分离前端或外部面板托管 TLS 时可保持注释）
       - ./certs:/certs:ro
-    # 如需以命令行参数直接开启前后端分离纯 API 模式，可取消注释：
+    # 可选：如需以命令行参数直接开启前后端分离纯 API 模式，可取消注释：
     # command: ["--api-only"]
     environment:
-      # [可选参数] 监听地址（默认值: "::"，同时支持 IPv4 + IPv6 双栈；若未开启 IPv6 将自动回退 0.0.0.0）
+      # ===== 核心监听与分离模式 =====
+      # 监听地址（默认值 "::"，同时支持 IPv4 + IPv6 双栈；若未开启 IPv6 自动回退 0.0.0.0）
       - HUB_HOST=${HUB_HOST:-::}
-      # [可选参数] 容器内部监听端口（默认值: 8443）
+      # 容器内部监听端口（默认值 8443）
       - HUB_PORT=${HUB_PORT:-8443}
-      # [核心分离开关] true=前后端合一单二进制直接托管内嵌 Vue 3 SPA+内置TLS；false(或传参 --api-only)=前后端分离纯 API/WS(HTTP)
+      # 核心分离开关：true=前后端合一单二进制托管内嵌 Vue 3 SPA+内置TLS；false(或传参 --api-only)=纯 API/WS(HTTP)
       - HUB_SERVE_FRONTEND=${HUB_SERVE_FRONTEND:-true}
-      # [可选参数] 外部前端目录热覆盖（留空则直接服务二进制内嵌的 Vue 3 静态包；也可执行 --export-frontend /out 导出给 Nginx/CDN 单独部署）
-      - FRONTEND_DIST_DIR=${FRONTEND_DIST_DIR:-}
-      # [可选参数] 宿主机对外映射端口，如 -p 3000:8443 或 Nginx 443 时可填（默认值: 空，自动从 Host/X-Forwarded-* 请求头提取）
-      - HUB_EXTERNAL_PORT=${HUB_EXTERNAL_PORT:-}
-      # [可选参数] 强制指定对外拼接域名/IP，适用于多级反代改写 Host 时（默认值: 空，自动识别）
-      - HUB_PUBLIC_HOST=${HUB_PUBLIC_HOST:-}
-      # [可选参数] 主数据库引擎配置：默认纯 Go SQLite WAL (/data/app.db)，支持切换 mysql
-      - DB_TYPE=${DB_TYPE:-sqlite}
-      - MYSQL_HOST=${MYSQL_HOST:-127.0.0.1}
-      - MYSQL_PORT=${MYSQL_PORT:-3306}
-      - MYSQL_USER=${MYSQL_USER:-root}
-      - MYSQL_PASSWORD=${MYSQL_PASSWORD:-}
-      - MYSQL_DATABASE=${MYSQL_DATABASE:-chromium_sync}
-      # [可选参数] Redis 缓存优化（如 redis://redis:6379/0）；留空或不可达时自动熔断回退本地 SQLite WAL Cache (/data/cache.db)
-      - REDIS_URL=${REDIS_URL:-}
-      - REDIS_KEY_PREFIX=${REDIS_KEY_PREFIX:-wmtk_sync:}
-      # [可选参数] wimotek/Oauth 统一登录 (OIDC 1.0 + PKCE S256，仅需 4 个参数，端点自动发现)
-      - OAUTH_ISSUER=${OAUTH_ISSUER:-https://auth.wimotek.com}
-      - OAUTH_CLIENT_ID=${OAUTH_CLIENT_ID:-}
-      - OAUTH_CLIENT_SECRET=${OAUTH_CLIENT_SECRET:-}
-      - OAUTH_REDIRECT_URI=${OAUTH_REDIRECT_URI:-}
-      # [可选参数] MCP / CDP 网关默认选路策略与三项必做保护
-      - ROUTER_DEFAULT_STRATEGY=${ROUTER_DEFAULT_STRATEGY:-health_first}
-      - ROUTER_FAILURE_THRESHOLD=${ROUTER_FAILURE_THRESHOLD:-3}
-      - ROUTER_OPEN_COOLDOWN_SEC=${ROUTER_OPEN_COOLDOWN_SEC:-30}
-      - ROUTER_PROBE_TIMEOUT_SEC=${ROUTER_PROBE_TIMEOUT_SEC:-3}
-      - ROUTER_STICKY_TTL_MIN=${ROUTER_STICKY_TTL_MIN:-30}
+
+      # ===== 可选：外部前端覆盖与对外地址推导 =====
+      # 可选：外部前端目录热覆盖（留空默认服务二进制内嵌包；也可用 --export-frontend /out 导出给 Nginx/CDN）
+      # - FRONTEND_DIST_DIR=${FRONTEND_DIST_DIR:-}
+      # 可选：宿主机对外映射端口，如 -p 3000:8443 或 Nginx 443 时可填（留空自动从 Host/X-Forwarded-* 提取）
+      # - HUB_EXTERNAL_PORT=${HUB_EXTERNAL_PORT:-}
+      # 可选：强制指定对外拼接域名/IP，适用于多级反代改写 Host 时（留空自动识别）
+      # - HUB_PUBLIC_HOST=${HUB_PUBLIC_HOST:-}
+
+      # ===== 可选：主数据库引擎（默认纯 Go SQLite WAL /data/app.db）=====
+      # - DB_TYPE=${DB_TYPE:-sqlite}
+      # - MYSQL_HOST=${MYSQL_HOST:-127.0.0.1}
+      # - MYSQL_PORT=${MYSQL_PORT:-3306}
+      # - MYSQL_USER=${MYSQL_USER:-root}
+      # - MYSQL_PASSWORD=${MYSQL_PASSWORD:-}
+      # - MYSQL_DATABASE=${MYSQL_DATABASE:-chromium_sync}
+
+      # ===== 可选：Redis 缓存优化（留空或不可达时自动熔断回退本地 SQLite WAL Cache /data/cache.db）=====
+      # - REDIS_URL=${REDIS_URL:-}
+      # - REDIS_KEY_PREFIX=${REDIS_KEY_PREFIX:-wmtk_sync:}
+
+      # ===== 可选：wimotek/OAuth 统一登录（OIDC 1.0 + PKCE S256；也可在后台配置并测试连通后启用）=====
+      # - OAUTH_ISSUER=${OAUTH_ISSUER:-https://auth.wimotek.com}
+      # - OAUTH_CLIENT_ID=${OAUTH_CLIENT_ID:-}
+      # - OAUTH_CLIENT_SECRET=${OAUTH_CLIENT_SECRET:-}
+      # - OAUTH_REDIRECT_URI=${OAUTH_REDIRECT_URI:-}
+
+      # ===== 可选：MCP / CDP 网关默认选路策略与熔断/粘滞保护 =====
+      # - ROUTER_DEFAULT_STRATEGY=${ROUTER_DEFAULT_STRATEGY:-health_first}
+      # - ROUTER_FAILURE_THRESHOLD=${ROUTER_FAILURE_THRESHOLD:-3}
+      # - ROUTER_OPEN_COOLDOWN_SEC=${ROUTER_OPEN_COOLDOWN_SEC:-30}
+      # - ROUTER_PROBE_TIMEOUT_SEC=${ROUTER_PROBE_TIMEOUT_SEC:-3}
+      # - ROUTER_STICKY_TTL_MIN=${ROUTER_STICKY_TTL_MIN:-30}
     healthcheck:
-      test: ["CMD", "/app/backend/chromium-sync", "--healthcheck"]
+      test: ["CMD", "/app/chromium-sync", "--healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 3

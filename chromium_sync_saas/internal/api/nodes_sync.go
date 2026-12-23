@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -154,13 +155,26 @@ func (s *Server) handleDetectMode(w http.ResponseWriter, r *http.Request) {
 		PublicIPv4 string `json:"public_ipv4"`
 		PublicIPv6 string `json:"public_ipv6"`
 		WSSPort    int    `json:"wss_port"`
+		CDPPort    int    `json:"cdp_port"`
 	}
 	if r.Method == http.MethodPost {
 		_ = decodeJSON(r, &body)
 	} else {
-		body.PublicIPv4 = r.URL.Query().Get("ipv4")
-		body.PublicIPv6 = r.URL.Query().Get("ipv6")
+		body.PublicIPv4 = r.URL.Query().Get("public_ipv4")
+		if body.PublicIPv4 == "" {
+			body.PublicIPv4 = r.URL.Query().Get("ipv4")
+		}
+		body.PublicIPv6 = r.URL.Query().Get("public_ipv6")
+		if body.PublicIPv6 == "" {
+			body.PublicIPv6 = r.URL.Query().Get("ipv6")
+		}
 		body.WSSPort, _ = strconv.Atoi(r.URL.Query().Get("wss_port"))
+		if body.WSSPort <= 0 {
+			body.WSSPort, _ = strconv.Atoi(r.URL.Query().Get("cdp_port"))
+		}
+	}
+	if body.WSSPort <= 0 && body.CDPPort > 0 {
+		body.WSSPort = body.CDPPort
 	}
 	if body.WSSPort <= 0 {
 		body.WSSPort = 9443
@@ -184,27 +198,49 @@ func (s *Server) handleDetectMode(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAutoRegister(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		ClusterJoinToken string `json:"cluster_join_token"`
-		JoinToken        string `json:"join_token"`
-		SessionTicket    string `json:"session_ticket"`
-		NodeUUID         string `json:"node_uuid"`
-		Name             string `json:"name"`
-		GroupName        string `json:"group_name"`
-		Fingerprint      string `json:"fingerprint"`
-		ClientType       string `json:"client_type"`
-		PublicIPv4       string `json:"public_ipv4"`
-		PublicIPv6       string `json:"public_ipv6"`
-		WSSPort          int    `json:"wss_port"`
-		EdgeWSSSecret    string `json:"edge_wss_secret"`
-		RemoteCDPPort    int    `json:"remote_cdp_port"`
+		ClusterJoinToken     string `json:"cluster_join_token"`
+		JoinToken            string `json:"join_token"`
+		SessionTicket        string `json:"session_ticket"`
+		NodeUUID             string `json:"node_uuid"`
+		Name                 string `json:"name"`
+		NodeName             string `json:"node_name"`
+		GroupName            string `json:"group_name"`
+		Group                string `json:"group"`
+		Fingerprint          string `json:"fingerprint"`
+		PublicKeyFingerprint string `json:"public_key_fingerprint"`
+		ClientType           string `json:"client_type"`
+		PublicIPv4           string `json:"public_ipv4"`
+		PublicIPv6           string `json:"public_ipv6"`
+		WSSPort              int    `json:"wss_port"`
+		EdgeWSSSecret        string `json:"edge_wss_secret"`
+		RemoteCDPPort        int    `json:"remote_cdp_port"`
+		CDPPort              int    `json:"cdp_port"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "注册载荷无效")
 		return
 	}
+	if body.Name == "" {
+		body.Name = body.NodeName
+	}
+	if body.GroupName == "" {
+		body.GroupName = body.Group
+	}
+	if body.Fingerprint == "" {
+		body.Fingerprint = body.PublicKeyFingerprint
+	}
+	if body.RemoteCDPPort <= 0 {
+		body.RemoteCDPPort = body.CDPPort
+	}
+	if body.SessionTicket == "" {
+		body.SessionTicket = strings.TrimSpace(r.Header.Get("X-Session-Ticket"))
+	}
 	tok := strings.TrimSpace(body.ClusterJoinToken)
 	if tok == "" {
 		tok = strings.TrimSpace(body.JoinToken)
+	}
+	if tok == "" {
+		tok = strings.TrimSpace(r.Header.Get("X-Join-Token"))
 	}
 	if tok == "" {
 		tok = extractBearer(r)
@@ -320,6 +356,8 @@ func (s *Server) handleAutoRegister(w http.ResponseWriter, r *http.Request) {
 		"status":               "registered",
 		"node_id":              nodeID,
 		"node_uuid":            body.NodeUUID,
+		"conn_type":            probe.NetworkMode,
+		"approval_status":      1,
 		"session_ticket":       ticket,
 		"network_mode":         probe.NetworkMode,
 		"recommended_endpoint": probe.RecommendedEndpoint,
@@ -335,26 +373,145 @@ func (s *Server) handleReverseTunnelWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.cache.ReleaseWSConn(ip)
 
-	ticket := strings.TrimSpace(r.URL.Query().Get("session_ticket"))
-	if ticket == "" {
-		ticket = strings.TrimSpace(r.URL.Query().Get("token"))
+	firstNonEmpty := func(vals ...string) string {
+		for _, v := range vals {
+			if t := strings.TrimSpace(v); t != "" {
+				return t
+			}
+		}
+		return ""
 	}
-	if ticket == "" {
-		ticket = extractBearer(r)
+	decodeHeaderVal := func(h string) string {
+		raw := strings.TrimSpace(h)
+		if raw == "" {
+			return ""
+		}
+		if u, err := url.QueryUnescape(raw); err == nil {
+			return strings.TrimSpace(u)
+		}
+		return raw
 	}
-	nodeUUID := strings.TrimSpace(r.URL.Query().Get("node_uuid"))
 
-	var node *store.Node
-	if claims, err := s.tickets.VerifyForNode(ticket, nodeUUID); err == nil && claims.OwnerID > 0 {
-		node, _ = s.store.GetNodeByOwnerAndUUID(claims.OwnerID, claims.NodeUUID)
-	} else if ticket != "" {
-		if owner, _ := s.store.GetUserByJoinToken(ticket); owner != nil && nodeUUID != "" {
-			node, _ = s.store.GetNodeByOwnerAndUUID(owner.ID, nodeUUID)
+	sessionTicket := firstNonEmpty(
+		r.URL.Query().Get("session_ticket"),
+		r.Header.Get("X-Session-Ticket"),
+	)
+	joinToken := firstNonEmpty(
+		r.Header.Get("X-Join-Token"),
+		r.URL.Query().Get("join_token"),
+		r.URL.Query().Get("token"),
+		extractBearer(r),
+	)
+	if sessionTicket == "" && strings.HasPrefix(joinToken, edgeagent.TicketPrefix) {
+		sessionTicket = joinToken
+	}
+
+	nodeUUID := firstNonEmpty(
+		r.Header.Get("X-Node-UUID"),
+		r.URL.Query().Get("node_uuid"),
+	)
+	nodeName := firstNonEmpty(
+		decodeHeaderVal(r.Header.Get("X-Node-Name")),
+		r.URL.Query().Get("node_name"),
+	)
+	groupName := firstNonEmpty(
+		decodeHeaderVal(r.Header.Get("X-Node-Group")),
+		r.URL.Query().Get("group_name"),
+	)
+	fingerprint := firstNonEmpty(
+		r.Header.Get("X-Node-Fingerprint"),
+		r.URL.Query().Get("fingerprint"),
+	)
+	clientType := firstNonEmpty(
+		r.Header.Get("X-Client-Type"),
+		r.URL.Query().Get("client_type"),
+		"desktop",
+	)
+	cdpPort, _ := strconv.Atoi(firstNonEmpty(
+		r.Header.Get("X-CDP-Port"),
+		r.URL.Query().Get("cdp_port"),
+		"9222",
+	))
+	if cdpPort <= 0 {
+		cdpPort = 9222
+	}
+
+	var owner *store.User
+	if sessionTicket != "" {
+		if claims, err := s.tickets.VerifyForNode(sessionTicket, nodeUUID); err == nil && claims.OwnerID > 0 {
+			owner, _ = s.store.GetUserByID(claims.OwnerID)
+			if nodeUUID == "" {
+				nodeUUID = claims.NodeUUID
+			}
 		}
 	}
-	if node == nil || node.Enabled != 1 {
-		writeError(w, http.StatusUnauthorized, "节点票据无效或节点已禁用")
+	if owner == nil && joinToken != "" {
+		owner, _ = s.store.GetUserByJoinToken(joinToken)
+	}
+	if owner == nil || owner.Status != "active" {
+		writeError(w, http.StatusUnauthorized, "节点票据或 JOIN_TOKEN 无效")
 		return
+	}
+	if nodeUUID == "" {
+		writeError(w, http.StatusBadRequest, "缺少 node_uuid")
+		return
+	}
+
+	node, _ := s.store.GetNodeByOwnerAndUUID(owner.ID, nodeUUID)
+	if node == nil {
+		plan, _ := s.store.GetPlan(owner.PlanID)
+		if plan != nil && s.store.CountUserNodes(owner.ID) >= plan.MaxNodes {
+			writeError(w, http.StatusForbidden, fmt.Sprintf("已达到套餐节点上限 (%d)", plan.MaxNodes))
+			return
+		}
+		if nodeName == "" {
+			nodeName = nodeUUID
+		}
+		if groupName == "" {
+			groupName = "默认分组"
+		}
+		apiEnabled := 1
+		if strings.EqualFold(clientType, "android") {
+			apiEnabled = 0
+		}
+		newID, err := s.store.CreateNode(store.Node{
+			OwnerID:       owner.ID,
+			Name:          nodeName,
+			GroupName:     groupName,
+			Enabled:       1,
+			ConnType:      "reverse",
+			NodeUUID:      nodeUUID,
+			Fingerprint:   fingerprint,
+			RemoteCDPPort: cdpPort,
+			AutoTunnel:    1,
+			Status:        "online",
+			NetworkMode:   "reverse",
+			LastIP:        ip,
+			ClientType:    clientType,
+			APIEnabled:    apiEnabled,
+			ShareRegion:   s.geoip.LookupRegion(ip),
+		})
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		node, _ = s.store.GetNode(newID)
+		s.store.RecordAudit(owner.ID, owner.Username, "node.auto_register_ws", "node", strconv.FormatInt(newID, 10), ip, "ok", map[string]any{"node_uuid": nodeUUID, "client_type": clientType})
+	} else {
+		if node.Enabled != 1 {
+			writeError(w, http.StatusForbidden, "节点已被禁用")
+			return
+		}
+		node.LastIP = ip
+		node.NetworkMode = "reverse"
+		node.ConnType = "reverse"
+		if fingerprint != "" {
+			node.Fingerprint = fingerprint
+		}
+		if node.ShareRegion == "" || node.ShareRegion == "Global" {
+			node.ShareRegion = s.geoip.LookupRegion(ip)
+		}
+		_ = s.store.UpdateNode(*node)
 	}
 
 	conn, err := s.upgrader.Upgrade(w, r, nil)
@@ -362,6 +519,18 @@ func (s *Server) handleReverseTunnelWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sess := s.tunnel.RegisterSession(node.ID, node.OwnerID, conn, "reverse")
+	welcome := map[string]any{
+		"type":            "welcome",
+		"status":          "ok",
+		"node_id":         node.ID,
+		"node_uuid":       node.NodeUUID,
+		"network_mode":    "reverse",
+		"network_profile": "nat4_reverse",
+	}
+	if ticket, err := s.tickets.Issue(node.NodeUUID, edgeagent.DefaultTicketTTLSeconds, owner.ID); err == nil {
+		welcome["session_ticket"] = ticket
+	}
+	_ = sess.WriteJSON(welcome)
 	<-sess.Done()
 }
 

@@ -47,7 +47,7 @@ jobs:
       - name: 构建前 Go 单元测试与静态检查
         run: |
           (cd common/hubcore && go mod tidy && go test ./... -v)
-          (cd "${WORKING_DIR}/app/backend" && mkdir -p webui/dist && touch webui/dist/.gitkeep && go mod tidy && go vet ./...)
+          (cd "${WORKING_DIR}" && mkdir -p webui/dist && touch webui/dist/.gitkeep && go mod tidy && go vet ./...)
 
       - name: 设置 QEMU
         uses: docker/setup-qemu-action@v3
@@ -149,10 +149,10 @@ jobs:
             set -e
             test ! -d /opt/venv
             test ! -f /entrypoint.sh
-            test ! -d /app/frontend/dist
-            test -x /app/backend/chromium-sync
-            /app/backend/chromium-sync --version
-            /app/backend/chromium-sync --self-test
-            /app/backend/chromium-sync --export-frontend /tmp/exported_ui
+            test ! -d /app/web/dist
+            test -x /app/chromium-sync
+            /app/chromium-sync --version
+            /app/chromium-sync --self-test
+            /app/chromium-sync --export-frontend /tmp/exported_ui
             test -f /tmp/exported_ui/index.html
           '

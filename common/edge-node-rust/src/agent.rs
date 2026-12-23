@@ -40,10 +40,13 @@ async fn check_hub_can_reach_me(
     probe_port: u16,
     endpoints: &NodeEndpoints,
     node_uuid: &str,
+    join_token: Option<&str>,
+    session_ticket: Option<&str>,
 ) -> Value {
     let detect_api = format!("{}/api/nodes/detect-mode", hub_url);
     let payload = json!({
         "node_uuid": node_uuid,
+        "wss_port": probe_port,
         "cdp_port": probe_port,
         "public_ipv4": endpoints.public_ipv4,
         "public_ipv4_port": endpoints.public_ipv4_port,
@@ -51,25 +54,41 @@ async fn check_hub_can_reach_me(
         "public_ipv6_port": endpoints.public_ipv6_port,
     });
 
-    match http_client
+    let mut req = http_client
         .post(&detect_api)
         .json(&payload)
-        .timeout(Duration::from_secs(6))
-        .send()
-        .await
-    {
+        .timeout(Duration::from_secs(6));
+    if let Some(jt) = join_token.filter(|s| !s.trim().is_empty()) {
+        req = req.header("X-Join-Token", jt.trim());
+        req = req.header("Authorization", format!("Bearer {}", jt.trim()));
+    }
+    if let Some(st) = session_ticket.filter(|s| !s.trim().is_empty()) {
+        req = req.header("X-Session-Ticket", st.trim());
+    }
+
+    match req.send().await {
         Ok(resp) if resp.status().is_success() => {
             if let Ok(body) = resp.json::<Value>().await {
                 return body;
             }
         }
         Ok(resp) if resp.status().as_u16() == 405 => {
-            if let Ok(get_resp) = http_client
-                .get(format!("{}?cdp_port={}", detect_api, probe_port))
-                .timeout(Duration::from_secs(6))
-                .send()
-                .await
-            {
+            let mut get_url = format!("{}?wss_port={}&node_uuid={}", detect_api, probe_port, urlencoding::encode(node_uuid));
+            if let Some(ref v4) = endpoints.public_ipv4 {
+                get_url.push_str(&format!("&public_ipv4={}", urlencoding::encode(v4)));
+            }
+            if let Some(ref v6) = endpoints.public_ipv6 {
+                get_url.push_str(&format!("&public_ipv6={}", urlencoding::encode(v6)));
+            }
+            let mut get_req = http_client.get(&get_url).timeout(Duration::from_secs(6));
+            if let Some(jt) = join_token.filter(|s| !s.trim().is_empty()) {
+                get_req = get_req.header("X-Join-Token", jt.trim());
+                get_req = get_req.header("Authorization", format!("Bearer {}", jt.trim()));
+            }
+            if let Some(st) = session_ticket.filter(|s| !s.trim().is_empty()) {
+                get_req = get_req.header("X-Session-Ticket", st.trim());
+            }
+            if let Ok(get_resp) = get_req.send().await {
                 if get_resp.status().is_success() {
                     if let Ok(body) = get_resp.json::<Value>().await {
                         return body;
@@ -90,7 +109,7 @@ async fn check_hub_can_reach_me(
 
     json!({
         "can_direct": false,
-        "network_mode": "reverse_tunnel",
+        "network_mode": "reverse",
         "network_profile": "nat4_reverse",
         "detected_ip": endpoints.public_ipv4.clone().unwrap_or_default(),
         "recommended_port": probe_port,
@@ -132,11 +151,16 @@ async fn execute_http_auto_register(
 
     let payload = json!({
         "node_uuid": node_uuid,
+        "fingerprint": fingerprint,
         "public_key_fingerprint": fingerprint,
+        "join_token": if join_token.is_empty() { Value::Null } else { Value::String(join_token.clone()) },
+        "cluster_join_token": if join_token.is_empty() { Value::Null } else { Value::String(join_token.clone()) },
         "name": node_name,
         "group_name": group_name,
+        "client_type": "desktop",
         "conn_type": "public_wss",
         "cdp_port": cdp_port,
+        "remote_cdp_port": cdp_port,
         "wss_port": wss_port,
         "edge_wss_secret": edge_wss_secret,
         "public_ipv4": endpoints.public_ipv4,
@@ -160,7 +184,11 @@ async fn execute_http_auto_register(
         .json(&payload)
         .timeout(Duration::from_secs(8));
     if !join_token.is_empty() {
-        req = req.header("X-Join-Token", join_token);
+        req = req.header("X-Join-Token", &join_token);
+        req = req.header("Authorization", format!("Bearer {}", join_token));
+    }
+    if let Some(ref st) = session_ticket {
+        req = req.header("X-Session-Ticket", st);
     }
 
     match req.send().await {
@@ -236,12 +264,15 @@ pub async fn run_healthcheck(vnc_port: u16) -> i32 {
 }
 
 fn is_direct_mode(det: &Value) -> bool {
-    if det.get("can_direct").and_then(Value::as_bool).unwrap_or(false) {
+    if det.get("can_direct").and_then(Value::as_bool).unwrap_or(false)
+        || det.get("ipv4_reachable").and_then(Value::as_bool).unwrap_or(false)
+        || det.get("ipv6_reachable").and_then(Value::as_bool).unwrap_or(false)
+    {
         return true;
     }
     matches!(
         det.get("network_mode").and_then(Value::as_str).unwrap_or(""),
-        "direct_dual" | "direct_ipv4" | "direct_ipv6" | "direct"
+        "public_wss" | "direct_dual" | "direct_ipv4" | "direct_ipv6" | "direct"
     )
 }
 
@@ -266,10 +297,8 @@ pub async fn run_agent_session() {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "::".to_string());
     let edge_wss_port = env_port(&["EDGE_WSS_PORT"], 9443);
-    let ext_wss_port = env_port(
-        &["EDGE_WSS_EXTERNAL_PORT", "DIRECT_PORT", "EXTERNAL_PORT"],
-        edge_wss_port,
-    );
+    // Avoid generic EXTERNAL_PORT (often injected as web UI port like 3000 by PaaS/templates).
+    let ext_wss_port = env_port(&["EDGE_WSS_EXTERNAL_PORT"], edge_wss_port);
 
     let data_dir = PathBuf::from(
         env::var("DATA_DIR")
@@ -394,12 +423,15 @@ pub async fn run_agent_session() {
                     "🧠 [Edge Mode] 自动网络检测 ➔ 上传 IP 与 WSS 端口 :{}，由 Hub 执行 TCP 三次握手判定...",
                     ext_wss_port
                 );
+                let cached_ticket = load_session_ticket(&data_dir);
                 detect_res = check_hub_can_reach_me(
                     &http_client,
                     &hub_url,
                     ext_wss_port,
                     &endpoints,
                     &ident.node_uuid,
+                    join_token.as_deref(),
+                    cached_ticket.as_deref(),
                 )
                 .await;
                 let net_mode = detect_res
@@ -464,12 +496,15 @@ pub async fn run_agent_session() {
 
             let idle_secs = now_secs().saturating_sub(last_inbound.load(Ordering::Relaxed));
             if tunnel_mode.is_none() && !pending_tofu && idle_secs > 180 {
+                let cached_ticket = load_session_ticket(&data_dir);
                 let re_det = check_hub_can_reach_me(
                     &http_client,
                     &hub_url,
                     ext_wss_port,
                     &endpoints,
                     &ident.node_uuid,
+                    join_token.as_deref(),
+                    cached_ticket.as_deref(),
                 )
                 .await;
                 if !is_direct_mode(&re_det) {
@@ -499,8 +534,13 @@ pub async fn run_agent_session() {
     );
     headers.insert("X-CDP-Port".to_string(), cdp_port.to_string());
     headers.insert("X-External-Port".to_string(), ext_wss_port.to_string());
+    headers.insert("X-Client-Type".to_string(), "desktop".to_string());
     if let Some(ref jt) = join_token {
         headers.insert("X-Join-Token".to_string(), jt.clone());
+        headers.insert("Authorization".to_string(), format!("Bearer {}", jt));
+    }
+    if let Some(st) = load_session_ticket(&data_dir) {
+        headers.insert("X-Session-Ticket".to_string(), st);
     }
 
     let mut handshake_payload = json!({
@@ -538,7 +578,14 @@ pub async fn run_agent_session() {
     let base_ws_url = hub_url
         .replacen("https://", "wss://", 1)
         .replacen("http://", "ws://", 1);
-    let tunnel_url = format!("{}/api/nodes/reverse-tunnel", base_ws_url);
+    let tunnel_url = format!(
+        "{}/api/nodes/reverse-tunnel?node_uuid={}&node_name={}&group_name={}&client_type=desktop&fingerprint={}",
+        base_ws_url,
+        urlencoding::encode(&ident.node_uuid),
+        urlencoding::encode(&node_name),
+        urlencoding::encode(&group_name),
+        urlencoding::encode(&ident.fingerprint),
+    );
 
     println!(
         "🚀 [Rust Edge Client] 启动反向 WSS 隧道主循环 -> 目标: {}",

@@ -1,4 +1,4 @@
-module github.com/wimotek/chromium-sync-hub
+module github.com/wimotek/chromium-sync-saas
 
 go 1.23
 
@@ -11,4 +11,4 @@ require (
 	modernc.org/sqlite v1.34.4
 )
 
-replace github.com/wimotek/hubcore => ../../../common/hubcore
+replace github.com/wimotek/hubcore => ../common/hubcore

@@ -3,6 +3,7 @@ package api
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -285,6 +286,7 @@ func (s *Server) handleDetectMode(w http.ResponseWriter, r *http.Request) {
 		PublicIPv4 string `json:"public_ipv4"`
 		PublicIPv6 string `json:"public_ipv6"`
 		WSSPort    int    `json:"wss_port"`
+		CDPPort    int    `json:"cdp_port"`
 		NodeUUID   string `json:"node_uuid"`
 	}
 	if r.Method == http.MethodPost {
@@ -292,8 +294,17 @@ func (s *Server) handleDetectMode(w http.ResponseWriter, r *http.Request) {
 	} else {
 		req.PublicIPv4 = r.URL.Query().Get("public_ipv4")
 		req.PublicIPv6 = r.URL.Query().Get("public_ipv6")
-		req.WSSPort = queryInt(r, "wss_port", 9443)
+		req.WSSPort = queryInt(r, "wss_port", 0)
+		if req.WSSPort <= 0 {
+			req.WSSPort = queryInt(r, "cdp_port", 9443)
+		}
 		req.NodeUUID = r.URL.Query().Get("node_uuid")
+	}
+	if req.WSSPort <= 0 && req.CDPPort > 0 {
+		req.WSSPort = req.CDPPort
+	}
+	if req.WSSPort <= 0 {
+		req.WSSPort = 9443
 	}
 
 	if ok, _ := s.authorizeEdgeRequest(r, req.NodeUUID); !ok {
@@ -358,22 +369,30 @@ func (s *Server) handleDetectNodeNetwork(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleAutoRegister(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		NodeUUID            string `json:"node_uuid"`
-		NodeName            string `json:"node_name"`
-		Name                string `json:"name"`
-		GroupName           string `json:"group_name"`
-		Fingerprint         string `json:"fingerprint"`
-		ClientType          string `json:"client_type"`
-		NetworkMode         string `json:"network_mode"`
-		RecommendedEndpoint string `json:"recommended_endpoint"`
-		WSSEndpoint         string `json:"wss_endpoint"`
-		EdgeWSSSecret       string `json:"edge_wss_secret"`
-		IPv4Reachable       bool   `json:"ipv4_reachable"`
-		IPv6Reachable       bool   `json:"ipv6_reachable"`
+		NodeUUID             string `json:"node_uuid"`
+		NodeName             string `json:"node_name"`
+		Name                 string `json:"name"`
+		GroupName            string `json:"group_name"`
+		Group                string `json:"group"`
+		Fingerprint          string `json:"fingerprint"`
+		PublicKeyFingerprint string `json:"public_key_fingerprint"`
+		ClientType           string `json:"client_type"`
+		NetworkMode          string `json:"network_mode"`
+		RecommendedEndpoint  string `json:"recommended_endpoint"`
+		WSSEndpoint          string `json:"wss_endpoint"`
+		EdgeWSSSecret        string `json:"edge_wss_secret"`
+		IPv4Reachable        bool   `json:"ipv4_reachable"`
+		IPv6Reachable        bool   `json:"ipv6_reachable"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid JSON payload")
 		return
+	}
+	if req.GroupName == "" {
+		req.GroupName = req.Group
+	}
+	if req.Fingerprint == "" {
+		req.Fingerprint = req.PublicKeyFingerprint
 	}
 	if ok, _ := s.authorizeEdgeRequest(r, req.NodeUUID); !ok {
 		writeError(w, http.StatusUnauthorized, "Invalid join token or session ticket")
@@ -504,11 +523,30 @@ func (s *Server) handleReverseTunnelWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.cache.ReleaseWSConn(ip)
 
-	nodeUUID := strings.TrimSpace(r.URL.Query().Get("node_uuid"))
-	nodeName := strings.TrimSpace(r.URL.Query().Get("node_name"))
-	groupName := strings.TrimSpace(r.URL.Query().Get("group_name"))
-	clientType := strings.TrimSpace(r.URL.Query().Get("client_type"))
-	fingerprint := strings.TrimSpace(r.URL.Query().Get("fingerprint"))
+	firstNonEmpty := func(vals ...string) string {
+		for _, v := range vals {
+			if t := strings.TrimSpace(v); t != "" {
+				return t
+			}
+		}
+		return ""
+	}
+	decodeHeaderVal := func(h string) string {
+		raw := strings.TrimSpace(h)
+		if raw == "" {
+			return ""
+		}
+		if u, err := url.QueryUnescape(raw); err == nil {
+			return strings.TrimSpace(u)
+		}
+		return raw
+	}
+
+	nodeUUID := firstNonEmpty(r.Header.Get("X-Node-UUID"), r.URL.Query().Get("node_uuid"))
+	nodeName := firstNonEmpty(decodeHeaderVal(r.Header.Get("X-Node-Name")), r.URL.Query().Get("node_name"))
+	groupName := firstNonEmpty(decodeHeaderVal(r.Header.Get("X-Node-Group")), r.URL.Query().Get("group_name"))
+	clientType := firstNonEmpty(r.Header.Get("X-Client-Type"), r.URL.Query().Get("client_type"))
+	fingerprint := firstNonEmpty(r.Header.Get("X-Node-Fingerprint"), r.URL.Query().Get("fingerprint"))
 
 	if ok, resolvedUUID := s.authorizeEdgeRequest(r, nodeUUID); !ok {
 		writeError(w, http.StatusUnauthorized, "Edge authentication failed")
@@ -583,13 +621,18 @@ func (s *Server) handleReverseTunnelWS(w http.ResponseWriter, r *http.Request) {
 	sess := s.tunnel.RegisterReverseSession(node.ID, conn, "reverse")
 	welcome := map[string]any{
 		"type":            "welcome",
+		"status":          "ok",
 		"node_id":         node.ID,
 		"approval_status": node.ApprovalStatus,
+		"network_mode":    "reverse",
+		"network_profile": "nat4_reverse",
 	}
 	if node.ApprovalStatus == "approved" {
 		if ticket, err := s.tickets.Issue(node.NodeUUID, edgeagent.DefaultTicketTTLSeconds); err == nil {
 			welcome["session_ticket"] = ticket
 		}
+	} else if node.ApprovalStatus == "pending" {
+		welcome["status"] = "pending_tofu"
 	}
 	_ = sess.WriteJSON(welcome)
 

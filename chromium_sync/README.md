@@ -15,7 +15,7 @@
    - 使用 `subtle.ConstantTimeCompare` / `hmac.Equal` 校验 `JOIN_TOKEN` 与 `hubcore/pkg/edgeagent.SessionTicketManager` 签发的无状态票据；
    - 未提供 Token 时进入 TOFU 待审隔离区，管理员审批放行后通过反向信道实时推送 `approved` 事件与持久化票据。
 3. **前后端合一纯 Go 单二进制（`//go:embed all:dist` + `CGO_ENABLED=0` + 零 `entrypoint.sh`）**：
-   - Hub (`chromium_sync`) 将 Vue 3 前端产物直接内嵌编译为单个静态二进制 `/app/backend/chromium-sync`，彻底移除 `entrypoint.sh`、`gosu`、`openssl`、Python 与 `openssh-client`；
+   - Hub (`chromium_sync`) 将 Vue 3 前端产物直接内嵌编译为单个静态二进制 `/app/chromium-sync`，彻底移除 `entrypoint.sh`、`gosu`、`openssl`、Python 与 `openssh-client`；
    - 启动阶段由纯 Go `hubcore/pkg/hubnet.BootstrapRuntime` 自动完成 `/data` 目录初始化与属主校准、`/certs` 只读扫描与安全复制、纯 Go ECDSA SAN 自签 TLS 生成以及 Linux `root -> UID/GID 1000` 自动降权，健康检查直接调用 `--healthcheck`。
 4. **多策略 Cookie 调度中枢与安全 WSS 网关 (默认 `8443`，可自定义 `HUB_PORT`)**：
    - 基于 `hubcore/pkg/chromiumsync` 原生支持智能双向合并 (Smart Merge)、组对组、节点对组、黑白名单互斥过滤与自动清理，兼容 RFC 2732 IPv6 `[host]:port`。
@@ -188,7 +188,7 @@ docker run -d \
 | `REVERSE_TUNNEL` | Node | *(auto)* | 留空智能探测 WSS 端口；`true` 强制反连；`false` 强制公网 WSS 直连 |
 | `PUBLIC_IPV4` / `PUBLIC_IPV6` | Node | 自动嗅探 | 上报供 Hub TCP 探测的公网 IPv4 / IPv6 |
 | `EDGE_WSS_PORT` | Node | `9443` | 节点内置加密鉴权 WSS 服务端监听端口 |
-| `EDGE_WSS_EXTERNAL_PORT` | Node | `EDGE_WSS_PORT` | 宿主机对外映射的 WSS 端口（兼容旧参数 `DIRECT_PORT`） |
+| `EDGE_WSS_EXTERNAL_PORT` | Node | `EDGE_WSS_PORT` | 宿主机对外映射的 WSS 端口 |
 | `CDP_FORWARD_PORT` | Node | *(空，不启用)* | 仅显式设置时才启用 Rust 进程内 Tokio TCP 转发器将指定端口（填 `true` 默认 `9223`）转发至 `127.0.0.1:9222`（亦支持 `ENABLE_CDP_FORWARD=true`） |
 | `HUB_PORT` | Hub | `8443` | Hub 容器内部监听端口（同步 `HEALTHCHECK`） |
 | `HUB_SERVE_FRONTEND` | Hub | `true` | **核心分离开关**（等价命令行 `--api-only` / `--serve-frontend=false`）：`true`=单二进制直接托管内嵌 Vue 3 SPA + 内置 TLS；`false`=前后端分离纯 HTTP/WS API，可用 `--export-frontend /out` 一键导出前端给 Nginx/CDN |

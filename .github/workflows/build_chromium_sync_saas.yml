@@ -49,7 +49,7 @@ jobs:
       - name: Pre-build hubcore unit tests & Go vet
         run: |
           (cd common/hubcore && go mod tidy && go test ./... -v)
-          (cd "${WORKING_DIR}/app/backend" && mkdir -p webui/dist && touch webui/dist/.gitkeep && go mod tidy && go vet ./...)
+          (cd "${WORKING_DIR}" && mkdir -p webui/dist && touch webui/dist/.gitkeep && go mod tidy && go vet ./...)
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -153,11 +153,11 @@ jobs:
             set -e
             test ! -d /opt/venv
             test ! -f /entrypoint.sh
-            test ! -d /app/frontend/dist
-            test -x /app/backend/chromium-sync-saas
-            /app/backend/chromium-sync-saas --version
-            /app/backend/chromium-sync-saas --self-test
-            /app/backend/chromium-sync-saas --export-frontend /tmp/exported_saas_ui
+            test ! -d /app/web/dist
+            test -x /app/chromium-sync-saas
+            /app/chromium-sync-saas --version
+            /app/chromium-sync-saas --self-test
+            /app/chromium-sync-saas --export-frontend /tmp/exported_saas_ui
             test -f /tmp/exported_saas_ui/index.html
           '
 

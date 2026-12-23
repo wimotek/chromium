@@ -24,8 +24,8 @@ services:
       - "${NOVNC_HTTP_PORT:-6080}:6080"
       # noVNC HTTPS Web 访问端口（HTTPS 下支持浏览器自动双向剪贴板）
       - "${NOVNC_HTTPS_PORT:-6443}:6443"
-      # 节点双栈鉴权加密 WSS 服务端口（仅接入 Hub 且走 public_wss 直连时需要）
-      - "${EDGE_WSS_EXTERNAL_PORT:-${EDGE_WSS_PORT:-9443}}:${EDGE_WSS_PORT:-9443}"
+      # 可选：节点双栈鉴权加密 WSS 服务端口（仅接入 Hub 且走 public_wss 直连时需要）
+      # - "${EDGE_WSS_EXTERNAL_PORT:-${EDGE_WSS_PORT:-9443}}:${EDGE_WSS_PORT:-9443}"
       # 可选：明文 CDP 转发端口（仅设置 CDP_FORWARD_PORT 时启用，切勿直接暴露公网）
       # - "127.0.0.1:${CDP_FORWARD_PORT:-9223}:${CDP_FORWARD_PORT:-9223}"
 
@@ -40,61 +40,56 @@ services:
 
     environment:
       # ===== 桌面与基础设置 =====
-      # Chromium 默认下载目录（通过托管策略写入，默认 /downloads）
-      - DOWNLOADS_DIR=${DOWNLOADS_DIR:-/downloads}
       # 容器时区（排查 Turnstile 校验失败时请确认与标准时间一致）
       - TZ=${TZ:-Asia/Shanghai}
       # 桌面与 Chromium 窗口分辨率（如 1280x720 / 1920x1080 / 2560x1440）
       - RESOLUTION=${RESOLUTION:-1920x1080}
-      # Chromium 启动默认打开的页面
-      - HOMEPAGE=${HOMEPAGE:-about:blank}
-      # VNC 访问密码（留空则免密）
-      - VNC_PASSWORD=${VNC_PASSWORD:-}
-      # Openbox 右键菜单默认语言：zh(中文) | en(英文)
-      - OPENBOX_LANG=${OPENBOX_LANG:-zh}
-      # tint2 快捷工具栏停靠位置：bottom(底部) | top(顶部)
-      - PANEL_POSITION=${PANEL_POSITION:-bottom}
+      # 可选：Chromium 默认下载目录（默认 /downloads）
+      # - DOWNLOADS_DIR=${DOWNLOADS_DIR:-/downloads}
+      # 可选：Chromium 启动默认打开的页面（默认 about:blank）
+      # - HOMEPAGE=${HOMEPAGE:-about:blank}
+      # 可选：VNC 访问密码（留空则免密）
+      # - VNC_PASSWORD=${VNC_PASSWORD:-}
+      # 可选：Openbox 右键菜单默认语言：zh(中文) | en(英文)
+      # - OPENBOX_LANG=${OPENBOX_LANG:-zh}
+      # 可选：tint2 快捷工具栏停靠位置：bottom(底部) | top(顶部)
+      # - PANEL_POSITION=${PANEL_POSITION:-bottom}
 
-      # ===== Chromium 与人机验证兼容性参数 =====
-      # GPU/WebGL 模式：
-      #   auto        - 默认；检测到 /dev/dri/renderD* 自动走硬件加速，否则启用内置 SwiftShader WebGL
-      #   hardware    - 强制硬件加速（别名 hw / gpu，需挂载 /dev/dri）
-      #   swiftshader - 强制软件 WebGL（别名 sw / software）
-      #   disable     - 关闭 GPU/WebGL（别名 off / none，等效 --disable-gpu，低配云主机排查超时可用）
-      - CHROME_GPU_MODE=${CHROME_GPU_MODE:-auto}
-      # AI Agent / CDP 稳定性优化（默认 true）：关闭后台标签页降频、遮挡休眠、IPC 限流与无响应弹窗，避免自动化操作超时
-      - CHROME_AGENT_MODE=${CHROME_AGENT_MODE:-true}
-      # 是否忽略 HTTPS 证书错误：false(默认，保持正常 HTTPS/Turnstile 校验) | true(仅内网/自签站点开启)
-      - CHROME_IGNORE_CERT_ERRORS=${CHROME_IGNORE_CERT_ERRORS:-false}
-      # 追加到 Chromium 的额外命令行 Flag（如手动传 --disable-gpu/--use-gl=/--use-angle= 会覆盖 CHROME_GPU_MODE）
-      - CHROME_ARGS=${CHROME_ARGS:-}
+      # ===== 可选：Chromium 与人机验证兼容性参数 =====
+      # GPU/WebGL 模式：auto(默认) | hardware | swiftshader | disable
+      # - CHROME_GPU_MODE=${CHROME_GPU_MODE:-auto}
+      # AI Agent / CDP 稳定性优化（默认 true）：关闭后台降频、遮挡休眠与 IPC 限流
+      # - CHROME_AGENT_MODE=${CHROME_AGENT_MODE:-true}
+      # 是否忽略 HTTPS 证书错误：false(默认) | true(仅内网/自签站点开启)
+      # - CHROME_IGNORE_CERT_ERRORS=${CHROME_IGNORE_CERT_ERRORS:-false}
+      # 追加到 Chromium 的额外命令行 Flag（如手动传 --disable-gpu 会覆盖 CHROME_GPU_MODE）
+      # - CHROME_ARGS=${CHROME_ARGS:-}
 
-      # ===== 可选：自定义 SSL 证书路径 =====
-      # 未设置时自动扫描 /certs 目录，找不到则使用 Rust rcgen 生成自签证书
+      # ===== 可选：自定义 SSL 证书路径（未设置时自动扫描 /certs 或使用自签证书）=====
       # - SSL_CERT_FILE=${SSL_CERT_FILE:-/certs/fullchain.pem}
       # - SSL_KEY_FILE=${SSL_KEY_FILE:-/certs/privkey.pem}
 
       # ===== 可选：CDP 明文转发（默认关闭，9222 始终仅监听容器内 127.0.0.1）=====
       # 填端口号或 true（true 默认 9223）；留空则不启用
-      - CDP_FORWARD_PORT=${CDP_FORWARD_PORT:-}
+      # - CDP_FORWARD_PORT=${CDP_FORWARD_PORT:-}
       # CDP_FORWARD_PORT=true 的兼容开关
       # - ENABLE_CDP_FORWARD=${ENABLE_CDP_FORWARD:-false}
 
       # ===== 可选：接入 chromium_sync / chromium_sync_saas Hub（留空则不启动边缘代理）=====
       # Hub 地址（如 https://hub.yourdomain.com:8443）
-      - HUB_URL=${HUB_URL:-}
-      # 集群入网通行码（留空则走 Hub TOFU 待审流程）
-      - JOIN_TOKEN=${JOIN_TOKEN:-}
+      # - HUB_URL=${HUB_URL:-}
+      # 集群入网通行码（单用户留空走 TOFU；SaaS 版必填）
+      # - JOIN_TOKEN=${JOIN_TOKEN:-}
       # 节点显示名称（留空自动生成）
-      - NODE_NAME=${NODE_NAME:-}
-      # 节点分组名称
-      - NODE_GROUP=${NODE_GROUP:-default}
+      # - NODE_NAME=${NODE_NAME:-}
+      # 节点分组名称（默认 default）
+      # - NODE_GROUP=${NODE_GROUP:-default}
       # 网络选路：留空=自动 TCP 探测 9443 | true=强制反向隧道 | false=强制公网 WSS 直连
-      - REVERSE_TUNNEL=${REVERSE_TUNNEL:-}
-      # 容器内部监听的双栈鉴权加密 WSS 端口
-      - EDGE_WSS_PORT=${EDGE_WSS_PORT:-9443}
-      # 宿主机映射到公网的 WSS 端口（兼容 DIRECT_PORT / EXTERNAL_PORT）
-      - EDGE_WSS_EXTERNAL_PORT=${EDGE_WSS_EXTERNAL_PORT:-}
+      # - REVERSE_TUNNEL=${REVERSE_TUNNEL:-}
+      # 容器内部监听的双栈鉴权加密 WSS 端口（默认 9443）
+      # - EDGE_WSS_PORT=${EDGE_WSS_PORT:-9443}
+      # 宿主机映射到公网的 WSS 端口（如 -p 19443:9443 时填 19443）
+      # - EDGE_WSS_EXTERNAL_PORT=${EDGE_WSS_EXTERNAL_PORT:-}
       # 手动指定 WSS 连接地址/域名
       # - EDGE_WSS_HOST=${EDGE_WSS_HOST:-}
       # 手动指定上报给 Hub 的公网 IPv4 / IPv6 与对应端口（留空自动探测）

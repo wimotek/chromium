@@ -157,7 +157,7 @@ docker run -d \
 | `REVERSE_TUNNEL` | *(auto)* | 留空自动对 WSS `9443` 端口 TCP 探测；`true` 强制反向隧道；`false` 强制公网 WSS 直连 |
 | `PUBLIC_IPV4` / `PUBLIC_IPV6` | 自动嗅探 | 手动指定节点上报给 Hub 探测的公网 IPv4 / IPv6 |
 | `EDGE_WSS_PORT` | `9443` | 节点容器内部监听的双栈鉴权加密 WSS 服务端口 |
-| `EDGE_WSS_EXTERNAL_PORT` | `EDGE_WSS_PORT` | 宿主机映射到公网的 WSS 端口（如 `-p 19443:9443` 时填 `19443`；兼容旧变量 `DIRECT_PORT`） |
+| `EDGE_WSS_EXTERNAL_PORT` | `EDGE_WSS_PORT` | 宿主机映射到公网的 WSS 端口（如 `-p 19443:9443` 时填 `19443`） |
 | `CDP_FORWARD_PORT` | *(空，不启用)* | 可选纯 Rust Tokio 明文 CDP 转发端口；仅设置后才启动转发到 `127.0.0.1:9222`（填 `true` 默认使用 `9223`，或填自定义端口号；也支持 `ENABLE_CDP_FORWARD=true`） |
 | `OPENBOX_LANG` | `zh` | Openbox 桌面右键菜单默认语言（`zh` 中文 / `en` 英文，支持右键一键切换） |
 | `PANEL_POSITION` | `bottom` | `tint2` 快捷工具栏默认停靠位置（`bottom` 底部 / `top` 顶部，支持右键一键切换） |
