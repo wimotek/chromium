@@ -3,6 +3,7 @@ package chromiumsync
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"time"
 )
@@ -335,3 +336,47 @@ func BuildCleanupTargets(cookies []Cookie, policy CookiePolicyConfig) []Cookie {
 	}
 	return targets
 }
+
+// DomainCookieSummary aggregates cookie counts for a single domain.
+type DomainCookieSummary struct {
+	Domain       string `json:"domain"`
+	Count        int    `json:"count"`
+	SessionCount int    `json:"session_count"`
+	ExpiredCount int    `json:"expired_count"`
+}
+
+// SummarizeCookiesByDomain groups cookies by normalized domain, sorted by count descending.
+func SummarizeCookiesByDomain(cookies []Cookie) []DomainCookieSummary {
+	nowSec := float64(time.Now().Unix())
+	stats := make(map[string]*DomainCookieSummary)
+	for _, c := range cookies {
+		dom := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(strField(c, "domain"))), ".")
+		if dom == "" {
+			dom = "(unknown)"
+		}
+		entry, ok := stats[dom]
+		if !ok {
+			entry = &DomainCookieSummary{Domain: dom}
+			stats[dom] = entry
+		}
+		entry.Count++
+		exp, hasExp := floatField(c, "expires")
+		if boolField(c, "session") || !hasExp || exp <= 0 {
+			entry.SessionCount++
+		} else if exp < nowSec {
+			entry.ExpiredCount++
+		}
+	}
+	out := make([]DomainCookieSummary, 0, len(stats))
+	for _, entry := range stats {
+		out = append(out, *entry)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		return out[i].Domain < out[j].Domain
+	})
+	return out
+}
+
