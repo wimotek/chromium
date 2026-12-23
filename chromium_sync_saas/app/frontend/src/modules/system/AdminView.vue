@@ -1424,10 +1424,13 @@
         <div class="subcard" style="margin-top: 14px">
           <div class="card-title" style="font-size: 14px; margin-bottom: 10px">
             <span>统一身份登录 · wimotek/Oauth (OIDC 1.0 + PKCE S256)</span>
-            <div class="row" style="gap: 8px">
-              <span class="tag" :class="oauthForm.enabled ? 'tag-ok' : 'tag-warn'">
-                {{ oauthForm.enabled ? '已启用' : '未配置完整' }}
+            <div class="row" style="gap: 8px; flex-wrap: wrap">
+              <span class="tag" :class="oauthStatusTag.cls">
+                {{ oauthStatusTag.label }}
               </span>
+              <button class="btn btn-sm" :disabled="testingOAuth" @click="testOAuthSettings">
+                {{ testingOAuth ? '测试中...' : '测试连通性' }}
+              </button>
               <button class="btn btn-sm btn-primary" :disabled="savingOAuth" @click="saveOAuthSettings">
                 {{ savingOAuth ? '保存中...' : '保存 OIDC 配置' }}
               </button>
@@ -1436,11 +1439,11 @@
           <div class="grid-2">
             <div class="field">
               <label>OAUTH_ISSUER（自动发现 /.well-known/openid-configuration）</label>
-              <input class="input mono" v-model.trim="oauthForm.oauth_issuer" placeholder="https://auth.wimotek.com" />
+              <input class="input mono" v-model.trim="oauthForm.oauth_issuer" @input="markOAuthDirty" placeholder="https://auth.wimotek.com" />
             </div>
             <div class="field">
               <label>OAUTH_CLIENT_ID</label>
-              <input class="input mono" v-model.trim="oauthForm.oauth_client_id" placeholder="wimotek_..." />
+              <input class="input mono" v-model.trim="oauthForm.oauth_client_id" @input="markOAuthDirty" placeholder="wimotek_..." />
             </div>
             <div class="field">
               <label>
@@ -1449,15 +1452,35 @@
                   {{ oauthForm.has_client_secret ? '已保存（留空保持不变）' : '未设置' }}
                 </span>
               </label>
-              <input class="input mono" type="password" v-model="oauthForm.oauth_client_secret" placeholder="留空则保留当前密钥" autocomplete="new-password" />
+              <input class="input mono" type="password" v-model="oauthForm.oauth_client_secret" @input="markOAuthDirty" placeholder="留空则保留当前密钥" autocomplete="new-password" />
             </div>
             <div class="field">
               <label>OAUTH_REDIRECT_URI</label>
-              <input class="input mono" v-model.trim="oauthForm.oauth_redirect_uri" :placeholder="`${baseOrigin}/auth/callback`" />
+              <input class="input mono" v-model.trim="oauthForm.oauth_redirect_uri" @input="markOAuthDirty" :placeholder="`${baseOrigin}/auth/callback`" />
             </div>
           </div>
-          <div class="row" style="justify-content: space-between; margin-top: 4px; gap: 12px; flex-wrap: wrap">
-            <label class="switch-row" :class="{ active: oauthForm.allow_new_user_registration }" style="flex: 1; min-width: 260px">
+          <div v-if="oauthTestResult" class="banner" :class="oauthTestResult.ok ? 'banner-success' : 'banner-danger'" style="margin-bottom: 10px; font-size: 12px">
+            <strong>{{ oauthTestResult.ok ? '连通测试通过：' : '连通测试失败：' }}</strong>{{ oauthTestResult.message }}
+            <span v-if="oauthTestResult.authorization_endpoint" class="muted mono" style="display: block; margin-top: 3px">
+              auth={{ oauthTestResult.authorization_endpoint }}
+            </span>
+          </div>
+          <div class="grid-2" style="gap: 10px; margin-top: 4px">
+            <label class="switch-row" :class="{ active: oauthForm.oauth_enabled, disabled: !oauthForm.test_ok }">
+              <span>
+                <span class="switch-row-title">正式启用统一身份登录（在登录页显示）</span>
+                <span class="switch-row-desc">
+                  {{ oauthForm.test_ok
+                    ? (oauthForm.oauth_enabled ? '已正式启用：登录页将显示统一身份登录入口' : '连通测试已通过，打开开关并保存后才会在登录页显示')
+                    : '未通过连通性测试前禁止启用，登录页不会显示 SSO 按钮' }}
+                </span>
+              </span>
+              <span class="switch">
+                <input type="checkbox" v-model="oauthForm.oauth_enabled" :disabled="!oauthForm.test_ok" />
+                <span class="switch-track"></span>
+              </span>
+            </label>
+            <label class="switch-row" :class="{ active: oauthForm.allow_new_user_registration }">
               <span>
                 <span class="switch-row-title">允许新用户通过 SSO 注册 (allow_new_user_registration)</span>
                 <span class="switch-row-desc">{{ oauthForm.allow_new_user_registration ? '开启：首次登录可绑定已有账号或注册新账号' : '关闭：仅允许绑定已有本地账号，后端强制返回 403 registration_disabled' }}</span>
@@ -1467,12 +1490,12 @@
                 <span class="switch-track"></span>
               </span>
             </label>
-            <div class="row" style="gap: 6px; flex-wrap: wrap">
-              <a class="btn btn-sm" href="/llms.txt" target="_blank" rel="noopener">/llms.txt</a>
-              <a class="btn btn-sm" href="/openapi.json" target="_blank" rel="noopener">/openapi.json</a>
-              <a class="btn btn-sm" href="/.well-known/mcp.json" target="_blank" rel="noopener">mcp.json</a>
-              <a class="btn btn-sm" href="/docs" target="_blank" rel="noopener">AI 接口文档</a>
-            </div>
+          </div>
+          <div class="row" style="justify-content: flex-end; margin-top: 10px; gap: 6px; flex-wrap: wrap">
+            <a class="btn btn-sm" href="/llms.txt" target="_blank" rel="noopener">/llms.txt</a>
+            <a class="btn btn-sm" href="/openapi.json" target="_blank" rel="noopener">/openapi.json</a>
+            <a class="btn btn-sm" href="/.well-known/mcp.json" target="_blank" rel="noopener">mcp.json</a>
+            <a class="btn btn-sm" href="/docs" target="_blank" rel="noopener">AI 接口文档</a>
           </div>
         </div>
       </div>
@@ -1720,6 +1743,8 @@ const testingRedis = ref(false)
 const reconnectingRedis = ref(false)
 const redisPingResult = ref(null)
 const savingOAuth = ref(false)
+const testingOAuth = ref(false)
+const oauthTestResult = ref(null)
 const oauthForm = reactive({
   oauth_issuer: '',
   oauth_client_id: '',
@@ -1727,7 +1752,16 @@ const oauthForm = reactive({
   has_client_secret: false,
   oauth_redirect_uri: '',
   allow_new_user_registration: true,
+  configured: false,
+  test_ok: false,
+  oauth_enabled: false,
   enabled: false,
+})
+const oauthStatusTag = computed(() => {
+  if (oauthForm.enabled) return { label: '已正式启用', cls: 'tag-ok' }
+  if (oauthForm.test_ok) return { label: '测试通过 · 未启用', cls: 'tag-info' }
+  if (oauthForm.configured) return { label: '待测试连通', cls: 'tag-warn' }
+  return { label: '未配置', cls: 'tag-warn' }
 })
 const geoipUrlInput = ref('')
 const geoipUpdating = ref(false)
@@ -2033,7 +2067,13 @@ async function load(showFeedback = false) {
         oauthForm.has_client_secret = Boolean(oa.has_client_secret)
         oauthForm.oauth_redirect_uri = oa.oauth_redirect_uri || ''
         oauthForm.allow_new_user_registration = oa.allow_new_user_registration !== false
+        oauthForm.configured = Boolean(oa.configured)
+        oauthForm.test_ok = Boolean(oa.test_ok)
+        oauthForm.oauth_enabled = Boolean(oa.oauth_enabled)
         oauthForm.enabled = Boolean(oa.enabled)
+        if (oa.test_message) {
+          oauthTestResult.value = { ok: Boolean(oa.test_ok), message: oa.test_message }
+        }
       }
     })
     .catch(() => {})
@@ -2619,6 +2659,56 @@ async function flushRedisPrefix() {
   }
 }
 
+function markOAuthDirty() {
+  oauthForm.test_ok = false
+  oauthForm.oauth_enabled = false
+  oauthForm.enabled = false
+  oauthTestResult.value = { ok: false, message: '参数已修改，请重新点击「测试连通性」验证通过后再启用' }
+}
+
+function applyOAuthSnapshot(oa) {
+  if (!oa) return
+  oauthForm.has_client_secret = Boolean(oa.has_client_secret)
+  oauthForm.configured = Boolean(oa.configured)
+  oauthForm.test_ok = Boolean(oa.test_ok)
+  oauthForm.oauth_enabled = Boolean(oa.oauth_enabled)
+  oauthForm.enabled = Boolean(oa.enabled)
+}
+
+async function testOAuthSettings() {
+  if (testingOAuth.value) return
+  testingOAuth.value = true
+  oauthTestResult.value = null
+  try {
+    const res = await apiFetch('/api/admin/oauth/test', {
+      method: 'POST',
+      body: JSON.stringify({
+        oauth_issuer: oauthForm.oauth_issuer,
+        oauth_client_id: oauthForm.oauth_client_id,
+        oauth_client_secret: oauthForm.oauth_client_secret,
+        keep_client_secret: !oauthForm.oauth_client_secret,
+        oauth_redirect_uri: oauthForm.oauth_redirect_uri,
+      }),
+    })
+    oauthTestResult.value = res
+    if (res?.ok) {
+      oauthForm.oauth_client_secret = ''
+      applyOAuthSnapshot(res.oauth)
+      emit('notify', { message: res.message || 'OIDC 连通性测试通过，现在可以开启正式启用开关并保存', type: 'ok' })
+    } else {
+      oauthForm.test_ok = false
+      oauthForm.oauth_enabled = false
+      oauthForm.enabled = false
+      emit('notify', { message: res?.message || 'OIDC 连通性测试失败', type: 'error' })
+    }
+  } catch (e) {
+    oauthTestResult.value = { ok: false, message: e.message || '测试请求失败' }
+    emit('notify', { message: e.message || '测试 OIDC 连通性失败', type: 'error' })
+  } finally {
+    testingOAuth.value = false
+  }
+}
+
 async function saveOAuthSettings() {
   if (savingOAuth.value) return
   savingOAuth.value = true
@@ -2631,15 +2721,16 @@ async function saveOAuthSettings() {
         oauth_client_secret: oauthForm.oauth_client_secret,
         keep_client_secret: !oauthForm.oauth_client_secret,
         oauth_redirect_uri: oauthForm.oauth_redirect_uri,
+        oauth_enabled: oauthForm.oauth_enabled,
         allow_new_user_registration: oauthForm.allow_new_user_registration,
       }),
     })
     oauthForm.oauth_client_secret = ''
-    if (res?.oauth) {
-      oauthForm.has_client_secret = Boolean(res.oauth.has_client_secret)
-      oauthForm.enabled = Boolean(res.oauth.enabled)
-    }
-    emit('notify', { message: 'OIDC 统一登录配置已保存生效', type: 'ok' })
+    applyOAuthSnapshot(res?.oauth)
+    emit('notify', {
+      message: res?.oauth?.enabled ? 'OIDC 统一身份登录已正式启用并在登录页显示' : 'OIDC 配置已保存（当前未启用）',
+      type: 'ok',
+    })
   } catch (e) {
     emit('notify', { message: e.message || '保存 OIDC 配置失败', type: 'error' })
   } finally {

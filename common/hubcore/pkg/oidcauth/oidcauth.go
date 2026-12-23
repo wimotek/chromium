@@ -282,6 +282,50 @@ func (c *Client) Discover(ctx context.Context) (*DiscoveryDocument, error) {
 	return &doc, nil
 }
 
+// TestDiscovery forces a fresh (non-cached) fetch of ${OAUTH_ISSUER}/.well-known/openid-configuration
+// and validates that the provider returns usable OIDC endpoints.
+func (c *Client) TestDiscovery(ctx context.Context) (*DiscoveryDocument, int64, error) {
+	c.mu.RLock()
+	issuer := c.cfg.Issuer
+	c.mu.RUnlock()
+
+	if issuer == "" {
+		return nil, 0, errors.New("OAUTH_ISSUER 未配置")
+	}
+	u, err := url.Parse(issuer)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return nil, 0, fmt.Errorf("OAUTH_ISSUER 格式无效: %s", issuer)
+	}
+
+	discoveryURL := issuer + "/.well-known/openid-configuration"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, discoveryURL, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Accept", "application/json")
+
+	start := time.Now()
+	resp, err := c.httpClient.Do(req)
+	latencyMs := time.Since(start).Milliseconds()
+	if err != nil {
+		return nil, latencyMs, fmt.Errorf("无法连接 OIDC 发现端点: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, latencyMs, fmt.Errorf("OIDC 发现端点返回 HTTP %d", resp.StatusCode)
+	}
+
+	var doc DiscoveryDocument
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 512*1024)).Decode(&doc); err != nil {
+		return nil, latencyMs, fmt.Errorf("OIDC 发现文档 JSON 解析失败: %w", err)
+	}
+	if doc.AuthorizationEndpoint == "" || doc.TokenEndpoint == "" {
+		return nil, latencyMs, errors.New("OIDC 发现文档缺少 authorization_endpoint 或 token_endpoint")
+	}
+	return &doc, latencyMs, nil
+}
+
 // BuildAuthorizationURL constructs the PKCE S256 OIDC authorization redirect URL.
 func (c *Client) BuildAuthorizationURL(ctx context.Context, state, oidcNonce, codeChallenge, prompt string, maxAgeZero bool) (string, error) {
 	doc, err := c.Discover(ctx)

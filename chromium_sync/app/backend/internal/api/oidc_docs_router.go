@@ -72,9 +72,51 @@ func (s *Server) buildRouterConfigFromStore() cdprouter.Config {
 
 // --- OIDC / wimotek/Oauth Unified SSO Handlers ---
 
+func (s *Server) oauthParamsComplete(cfg oidcauth.Config) bool {
+	return strings.TrimSpace(cfg.Issuer) != "" &&
+		strings.TrimSpace(cfg.ClientID) != "" &&
+		strings.TrimSpace(cfg.ClientSecret) != "" &&
+		strings.TrimSpace(cfg.RedirectURI) != ""
+}
+
+func (s *Server) isOAuthActive() bool {
+	if !s.oauthParamsComplete(s.oidc.Config()) {
+		return false
+	}
+	if s.store.GetSettingDefault("oauth_test_ok", "0") != "1" {
+		return false
+	}
+	return s.store.GetSettingDefault("oauth_enabled", "0") == "1"
+}
+
+func (s *Server) oauthAdminSnapshot() map[string]any {
+	cfg := s.oidc.Config()
+	pub := s.oidc.PublicConfig()
+	configured := s.oauthParamsComplete(cfg)
+	testOK := s.store.GetSettingDefault("oauth_test_ok", "0") == "1"
+	active := s.isOAuthActive()
+	pub.Enabled = active
+	return map[string]any{
+		"oauth_issuer":         pub.Issuer,
+		"oauth_client_id":      pub.ClientID,
+		"has_client_secret":    pub.HasClientSecret,
+		"oauth_redirect_uri":   pub.RedirectURI,
+		"configured":           configured,
+		"test_ok":              testOK,
+		"test_at":              s.store.GetSettingDefault("oauth_test_at", ""),
+		"test_message":         s.store.GetSettingDefault("oauth_test_msg", ""),
+		"oauth_enabled":        s.store.GetSettingDefault("oauth_enabled", "0") == "1",
+		"enabled":              active,
+		"discovery_url":        pub.DiscoveryURL,
+		"discovery_cached":     pub.DiscoveryCached,
+		"end_session_endpoint": pub.EndSessionEndpoint,
+	}
+}
+
 func (s *Server) handleOAuthPublicStatus(w http.ResponseWriter, r *http.Request) {
 	oidcauth.SetNoStoreHeaders(w)
 	pub := s.oidc.PublicConfig()
+	pub.Enabled = s.isOAuthActive()
 	identities, _ := s.store.ListOAuthIdentities()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"oauth":      pub,
@@ -84,18 +126,92 @@ func (s *Server) handleOAuthPublicStatus(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleAdminGetOAuthSettings(w http.ResponseWriter, r *http.Request) {
 	oidcauth.SetNoStoreHeaders(w)
-	pub := s.oidc.PublicConfig()
+	snap := s.oauthAdminSnapshot()
 	identities, _ := s.store.ListOAuthIdentities()
+	snap["identities"] = identities
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleAdminTestOAuth(w http.ResponseWriter, r *http.Request) {
+	oidcauth.SetNoStoreHeaders(w)
+	var req struct {
+		Issuer       string `json:"oauth_issuer"`
+		ClientID     string `json:"oauth_client_id"`
+		ClientSecret string `json:"oauth_client_secret"`
+		KeepSecret   bool   `json:"keep_client_secret"`
+		RedirectURI  string `json:"oauth_redirect_uri"`
+	}
+	_ = decodeJSON(r, &req)
+	cur := s.oidc.Config()
+	issuer := strings.TrimRight(strings.TrimSpace(req.Issuer), "/")
+	if issuer == "" {
+		issuer = cur.Issuer
+	}
+	clientID := strings.TrimSpace(req.ClientID)
+	if clientID == "" {
+		clientID = cur.ClientID
+	}
+	secret := strings.TrimSpace(req.ClientSecret)
+	if (req.KeepSecret || secret == "") && cur.ClientSecret != "" {
+		secret = cur.ClientSecret
+	}
+	redirectURI := strings.TrimSpace(req.RedirectURI)
+	if redirectURI == "" {
+		redirectURI = cur.RedirectURI
+	}
+	if issuer == "" || clientID == "" || secret == "" || redirectURI == "" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      false,
+			"message": "请先完整填写 4 项 OAuth 参数后再测试",
+		})
+		return
+	}
+	testClient := oidcauth.NewClient(oidcauth.Config{
+		Issuer:       issuer,
+		ClientID:     clientID,
+		ClientSecret: secret,
+		RedirectURI:  redirectURI,
+	})
+	ctx, cancel := s.withTimeout(r, 12*time.Second)
+	defer cancel()
+	doc, latencyMs, err := testClient.TestDiscovery(ctx)
+	nowStr := time.Now().Format(time.RFC3339)
+	if err != nil {
+		if issuer == cur.Issuer && clientID == cur.ClientID && secret == cur.ClientSecret && redirectURI == cur.RedirectURI {
+			_ = s.store.SetSettingsBatch(map[string]string{
+				"oauth_test_ok":  "0",
+				"oauth_test_at":  nowStr,
+				"oauth_test_msg": err.Error(),
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":         false,
+			"latency_ms": latencyMs,
+			"message":    err.Error(),
+		})
+		return
+	}
+	msg := fmt.Sprintf("OIDC 发现端点连通正常（%dms）", latencyMs)
+	_ = s.store.SetSettingsBatch(map[string]string{
+		"oauth_issuer":        issuer,
+		"oauth_client_id":     clientID,
+		"oauth_client_secret": secret,
+		"oauth_redirect_uri":  redirectURI,
+		"oauth_test_ok":       "1",
+		"oauth_test_at":       nowStr,
+		"oauth_test_msg":      msg,
+	})
+	s.oidc.UpdateConfig(s.buildOIDCConfigFromStore())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"oauth_issuer":        pub.Issuer,
-		"oauth_client_id":     pub.ClientID,
-		"has_client_secret":   pub.HasClientSecret,
-		"oauth_redirect_uri":  pub.RedirectURI,
-		"enabled":             pub.Enabled,
-		"discovery_url":       pub.DiscoveryURL,
-		"discovery_cached":    pub.DiscoveryCached,
-		"end_session_endpoint": pub.EndSessionEndpoint,
-		"identities":          identities,
+		"ok":                     true,
+		"latency_ms":             latencyMs,
+		"message":                msg,
+		"discovery_url":          issuer + "/.well-known/openid-configuration",
+		"authorization_endpoint": doc.AuthorizationEndpoint,
+		"token_endpoint":         doc.TokenEndpoint,
+		"jwks_uri":               doc.JWKSURI,
+		"end_session_endpoint":   doc.EndSessionEndpoint,
+		"oauth":                  s.oauthAdminSnapshot(),
 	})
 }
 
@@ -107,6 +223,7 @@ func (s *Server) handleAdminUpdateOAuthSettings(w http.ResponseWriter, r *http.R
 		ClientSecret string `json:"oauth_client_secret"`
 		KeepSecret   bool   `json:"keep_client_secret"`
 		RedirectURI  string `json:"oauth_redirect_uri"`
+		OAuthEnabled *bool  `json:"oauth_enabled"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid JSON payload")
@@ -114,30 +231,61 @@ func (s *Server) handleAdminUpdateOAuthSettings(w http.ResponseWriter, r *http.R
 	}
 
 	cur := s.oidc.Config()
+	newIssuer := strings.TrimRight(strings.TrimSpace(req.Issuer), "/")
+	newClientID := strings.TrimSpace(req.ClientID)
 	secret := strings.TrimSpace(req.ClientSecret)
 	if req.KeepSecret && secret == "" {
 		secret = cur.ClientSecret
 	}
+	newRedirectURI := strings.TrimSpace(req.RedirectURI)
 
-	_ = s.store.SetSettingsBatch(map[string]string{
-		"oauth_issuer":        strings.TrimRight(strings.TrimSpace(req.Issuer), "/"),
-		"oauth_client_id":     strings.TrimSpace(req.ClientID),
+	paramsChanged := newIssuer != cur.Issuer ||
+		newClientID != cur.ClientID ||
+		secret != cur.ClientSecret ||
+		newRedirectURI != cur.RedirectURI
+
+	batch := map[string]string{
+		"oauth_issuer":        newIssuer,
+		"oauth_client_id":     newClientID,
 		"oauth_client_secret": secret,
-		"oauth_redirect_uri":  strings.TrimSpace(req.RedirectURI),
-	})
-
+		"oauth_redirect_uri":  newRedirectURI,
+	}
+	if paramsChanged {
+		batch["oauth_test_ok"] = "0"
+		batch["oauth_enabled"] = "0"
+		batch["oauth_test_msg"] = "配置已变更，请重新测试连通性后再正式启用"
+	}
+	_ = s.store.SetSettingsBatch(batch)
 	s.oidc.UpdateConfig(s.buildOIDCConfigFromStore())
-	pub := s.oidc.PublicConfig()
+
+	if req.OAuthEnabled != nil {
+		if *req.OAuthEnabled {
+			if !s.oauthParamsComplete(s.oidc.Config()) {
+				_ = s.store.SetSetting("oauth_enabled", "0")
+				writeError(w, http.StatusBadRequest, "请先完整填写 4 项 OAuth 参数并测试连通性通过后再启用")
+				return
+			}
+			if s.store.GetSettingDefault("oauth_test_ok", "0") != "1" {
+				_ = s.store.SetSetting("oauth_enabled", "0")
+				writeError(w, http.StatusBadRequest, "请先测试连通性通过后再正式启用统一身份登录")
+				return
+			}
+			_ = s.store.SetSetting("oauth_enabled", "1")
+		} else {
+			_ = s.store.SetSetting("oauth_enabled", "0")
+		}
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success": true,
-		"oauth":   pub,
+		"oauth":   s.oauthAdminSnapshot(),
 	})
 }
 
 func (s *Server) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
 	oidcauth.SetNoStoreHeaders(w)
-	if !s.oidc.IsEnabled() {
-		http.Redirect(w, r, "/?oauth_error=oauth_not_configured", http.StatusFound)
+	if !s.isOAuthActive() {
+		http.Redirect(w, r, "/?oauth_error=oauth_not_enabled", http.StatusFound)
 		return
 	}
 
@@ -361,7 +509,7 @@ func (s *Server) handleOIDCLogout(w http.ResponseWriter, r *http.Request) {
 	})
 	access := hubnet.ResolveHubAccessInfo(r, s.cfg.PublicURL, s.cfg.SSLEnabled, s.cfg.Port)
 	postLogout := access.BaseURL + "/"
-	if s.oidc.IsEnabled() {
+	if s.isOAuthActive() {
 		ctx, cancel := s.withTimeout(r, 6*time.Second)
 		defer cancel()
 		if sloURL := s.oidc.BuildEndSessionURL(ctx, postLogout, ""); sloURL != "" {
@@ -877,7 +1025,7 @@ func (s *Server) aiDocSpec(r *http.Request) aidocs.Spec {
 		Version:      s.cfg.Version,
 		BaseURL:      access.BaseURL,
 		WSBaseURL:    access.WSBaseURL,
-		OAuthEnabled: pub.Enabled,
+		OAuthEnabled: s.isOAuthActive(),
 		OAuthIssuer:  pub.Issuer,
 		MCPTools:     mcpToolDefinitions(),
 	}

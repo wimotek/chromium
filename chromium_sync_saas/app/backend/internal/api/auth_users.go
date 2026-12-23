@@ -178,13 +178,15 @@ func (s *Server) handleSetupComplete(w http.ResponseWriter, r *http.Request) {
 // --- Auth, Captcha, Register & Login ---
 
 func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
+	pub := s.oidc.PublicConfig()
+	pub.Enabled = s.isOAuthActive()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"setup_required":        s.store.IsSetupRequired(s.cfg),
-		"allow_public_register": s.store.GetSettingDefault("allow_public_register", "1") == "1",
-		"require_email_verify":  s.store.GetSettingDefault("require_email_verify", "0") == "1",
-		"referral_enabled":      s.store.GetSettingDefault("referral_enabled", "1") == "1",
+		"setup_required":              s.store.IsSetupRequired(s.cfg),
+		"allow_public_register":       s.store.GetSettingDefault("allow_public_register", "1") == "1",
+		"require_email_verify":        s.store.GetSettingDefault("require_email_verify", "0") == "1",
+		"referral_enabled":            s.store.GetSettingDefault("referral_enabled", "1") == "1",
 		"welcome_bonus_yuan":          store.UnitsToYuanStr(s.store.GetSettingInt64("welcome_bonus_units", 50000)),
-		"oauth":                       s.oidc.PublicConfig(),
+		"oauth":                       pub,
 		"allow_new_user_registration": s.isNewUserRegistrationAllowed(),
 		"version":                     s.cfg.Version,
 	})
@@ -196,8 +198,11 @@ func (s *Server) handleCaptcha(w http.ResponseWriter, r *http.Request) {
 	_ = s.cache.SetJSON(r.Context(), "captcha:"+id, map[string]string{"code": strings.ToUpper(code)}, 5*time.Minute)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"captcha_id": id,
+		"token":      id,
 		"image":      img,
 		"image_data": img,
+		"svg":        img,
+		"length":     len(code),
 	})
 }
 
@@ -218,9 +223,11 @@ func (s *Server) verifyCaptcha(r *http.Request, id, answer string) bool {
 
 func (s *Server) handleSendEmailCode(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Email       string `json:"email"`
-		CaptchaID   string `json:"captcha_id"`
-		CaptchaCode string `json:"captcha_code"`
+		Email         string `json:"email"`
+		CaptchaID     string `json:"captcha_id"`
+		CaptchaCode   string `json:"captcha_code"`
+		CaptchaToken  string `json:"captcha_token"`
+		CaptchaAnswer string `json:"captcha_answer"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "参数解析失败")
@@ -231,7 +238,15 @@ func (s *Server) handleSendEmailCode(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "请输入有效的邮箱地址")
 		return
 	}
-	if body.CaptchaID != "" && !s.verifyCaptcha(r, body.CaptchaID, body.CaptchaCode) {
+	capID := strings.TrimSpace(body.CaptchaID)
+	if capID == "" {
+		capID = strings.TrimSpace(body.CaptchaToken)
+	}
+	capCode := strings.TrimSpace(body.CaptchaCode)
+	if capCode == "" {
+		capCode = strings.TrimSpace(body.CaptchaAnswer)
+	}
+	if capID != "" && !s.verifyCaptcha(r, capID, capCode) {
 		writeError(w, http.StatusBadRequest, "图形验证码错误或已过期")
 		return
 	}
@@ -260,19 +275,29 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Username    string `json:"username"`
-		Email       string `json:"email"`
-		Password    string `json:"password"`
-		InviteCode  string `json:"invite_code"`
-		EmailCode   string `json:"email_code"`
-		CaptchaID   string `json:"captcha_id"`
-		CaptchaCode string `json:"captcha_code"`
+		Username      string `json:"username"`
+		Email         string `json:"email"`
+		Password      string `json:"password"`
+		InviteCode    string `json:"invite_code"`
+		EmailCode     string `json:"email_code"`
+		CaptchaID     string `json:"captcha_id"`
+		CaptchaCode   string `json:"captcha_code"`
+		CaptchaToken  string `json:"captcha_token"`
+		CaptchaAnswer string `json:"captcha_answer"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "请求参数无效")
 		return
 	}
-	if body.CaptchaID != "" && !s.verifyCaptcha(r, body.CaptchaID, body.CaptchaCode) {
+	capID := strings.TrimSpace(body.CaptchaID)
+	if capID == "" {
+		capID = strings.TrimSpace(body.CaptchaToken)
+	}
+	capCode := strings.TrimSpace(body.CaptchaCode)
+	if capCode == "" {
+		capCode = strings.TrimSpace(body.CaptchaAnswer)
+	}
+	if capID != "" && !s.verifyCaptcha(r, capID, capCode) {
 		writeError(w, http.StatusBadRequest, "图形验证码错误或已过期")
 		return
 	}
@@ -338,16 +363,26 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Username    string `json:"username"`
-		Password    string `json:"password"`
-		CaptchaID   string `json:"captcha_id"`
-		CaptchaCode string `json:"captcha_code"`
+		Username      string `json:"username"`
+		Password      string `json:"password"`
+		CaptchaID     string `json:"captcha_id"`
+		CaptchaCode   string `json:"captcha_code"`
+		CaptchaToken  string `json:"captcha_token"`
+		CaptchaAnswer string `json:"captcha_answer"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "参数错误")
 		return
 	}
-	if body.CaptchaID != "" && !s.verifyCaptcha(r, body.CaptchaID, body.CaptchaCode) {
+	capID := strings.TrimSpace(body.CaptchaID)
+	if capID == "" {
+		capID = strings.TrimSpace(body.CaptchaToken)
+	}
+	capCode := strings.TrimSpace(body.CaptchaCode)
+	if capCode == "" {
+		capCode = strings.TrimSpace(body.CaptchaAnswer)
+	}
+	if capID != "" && !s.verifyCaptcha(r, capID, capCode) {
 		writeError(w, http.StatusBadRequest, "验证码错误或已过期")
 		return
 	}

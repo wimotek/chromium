@@ -64,9 +64,10 @@ const refreshCaptcha = async () => {
   try {
     const res = await fetch('/api/captcha')
     const data = await readJsonSafe(res)
-    if (res.ok && data.svg) {
-      captchaSvg.value = data.svg
-      loginForm.captcha_token = data.token
+    const img = data.image || data.image_data || data.svg || ''
+    if (res.ok && img) {
+      captchaSvg.value = img
+      loginForm.captcha_token = data.captcha_id || data.token || ''
       loginForm.captcha_answer = ''
     } else {
       showToast(data.detail || '获取验证码失败', 'error')
@@ -83,7 +84,11 @@ const login = async () => {
     const res = await fetch('/api/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(loginForm)
+      body: JSON.stringify({
+        ...loginForm,
+        captcha_id: loginForm.captcha_token,
+        captcha_code: loginForm.captcha_answer
+      })
     })
     const data = await readJsonSafe(res)
     if (res.ok && data.token) {
@@ -219,7 +224,8 @@ onMounted(() => {
             <div class="captcha-row">
               <input v-model="loginForm.captcha_answer" required placeholder="输入右侧字符(不区分大小写)" class="cdp-input" style="flex:1; min-width:0;">
               <div @click="refreshCaptcha" class="captcha-box" title="点击刷新验证码">
-                <div v-html="captchaSvg"></div>
+                <img v-if="captchaSvg" :src="captchaSvg" alt="验证码" style="width:100%; height:100%; object-fit:contain; display:block;" />
+                <span v-else style="font-size:11px; color:#64748b;">点击加载</span>
               </div>
             </div>
           </div>

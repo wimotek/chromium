@@ -141,13 +141,21 @@
         <div class="field">
           <label>图形验证码（点击图片刷新，不区分大小写）</label>
           <div class="row" style="flex-wrap: nowrap">
-            <div class="captcha-box" v-html="captchaSvg" @click="loadCaptcha" title="点击换一张验证码"></div>
+            <div class="captcha-box" @click="loadCaptcha" title="点击换一张验证码">
+              <img
+                v-if="captchaImage"
+                :src="captchaImage"
+                alt="图形验证码"
+                style="width: 100%; height: 100%; object-fit: contain; display: block"
+              />
+              <span v-else class="muted" style="font-size: 11px">点击加载</span>
+            </div>
             <input
               class="input mono"
               style="flex: 1; text-transform: uppercase; letter-spacing: 2px"
               v-model.trim="form.captcha_answer"
               maxlength="8"
-              placeholder="输入 5 位字符"
+              :placeholder="`输入 ${captchaLength} 位字符`"
               @keyup.enter="submit"
             />
           </div>
@@ -187,7 +195,10 @@
           {{ loading ? '正在提交验证...' : mode === 'login' ? '立即登录' : '验证并注册账号' }}
         </button>
 
-        <div style="margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border); text-align: center">
+        <div
+          v-if="status.oauth && status.oauth.enabled"
+          style="margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border); text-align: center"
+        >
           <a
             :href="ssoLoginUrl"
             class="btn"
@@ -195,9 +206,6 @@
           >
             Sign in with Unified SSO · 统一身份登录
           </a>
-          <div v-if="status.oauth && !status.oauth.enabled" class="muted" style="font-size: 11px; margin-top: 6px">
-            SSO 尚未配置参数时，请先使用本地账号登录并在管理台配置
-          </div>
         </div>
         </template>
       </section>
@@ -218,7 +226,8 @@ const sendingCode = ref(false)
 const emailCooldown = ref(0)
 const emailTip = ref('')
 const err = ref('')
-const captchaSvg = ref('')
+const captchaImage = ref('')
+const captchaLength = ref(4)
 const announcements = ref([])
 const pendingOAuth = ref(null)
 const pendingOAuthToken = ref('')
@@ -268,8 +277,9 @@ async function loadPublicAnnouncements() {
 async function loadCaptcha() {
   try {
     const res = await apiFetch('/api/captcha')
-    form.captcha_token = res.token
-    captchaSvg.value = res.svg
+    form.captcha_token = res.captcha_id || res.token || ''
+    captchaImage.value = res.image || res.image_data || res.svg || ''
+    if (res.length) captchaLength.value = Number(res.length) || 4
   } catch (e) {
     err.value = e.message
   }
@@ -312,6 +322,8 @@ async function sendEmailCode() {
       method: 'POST',
       body: JSON.stringify({
         email: form.email,
+        captcha_id: form.captcha_token,
+        captcha_code: form.captcha_answer,
         captcha_token: form.captcha_token,
         captcha_answer: form.captcha_answer,
       }),
@@ -354,7 +366,14 @@ async function submit() {
   loading.value = true
   try {
     const endpoint = mode.value === 'login' ? '/api/login' : '/api/register'
-    const res = await apiFetch(endpoint, { method: 'POST', body: JSON.stringify(form) })
+    const res = await apiFetch(endpoint, {
+      method: 'POST',
+      body: JSON.stringify({
+        ...form,
+        captcha_id: form.captcha_token,
+        captcha_code: form.captcha_answer,
+      }),
+    })
     localStorage.setItem('saas_token', res.token)
     emit('authenticated', res)
   } catch (e) {

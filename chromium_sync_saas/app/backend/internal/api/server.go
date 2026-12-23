@@ -222,6 +222,7 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("POST /api/system/cache/flush", s.requireAdmin(s.handleCacheFlush))
 	m.HandleFunc("GET /api/admin/oauth/settings", s.requireAdmin(s.handleAdminGetOAuthSettings))
 	m.HandleFunc("POST /api/admin/oauth/settings", s.requireAdmin(s.handleAdminUpdateOAuthSettings))
+	m.HandleFunc("POST /api/admin/oauth/test", s.requireAdmin(s.handleAdminTestOAuth))
 	m.HandleFunc("DELETE /api/admin/users/{uid}/oauth/{provider}/{sub}", s.requireAdmin(s.handleAdminUnlinkUserOAuth))
 	m.HandleFunc("POST /api/admin/router/settings", s.requireAdmin(s.handleAdminUpdateRouterSettings))
 	m.HandleFunc("POST /api/admin/router/reset-circuit", s.requireAdmin(s.handleAdminResetCircuit))

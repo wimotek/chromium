@@ -107,6 +107,7 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("POST /api/profile", s.requireAdmin(s.handleUpdateProfile))
 	m.HandleFunc("GET /api/admin/oauth/settings", s.requireAdmin(s.handleAdminGetOAuthSettings))
 	m.HandleFunc("POST /api/admin/oauth/settings", s.requireAdmin(s.handleAdminUpdateOAuthSettings))
+	m.HandleFunc("POST /api/admin/oauth/test", s.requireAdmin(s.handleAdminTestOAuth))
 	m.HandleFunc("DELETE /api/admin/oauth/identities/{provider}/{sub}", s.requireAdmin(s.handleAdminUnlinkOAuth))
 
 	// Setup & System & Cache & Traffic

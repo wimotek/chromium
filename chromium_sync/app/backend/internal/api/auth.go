@@ -26,8 +26,11 @@ func (s *Server) handleCaptcha(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"captcha_id": captchaID,
+		"token":      captchaID,
 		"image":      dataURI,
+		"image_data": dataURI,
 		"svg":        dataURI,
+		"length":     len(code),
 	})
 }
 
@@ -39,24 +42,35 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Username    string `json:"username"`
-		Password    string `json:"password"`
-		CaptchaID   string `json:"captcha_id"`
-		CaptchaCode string `json:"captcha_code"`
+		Username      string `json:"username"`
+		Password      string `json:"password"`
+		CaptchaID     string `json:"captcha_id"`
+		CaptchaCode   string `json:"captcha_code"`
+		CaptchaToken  string `json:"captcha_token"`
+		CaptchaAnswer string `json:"captcha_answer"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid JSON payload")
 		return
 	}
 
-	// Verify CAPTCHA if captcha_id was supplied (or always required when non-empty)
-	if strings.TrimSpace(req.CaptchaID) != "" {
+	capID := strings.TrimSpace(req.CaptchaID)
+	if capID == "" {
+		capID = strings.TrimSpace(req.CaptchaToken)
+	}
+	capCode := strings.TrimSpace(req.CaptchaCode)
+	if capCode == "" {
+		capCode = strings.TrimSpace(req.CaptchaAnswer)
+	}
+
+	// Verify CAPTCHA if captcha_id / captcha_token was supplied
+	if capID != "" {
 		var saved struct {
 			Code string `json:"code"`
 		}
-		ok, err := s.cache.GetJSON(r.Context(), "captcha:"+req.CaptchaID, &saved)
-		_ = s.cache.Delete(r.Context(), "captcha:"+req.CaptchaID)
-		if err != nil || !ok || !strings.EqualFold(strings.TrimSpace(req.CaptchaCode), saved.Code) {
+		ok, err := s.cache.GetJSON(r.Context(), "captcha:"+capID, &saved)
+		_ = s.cache.Delete(r.Context(), "captcha:"+capID)
+		if err != nil || !ok || !strings.EqualFold(capCode, saved.Code) {
 			s.cache.RecordAuthFailure(r.Context(), ip, 8, 10*time.Minute)
 			writeError(w, http.StatusBadRequest, "验证码错误或已过期")
 			return
