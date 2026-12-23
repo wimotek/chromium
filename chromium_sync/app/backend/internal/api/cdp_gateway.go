@@ -74,6 +74,8 @@ func (s *Server) handleCDPVersion(w http.ResponseWriter, r *http.Request) {
 		}
 		if d, ok := res["data"].(map[string]any); ok {
 			versionMap = d
+		} else if v, ok := res["version"].(map[string]any); ok {
+			versionMap = v
 		} else {
 			versionMap = res
 		}
@@ -202,7 +204,6 @@ func (s *Server) upgradeAndRelayCDP(w http.ResponseWriter, r *http.Request, node
 		}
 	}()
 
-	s.router.RecordSuccess(node.ID, time.Since(start).Milliseconds())
 	if isEdgeTunnelNode(node) {
 		s.relayCDPThroughEdgeTunnel(node.ID, clientConn, targetPath)
 		return
@@ -213,6 +214,7 @@ func (s *Server) upgradeAndRelayCDP(w http.ResponseWriter, r *http.Request, node
 func (s *Server) relayCDPThroughEdgeTunnel(nodeID int64, clientConn *websocket.Conn, targetPath string) {
 	sess := s.tunnel.GetSession(nodeID)
 	if sess == nil {
+		s.router.RecordFailure(nodeID, "edge tunnel offline")
 		_ = clientConn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseTryAgainLater, "edge node offline"))
 		return
 	}
@@ -221,22 +223,27 @@ func (s *Server) relayCDPThroughEdgeTunnel(nodeID int64, clientConn *websocket.C
 	rxCh := sess.RegisterCDPStream(streamID)
 	defer func() {
 		_ = sess.WriteJSON(map[string]any{
+			"type":      "cdp_ws_close",
 			"action":    "cdp_ws_close",
 			"stream_id": streamID,
 		})
 		sess.UnregisterCDPStream(streamID)
 	}()
 
+	openStart := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	_, err := sess.SendCommand(ctx, "cdp_ws_open", map[string]any{
 		"stream_id":   streamID,
+		"target":      targetPath,
 		"target_path": targetPath,
 	}, 15*time.Second)
 	cancel()
 	if err != nil {
+		s.router.RecordFailure(nodeID, "cdp_ws_open: "+err.Error())
 		_ = clientConn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseInternalServerErr, err.Error()))
 		return
 	}
+	s.router.RecordSuccess(nodeID, time.Since(openStart).Milliseconds())
 
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -263,9 +270,10 @@ func (s *Server) relayCDPThroughEdgeTunnel(nodeID int64, clientConn *websocket.C
 			}
 			s.traffic.RecordBytes(nodeID, "cdp_ws", int64(len(msg)), 0, 0, 0)
 			if err := sess.WriteJSON(map[string]any{
+				"type":      "cdp_ws_frame",
 				"action":    "cdp_ws_frame",
 				"stream_id": streamID,
-				"payload":   string(msg),
+				"data":      string(msg),
 			}); err != nil {
 				return
 			}
@@ -296,11 +304,14 @@ func (s *Server) relayCDPDirect(node *store.Node, clientConn *websocket.Conn, ta
 		wsURL = v.WS
 	}
 
+	dialStart := time.Now()
 	dialer := websocket.Dialer{HandshakeTimeout: 8 * time.Second}
 	upstream, _, err := dialer.Dial(wsURL, nil)
 	if err != nil {
+		s.router.RecordFailure(node.ID, "direct cdp dial: "+err.Error())
 		return
 	}
+	s.router.RecordSuccess(node.ID, time.Since(dialStart).Milliseconds())
 	defer upstream.Close()
 	upstream.SetReadLimit(16 * 1024 * 1024)
 

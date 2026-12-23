@@ -80,11 +80,12 @@ func (s *Session) SendCommand(ctx context.Context, action string, payload map[st
 		s.pendMu.Unlock()
 	}()
 
-	msg := make(map[string]any, len(payload)+2)
+	msg := make(map[string]any, len(payload)+3)
 	for k, v := range payload {
 		msg[k] = v
 	}
 	msg["action"] = action
+	msg["type"] = action
 	msg["req_id"] = reqID
 
 	if err := s.WriteJSON(msg); err != nil {
@@ -118,7 +119,7 @@ func (s *Session) SendCommand(ctx context.Context, action string, payload map[st
 }
 
 func (s *Session) RegisterCDPStream(streamID string) chan string {
-	ch := make(chan string, 128)
+	ch := make(chan string, 1024)
 	s.streamMu.Lock()
 	s.streams[streamID] = ch
 	s.streamMu.Unlock()
@@ -198,8 +199,32 @@ func (m *Manager) RegisterSession(nodeID, ownerID int64, conn *websocket.Conn, m
 	m.sessions[nodeID] = sess
 	m.mu.Unlock()
 	m.store.UpdateNodeStatus(nodeID, "online", nil, false)
+	go m.pingLoop(sess)
 	go m.readLoop(sess)
 	return sess
+}
+
+func (m *Manager) pingLoop(sess *Session) {
+	ticker := time.NewTicker(25 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-sess.Done():
+			return
+		case <-m.stopCh:
+			return
+		case <-ticker.C:
+			if sess.closed.Load() {
+				return
+			}
+			err := sess.Conn.WriteControl(websocket.PingMessage, []byte("hb"), time.Now().Add(10*time.Second))
+			if err != nil {
+				log.Printf("[SaaS Tunnel] Node #%d ping failed: %v", sess.NodeID, err)
+				sess.Close()
+				return
+			}
+		}
+	}
 }
 
 func (m *Manager) readLoop(sess *Session) {
@@ -213,13 +238,25 @@ func (m *Manager) readLoop(sess *Session) {
 		m.mu.Unlock()
 	}()
 
+	const readWait = 75 * time.Second
 	sess.Conn.SetReadLimit(16 * 1024 * 1024)
+	_ = sess.Conn.SetReadDeadline(time.Now().Add(readWait))
+	sess.Conn.SetPongHandler(func(string) error {
+		sess.LastSeen.Store(time.Now().Unix())
+		return sess.Conn.SetReadDeadline(time.Now().Add(readWait))
+	})
+	sess.Conn.SetPingHandler(func(appData string) error {
+		sess.LastSeen.Store(time.Now().Unix())
+		_ = sess.Conn.SetReadDeadline(time.Now().Add(readWait))
+		return sess.Conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(10*time.Second))
+	})
 	for {
 		_, raw, err := sess.Conn.ReadMessage()
 		if err != nil {
 			return
 		}
 		sess.LastSeen.Store(time.Now().Unix())
+		_ = sess.Conn.SetReadDeadline(time.Now().Add(readWait))
 
 		var msg map[string]any
 		if json.Unmarshal(raw, &msg) != nil {
@@ -263,14 +300,29 @@ func (m *Manager) readLoop(sess *Session) {
 				payload, _ = msg["data"].(string)
 			}
 			if sid != "" {
+				overflow := false
 				sess.streamMu.RLock()
 				if ch, ok := sess.streams[sid]; ok {
 					select {
 					case ch <- payload:
 					default:
+						overflow = true
 					}
 				}
 				sess.streamMu.RUnlock()
+				if overflow {
+					log.Printf("[SaaS Tunnel] Node #%d stream %s buffer full (1024 frames), closing stream to avoid silent corruption", sess.NodeID, sid)
+					sess.UnregisterCDPStream(sid)
+					go func(streamID string) {
+						_ = sess.WriteJSON(map[string]any{"type": "cdp_ws_close", "action": "cdp_ws_close", "stream_id": streamID})
+					}(sid)
+				}
+			}
+		case "cdp_ws_error":
+			if sid, _ := msg["stream_id"].(string); sid != "" {
+				errText, _ := msg["error"].(string)
+				log.Printf("[SaaS Tunnel] Node #%d stream %s edge error: %s", sess.NodeID, sid, errText)
+				sess.UnregisterCDPStream(sid)
 			}
 		case "cdp_ws_close":
 			if sid, _ := msg["stream_id"].(string); sid != "" {

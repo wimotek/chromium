@@ -242,8 +242,14 @@ pub async fn run_tunnel_client(
 
         let writer_task = tokio::spawn(async move {
             while let Some(msg) = out_rx.recv().await {
-                if ws_write.send(Message::Text(msg.into())).await.is_err() {
-                    break;
+                match tokio::time::timeout(
+                    Duration::from_secs(15),
+                    ws_write.send(Message::Text(msg.into())),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    _ => break,
                 }
             }
         });
@@ -275,7 +281,15 @@ pub async fn run_tunnel_client(
             }
         });
 
-        while let Some(item) = ws_read.next().await {
+        loop {
+            let item = match tokio::time::timeout(Duration::from_secs(60), ws_read.next()).await {
+                Ok(Some(it)) => it,
+                Ok(None) => break,
+                Err(_) => {
+                    println!("⚠️ [Tunnel] 60s 未收到 Hub 数据或心跳，判定为半开连接并重连...");
+                    break;
+                }
+            };
             match item {
                 Ok(Message::Text(txt)) => {
                     let s = txt.to_string();
@@ -305,6 +319,7 @@ pub async fn run_tunnel_client(
                         metrics.clone(),
                     ));
                 }
+                Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => continue,
                 Ok(Message::Close(_)) | Err(_) => break,
                 _ => {}
             }

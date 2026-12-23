@@ -32,11 +32,16 @@ services:
     volumes:
       # 持久化目录：浏览器 Profile、Cookie、节点身份与会话票据（Rust 启动自动修正属主并降权至 1000:1000）
       - ./data:/data
+      # 独立下载目录（切勿嵌套在 /data/downloads 下，避免启动递归 chown 改动宿主机文件属主）
+      # 宿主机需保证 UID 1000 可写（如 mkdir -p ./downloads && chown 1000:1000 ./downloads）
+      - ./downloads:/downloads
       # 可选：挂载自定义 SSL 证书目录（只读复制至容器内 /etc/ssl/app，绝不修改宿主机权限）
       # - ./certs:/certs:ro
 
     environment:
       # ===== 桌面与基础设置 =====
+      # Chromium 默认下载目录（通过托管策略写入，默认 /downloads）
+      - DOWNLOADS_DIR=${DOWNLOADS_DIR:-/downloads}
       # 容器时区（排查 Turnstile 校验失败时请确认与标准时间一致）
       - TZ=${TZ:-Asia/Shanghai}
       # 桌面与 Chromium 窗口分辨率（如 1280x720 / 1920x1080 / 2560x1440）

@@ -317,16 +317,22 @@ func (s *Server) relaySaaSCDPWebSocket(w http.ResponseWriter, r *http.Request, n
 	ch := sess.RegisterCDPStream(streamID)
 	defer func() {
 		sess.UnregisterCDPStream(streamID)
-		_ = sess.WriteJSON(map[string]any{"action": "cdp_ws_close", "stream_id": streamID})
+		_ = sess.WriteJSON(map[string]any{
+			"type":      "cdp_ws_close",
+			"action":    "cdp_ws_close",
+			"stream_id": streamID,
+		})
 	}()
 
 	targetPath := strings.TrimSpace(r.URL.Query().Get("target"))
 	openStart := time.Now()
 	if _, err := sess.SendCommand(r.Context(), "cdp_ws_open", map[string]any{
-		"stream_id": streamID,
-		"target":    targetPath,
+		"stream_id":   streamID,
+		"target":      targetPath,
+		"target_path": targetPath,
 	}, 10*time.Second); err != nil {
 		s.router.RecordFailure(node.ID, "cdp_ws_open: "+err.Error())
+		_ = clientConn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseInternalServerErr, err.Error()))
 		return
 	}
 	s.router.RecordSuccess(node.ID, time.Since(openStart).Milliseconds())
@@ -360,9 +366,10 @@ func (s *Server) relaySaaSCDPWebSocket(w http.ResponseWriter, r *http.Request, n
 				s.store.AddLeaseConsumedBytes(leaseID, int64(len(data)))
 			}
 			if err := sess.WriteJSON(map[string]any{
+				"type":      "cdp_ws_frame",
 				"action":    "cdp_ws_frame",
 				"stream_id": streamID,
-				"payload":   string(data),
+				"data":      string(data),
 			}); err != nil {
 				break
 			}

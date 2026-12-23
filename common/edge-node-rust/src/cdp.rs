@@ -82,6 +82,21 @@ async fn resolve_target_ws_url(
         .ok_or_else(|| "missing webSocketDebuggerUrl".to_string())
 }
 
+async fn resolve_specific_target_ws_url(
+    http_client: &reqwest::Client,
+    cdp_port: u16,
+    target_path: Option<&str>,
+) -> Result<String, String> {
+    if let Some(raw) = target_path.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw.starts_with("/devtools/") && !raw.contains("..") {
+            let local_base = get_local_cdp_base(http_client, cdp_port).await;
+            let ws_base = local_base.replacen("http://", "ws://", 1);
+            return Ok(format!("{}{}", ws_base, raw));
+        }
+    }
+    resolve_target_ws_url(http_client, cdp_port, false).await
+}
+
 async fn connect_local_cdp_ws(
     ws_url: &str,
 ) -> Result<
@@ -431,14 +446,30 @@ pub async fn bridge_cdp_ws_stream(
     http_client: reqwest::Client,
     cdp_port: u16,
     stream_id: String,
+    req_id: Value,
+    target_path: Option<String>,
     mut inbound_rx: mpsc::UnboundedReceiver<Option<String>>,
     metrics: Arc<EdgeMetricsTracker>,
 ) {
     metrics.inc_streams();
 
     let result: Result<(), String> = async {
-        let local_ws_url = resolve_target_ws_url(&http_client, cdp_port, false).await?;
+        let local_ws_url =
+            resolve_specific_target_ws_url(&http_client, cdp_port, target_path.as_deref()).await?;
         let cdp_ws = connect_local_cdp_ws(&local_ws_url).await?;
+
+        if !req_id.is_null() {
+            let _ = outbound_tx.send(
+                json!({
+                    "req_id": req_id,
+                    "status": "ok",
+                    "ok": true,
+                    "stream_id": stream_id,
+                })
+                .to_string(),
+            );
+        }
+
         let (mut cdp_write, mut cdp_read) = cdp_ws.split();
 
         let tx_out = outbound_tx.clone();
@@ -498,6 +529,18 @@ pub async fn bridge_cdp_ws_stream(
     .await;
 
     if let Err(err) = result {
+        if !req_id.is_null() {
+            let _ = outbound_tx.send(
+                json!({
+                    "req_id": req_id,
+                    "status": "error",
+                    "ok": false,
+                    "error": err,
+                    "stream_id": stream_id,
+                })
+                .to_string(),
+            );
+        }
         let _ = outbound_tx.send(
             json!({
                 "type": "cdp_ws_error",
@@ -549,8 +592,22 @@ pub async fn handle_cdp_command(
         return;
     }
 
-    if msg_type == "cdp_ws_open" {
-        if let Some(stream_id) = cmd.get("stream_id").and_then(Value::as_str) {
+    let op = if !msg_type.is_empty() { msg_type } else { action };
+
+    if op == "cdp_ws_open" {
+        if let Some(stream_id) = cmd
+            .get("stream_id")
+            .or_else(|| payload.get("stream_id"))
+            .and_then(Value::as_str)
+        {
+            let target_path = cmd
+                .get("target_path")
+                .or_else(|| cmd.get("target"))
+                .or_else(|| payload.get("target_path"))
+                .or_else(|| payload.get("target"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+
             let (tx, rx) = mpsc::unbounded_channel();
             {
                 let mut guard = ws_streams.lock().await;
@@ -561,17 +618,30 @@ pub async fn handle_cdp_command(
                 http_client,
                 cdp_port,
                 stream_id.to_string(),
+                req_id,
+                target_path,
                 rx,
                 metrics,
             ));
+        } else if !req_id.is_null() {
+            let _ = outbound_tx.send(
+                json!({
+                    "req_id": req_id,
+                    "status": "error",
+                    "ok": false,
+                    "error": "missing stream_id",
+                })
+                .to_string(),
+            );
         }
         return;
     }
 
-    if msg_type == "cdp_ws_frame" {
+    if op == "cdp_ws_frame" {
         if let Some(stream_id) = cmd.get("stream_id").and_then(Value::as_str) {
             let data = cmd
                 .get("data")
+                .or_else(|| cmd.get("payload"))
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
@@ -586,7 +656,7 @@ pub async fn handle_cdp_command(
         return;
     }
 
-    if msg_type == "cdp_ws_close" {
+    if op == "cdp_ws_close" {
         if let Some(stream_id) = cmd.get("stream_id").and_then(Value::as_str) {
             let tx_opt = {
                 let mut guard = ws_streams.lock().await;
@@ -739,7 +809,7 @@ pub async fn handle_cdp_command(
                 }
             }
         }
-        "get_version" => {
+        "get_version" | "cdp_version" => {
             let local_base = get_local_cdp_base(&http_client, cdp_port).await;
             match http_client
                 .get(format!("{}/json/version", local_base))
@@ -750,25 +820,25 @@ pub async fn handle_cdp_command(
                 Ok(resp) => match resp.json::<Value>().await {
                     Ok(v) => {
                         let _ = outbound_tx.send(
-                            json!({ "req_id": req_id, "status": "ok", "version": v }).to_string(),
+                            json!({ "req_id": req_id, "status": "ok", "ok": true, "version": v, "data": v }).to_string(),
                         );
                     }
                     Err(e) => {
                         let _ = outbound_tx.send(
-                            json!({ "req_id": req_id, "status": "error", "message": e.to_string() })
+                            json!({ "req_id": req_id, "status": "error", "ok": false, "error": e.to_string(), "message": e.to_string() })
                                 .to_string(),
                         );
                     }
                 },
                 Err(e) => {
                     let _ = outbound_tx.send(
-                        json!({ "req_id": req_id, "status": "error", "message": e.to_string() })
+                        json!({ "req_id": req_id, "status": "error", "ok": false, "error": e.to_string(), "message": e.to_string() })
                             .to_string(),
                     );
                 }
             }
         }
-        "get_list" => {
+        "get_list" | "cdp_list" => {
             let local_base = get_local_cdp_base(&http_client, cdp_port).await;
             match http_client
                 .get(format!("{}/json/list", local_base))
@@ -779,19 +849,62 @@ pub async fn handle_cdp_command(
                 Ok(resp) => match resp.json::<Value>().await {
                     Ok(v) => {
                         let _ = outbound_tx.send(
-                            json!({ "req_id": req_id, "status": "ok", "targets": v }).to_string(),
+                            json!({ "req_id": req_id, "status": "ok", "ok": true, "targets": v, "data": v }).to_string(),
                         );
                     }
                     Err(e) => {
                         let _ = outbound_tx.send(
-                            json!({ "req_id": req_id, "status": "error", "message": e.to_string() })
+                            json!({ "req_id": req_id, "status": "error", "ok": false, "error": e.to_string(), "message": e.to_string() })
                                 .to_string(),
                         );
                     }
                 },
                 Err(e) => {
                     let _ = outbound_tx.send(
-                        json!({ "req_id": req_id, "status": "error", "message": e.to_string() })
+                        json!({ "req_id": req_id, "status": "error", "ok": false, "error": e.to_string(), "message": e.to_string() })
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        "cdp_http" => {
+            let path = cmd
+                .get("path")
+                .or_else(|| payload.get("path"))
+                .and_then(Value::as_str)
+                .unwrap_or("/json/version");
+            let allowed = matches!(path, "/json/version" | "/json/list" | "/json" | "/json/protocol");
+            if !allowed {
+                let _ = outbound_tx.send(
+                    json!({ "req_id": req_id, "status": "error", "ok": false, "error": "unsupported cdp_http path" })
+                        .to_string(),
+                );
+                return;
+            }
+            let local_base = get_local_cdp_base(&http_client, cdp_port).await;
+            match http_client
+                .get(format!("{}{}", local_base, path))
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+            {
+                Ok(resp) => match resp.json::<Value>().await {
+                    Ok(v) => {
+                        let _ = outbound_tx.send(
+                            json!({ "req_id": req_id, "status": "ok", "ok": true, "data": v })
+                                .to_string(),
+                        );
+                    }
+                    Err(e) => {
+                        let _ = outbound_tx.send(
+                            json!({ "req_id": req_id, "status": "error", "ok": false, "error": e.to_string(), "message": e.to_string() })
+                                .to_string(),
+                        );
+                    }
+                },
+                Err(e) => {
+                    let _ = outbound_tx.send(
+                        json!({ "req_id": req_id, "status": "error", "ok": false, "error": e.to_string(), "message": e.to_string() })
                             .to_string(),
                     );
                 }

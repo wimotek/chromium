@@ -293,8 +293,14 @@ pub async fn start_public_wss_servers(
 
                             let writer_task = tokio::spawn(async move {
                                 while let Some(msg) = out_rx.recv().await {
-                                    if ws_write.send(Message::Text(msg.into())).await.is_err() {
-                                        break;
+                                    match tokio::time::timeout(
+                                        Duration::from_secs(15),
+                                        ws_write.send(Message::Text(msg.into())),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(())) => {}
+                                        _ => break,
                                     }
                                 }
                             });
@@ -314,7 +320,11 @@ pub async fn start_public_wss_servers(
                                 }
                             });
 
-                            while let Some(item) = ws_read.next().await {
+                            loop {
+                                let item = match tokio::time::timeout(Duration::from_secs(90), ws_read.next()).await {
+                                    Ok(Some(it)) => it,
+                                    Ok(None) | Err(_) => break,
+                                };
                                 match item {
                                     Ok(Message::Text(txt)) => {
                                         last_in.store(now_secs(), Ordering::Relaxed);

@@ -863,6 +863,58 @@ fn prepare_desktop_configs(home_dir: &Path, extra_user_dirs: &[String]) {
     }
 }
 
+fn configure_downloads_policy() {
+    let raw = env::var("DOWNLOADS_DIR").unwrap_or_else(|_| "/downloads".to_string());
+    let dir = raw.trim().trim_end_matches('/');
+    let effective = if dir.is_empty() { "/downloads" } else { dir };
+
+    // Only enforce when explicitly set via DOWNLOADS_DIR or when /downloads exists
+    if env::var("DOWNLOADS_DIR").is_err() && !Path::new(effective).is_dir() {
+        return;
+    }
+    if !effective.starts_with('/') {
+        eprintln!(
+            "[WARN] DOWNLOADS_DIR 必须为绝对路径，已忽略: {}",
+            effective
+        );
+        return;
+    }
+    if effective == "/data" || effective.starts_with("/data/") {
+        eprintln!(
+            "[WARN] 下载目录 {} 位于 /data 下：启动时 lchown_recursive(\"/data\") 会递归修改其属主，建议改为独立的 /downloads 挂载",
+            effective
+        );
+    }
+
+    // Create mountpoint only if absent; NEVER call lchown_recursive on host-mounted downloads!
+    let _ = fs::create_dir_all(effective);
+
+    let policy_json = serde_json::json!({
+        "DownloadDirectory": effective,
+        "DefaultDownloadDirectory": effective,
+        "PromptForDownloadLocation": false
+    })
+    .to_string();
+
+    let mut policy_dirs = vec!["/etc/chromium/policies/managed"];
+    if Path::new("/etc/opt/chrome").exists() {
+        policy_dirs.push("/etc/opt/chrome/policies/managed");
+    }
+    for pd in policy_dirs {
+        let dir_path = Path::new(pd);
+        if fs::create_dir_all(dir_path).is_ok() {
+            let file_path = dir_path.join("downloads.json");
+            if fs::write(&file_path, format!("{}\n", policy_json)).is_ok() {
+                set_mode(&file_path, 0o644);
+            }
+        }
+    }
+    println!(
+        "[Init] (Root阶段) 已配置 Chromium 默认下载目录策略: {}（未对下载目录执行递归 chown）",
+        effective
+    );
+}
+
 fn check_data_writable(uid: u32, gid: u32) -> bool {
     let data_path = Path::new("/data");
     if !data_path.is_dir() {
@@ -963,6 +1015,7 @@ pub fn run_node(spec: NodeSpec, driver: impl DisplayDriver + 'static) {
 
         driver.root_prepare(&spec);
         prepare_certificates(&spec.cert_layout, true);
+        configure_downloads_policy();
 
         #[cfg(unix)]
         if let Err(e) = drop_privileges_single_threaded(&spec) {

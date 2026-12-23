@@ -120,12 +120,12 @@ COPY --chmod=755 common/desktop/bin/ /usr/local/bin/
 
 RUN groupadd -g "${PGID}" appuser \
     && useradd -m -u "${PUID}" -g "${PGID}" -s /bin/bash appuser \
-    && mkdir -p /data /certs /etc/ssl/app /tmp/crashpad /tmp/.X11-unix \
+    && mkdir -p /data /downloads /certs /etc/ssl/app /etc/chromium/policies/managed /tmp/crashpad /tmp/.X11-unix \
         /home/appuser/.vnc /home/appuser/.config/openbox /home/appuser/.config/tint2 \
         /home/appuser/.cache/openbox /home/appuser/.cache/fontconfig \
     && cp /etc/xdg/openbox/rc.xml /etc/xdg/openbox/menu.xml /home/appuser/.config/openbox/ \
     && cp /etc/xdg/tint2/tint2rc /home/appuser/.config/tint2/tint2rc \
-    && chown -R "${PUID}:${PGID}" /data /etc/ssl/app /tmp/crashpad /home/appuser \
+    && chown -R "${PUID}:${PGID}" /data /downloads /etc/ssl/app /tmp/crashpad /home/appuser \
     && chmod 1777 /tmp /tmp/.X11-unix /tmp/crashpad
 
 COPY --from=rust-builder --chown="${PUID}:${PGID}" /opt/chromium-novnc /opt/chromium-novnc

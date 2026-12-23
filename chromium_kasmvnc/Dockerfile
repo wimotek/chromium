@@ -119,13 +119,13 @@ COPY --chmod=755 common/desktop/bin/ /usr/local/bin/
 RUN groupadd -g "${PGID}" kasm-user \
     && useradd -m -u "${PUID}" -g "${PGID}" -s /bin/bash kasm-user \
     && usermod -aG ssl-cert kasm-user \
-    && mkdir -p /data /certs /etc/ssl/app /tmp/crashpad /tmp/.X11-unix \
+    && mkdir -p /data /downloads /certs /etc/ssl/app /etc/chromium/policies/managed /tmp/crashpad /tmp/.X11-unix \
         /home/kasm-user/.vnc /home/kasm-user/.config/openbox /home/kasm-user/.config/tint2 /home/kasm-user/.config/fcitx5 \
         /home/kasm-user/.cache/openbox /home/kasm-user/.cache/fontconfig /etc/kasmvnc \
     && cp /etc/xdg/openbox/rc.xml /etc/xdg/openbox/menu.xml /home/kasm-user/.config/openbox/ \
     && cp /etc/xdg/tint2/tint2rc /home/kasm-user/.config/tint2/tint2rc \
     && cp /etc/xdg/fcitx5/profile /etc/xdg/fcitx5/config /home/kasm-user/.config/fcitx5/ \
-    && chown -R "${PUID}:${PGID}" /data /etc/ssl/app /tmp/crashpad /home/kasm-user /etc/kasmvnc \
+    && chown -R "${PUID}:${PGID}" /data /downloads /etc/ssl/app /tmp/crashpad /home/kasm-user /etc/kasmvnc \
     && chmod 1777 /tmp /tmp/.X11-unix /tmp/crashpad
 
 COPY --from=rust-builder --chown="${PUID}:${PGID}" /opt/chromium-kasmvnc /opt/chromium-kasmvnc
