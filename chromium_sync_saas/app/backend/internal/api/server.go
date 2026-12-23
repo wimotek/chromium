@@ -82,7 +82,7 @@ func NewServer(
 		mux: http.NewServeMux(),
 	}
 	s.oidc = oidcauth.NewClient(s.buildOIDCConfigFromStore())
-	s.router = cdprouter.New(s.buildRouterConfigFromStore(), cm)
+	s.router = cdprouter.NewRouter(s.buildRouterConfigFromStore(), cm)
 	s.registerRoutes()
 	return s
 }

@@ -47,9 +47,9 @@ func (s *Server) handleV1Nodes(w http.ResponseWriter, r *http.Request) {
 	access := hubnet.ResolveHubAccessInfo(r, s.cfg.PublicURL, s.cfg.SSLEnabled, s.cfg.Port)
 	cands, _, _ := s.tenantCandidates(u, scope, strings.TrimSpace(r.URL.Query().Get("group")))
 	snaps := s.router.Snapshot(cands)
-	snapMap := make(map[int64]cdprouter.NodeSnapshot, len(snaps))
+	snapMap := make(map[int64]cdprouter.NodeHealthSnapshot, len(snaps))
 	for _, sn := range snaps {
-		snapMap[sn.ID] = sn
+		snapMap[sn.NodeID] = sn
 	}
 	out := make([]map[string]any, 0)
 
@@ -464,9 +464,9 @@ func (s *Server) execMCPTool(ctx context.Context, u *store.User, sessionID, name
 	case "list_nodes":
 		cands, _, _ := s.tenantCandidates(u, argString(args, "scope"), argString(args, "group"))
 		snaps := s.router.Snapshot(cands)
-		snapMap := make(map[int64]cdprouter.NodeSnapshot, len(snaps))
+		snapMap := make(map[int64]cdprouter.NodeHealthSnapshot, len(snaps))
 		for _, sn := range snaps {
-			snapMap[sn.ID] = sn
+			snapMap[sn.NodeID] = sn
 		}
 		own, _ := s.store.ListNodes(u.ID)
 		leases, _ := s.store.ListLeases(u.ID, true)

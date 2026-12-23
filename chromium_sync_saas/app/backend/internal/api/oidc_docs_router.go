@@ -14,7 +14,6 @@ import (
 	"github.com/wimotek/hubcore/pkg/aidocs"
 	"github.com/wimotek/hubcore/pkg/cache"
 	"github.com/wimotek/hubcore/pkg/cdprouter"
-	"github.com/wimotek/hubcore/pkg/edgeagent"
 	"github.com/wimotek/hubcore/pkg/hubnet"
 	"github.com/wimotek/hubcore/pkg/oidcauth"
 )
