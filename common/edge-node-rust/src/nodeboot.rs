@@ -730,36 +730,30 @@ fn split_shell_args(input: &str) -> Vec<String> {
 }
 
 fn parse_cdp_forward_port() -> Option<u16> {
-    if let Ok(raw) = env::var("CDP_FORWARD_PORT") {
-        let v = raw.trim();
-        if !v.is_empty() {
+    match env::var("CDP_FORWARD_PORT") {
+        Ok(raw) => {
+            let v = raw.trim();
+            if v.is_empty() {
+                return None;
+            }
             match v.to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" | "on" => return Some(9223),
-                "0" | "false" | "no" | "off" => return None,
-                other => {
-                    if let Ok(port) = other.parse::<u16>() {
-                        if port > 0 {
-                            return Some(port);
-                        }
+                "0" | "false" | "no" | "off" | "none" | "disable" | "disabled" => None,
+                "1" | "true" | "yes" | "on" => Some(9223),
+                other => match other.parse::<u16>() {
+                    Ok(0) => None,
+                    Ok(port) => Some(port),
+                    Err(_) => {
+                        println!(
+                            "[WARN] 忽略无效的 CDP_FORWARD_PORT='{}'，已禁用 CDP TCP 转发",
+                            v
+                        );
+                        None
                     }
-                    println!(
-                        "[WARN] 忽略无效的 CDP_FORWARD_PORT='{}'，未启用 CDP TCP 转发",
-                        v
-                    );
-                    return None;
-                }
+                },
             }
         }
+        Err(_) => None,
     }
-    if let Ok(raw) = env::var("ENABLE_CDP_FORWARD") {
-        if matches!(
-            raw.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        ) {
-            return Some(9223);
-        }
-    }
-    None
 }
 
 async fn run_cdp_tcp_forwarder(listen_port: u16) {

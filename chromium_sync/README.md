@@ -189,7 +189,7 @@ docker run -d \
 | `PUBLIC_IPV4` / `PUBLIC_IPV6` | Node | 自动嗅探 | 上报供 Hub TCP 探测的公网 IPv4 / IPv6 |
 | `EDGE_WSS_PORT` | Node | `9443` | 节点内置加密鉴权 WSS 服务端监听端口 |
 | `EDGE_WSS_EXTERNAL_PORT` | Node | `EDGE_WSS_PORT` | 宿主机对外映射的 WSS 端口 |
-| `CDP_FORWARD_PORT` | Node | *(空，不启用)* | 仅显式设置时才启用 Rust 进程内 Tokio TCP 转发器将指定端口（填 `true` 默认 `9223`）转发至 `127.0.0.1:9222`（亦支持 `ENABLE_CDP_FORWARD=true`） |
+| `CDP_FORWARD_PORT` | Node | `0`（禁用） | 纯 Rust Tokio 明文 CDP 转发端口（转发至 `127.0.0.1:9222`）；填 `true` 默认 `9223` 或填自定义端口启用，设为 `0` / `false` / `off` / `none` / `disabled` 禁用 |
 | `HUB_PORT` | Hub | `8443` | Hub 容器内部监听端口（同步 `HEALTHCHECK`） |
 | `HUB_SERVE_FRONTEND` | Hub | `true` | **核心分离开关**（等价命令行 `--api-only` / `--serve-frontend=false`）：`true`=单二进制直接托管内嵌 Vue 3 SPA + 内置 TLS；`false`=前后端分离纯 HTTP/WS API，可用 `--export-frontend /out` 一键导出前端给 Nginx/CDN |
 | `FRONTEND_DIST_DIR` | Hub | *(空)* | 可选外部前端目录热覆盖（等价 `--frontend-dir`）；留空时默认直接服务单二进制内嵌的 Vue 3 静态资源 |

@@ -26,7 +26,7 @@ services:
       - "${NOVNC_HTTPS_PORT:-6443}:6443"
       # 可选：节点双栈鉴权加密 WSS 服务端口（仅接入 Hub 且走 public_wss 直连时需要）
       # - "${EDGE_WSS_EXTERNAL_PORT:-${EDGE_WSS_PORT:-9443}}:${EDGE_WSS_PORT:-9443}"
-      # 可选：明文 CDP 转发端口（仅设置 CDP_FORWARD_PORT 时启用，切勿直接暴露公网）
+      # 可选：明文 CDP 转发端口（默认禁用；需同时在 environment 开启 CDP_FORWARD_PORT=9223，切勿直接暴露公网）
       # - "127.0.0.1:${CDP_FORWARD_PORT:-9223}:${CDP_FORWARD_PORT:-9223}"
 
     volumes:
@@ -69,11 +69,8 @@ services:
       # - SSL_CERT_FILE=${SSL_CERT_FILE:-/certs/fullchain.pem}
       # - SSL_KEY_FILE=${SSL_KEY_FILE:-/certs/privkey.pem}
 
-      # ===== 可选：CDP 明文转发（默认关闭，9222 始终仅监听容器内 127.0.0.1）=====
-      # 填端口号或 true（true 默认 9223）；留空则不启用
-      # - CDP_FORWARD_PORT=${CDP_FORWARD_PORT:-}
-      # CDP_FORWARD_PORT=true 的兼容开关
-      # - ENABLE_CDP_FORWARD=${ENABLE_CDP_FORWARD:-false}
+      # ===== 可选：CDP 明文转发（默认 0 禁用；填 9223/自定义端口 或 true 启用转发至 127.0.0.1:9222）=====
+      # - CDP_FORWARD_PORT=${CDP_FORWARD_PORT:-0}
 
       # ===== 可选：接入 chromium_sync / chromium_sync_saas Hub（留空则不启动边缘代理）=====
       # Hub 地址（如 https://hub.yourdomain.com:8443）

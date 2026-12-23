@@ -111,7 +111,12 @@ func writeFSFile(w http.ResponseWriter, r *http.Request, fsys fs.FS, rel string)
 		http.NotFound(w, r)
 		return
 	}
-	if ct := mime.TypeByExtension(path.Ext(rel)); ct != "" {
+	ext := strings.ToLower(path.Ext(rel))
+	if ext == ".ico" {
+		w.Header().Set("Content-Type", "image/x-icon")
+	} else if ext == ".svg" {
+		w.Header().Set("Content-Type", "image/svg+xml")
+	} else if ct := mime.TypeByExtension(ext); ct != "" {
 		w.Header().Set("Content-Type", ct)
 	} else {
 		w.Header().Set("Content-Type", http.DetectContentType(data))

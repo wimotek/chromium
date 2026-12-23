@@ -20,7 +20,7 @@
   * `ENTRYPOINT ["/opt/chromium-novnc"]`（KasmVNC 版为 `/opt/chromium-kasmvnc`）直接作为容器 PID 1 运行，通过无竞态的 `SIGCHLD + waitpid(-1, WNOHANG)` 事件循环实时回收 Chromium 渲染/GPU 孤儿僵尸进程，并在收到 `SIGTERM`/`SIGINT` 时执行「全进程组 `SIGTERM` -> 等待最多 3 秒刷盘退尽 -> `SIGKILL` 兜底」优雅停机；
   * 无需依赖 `curl` 或 Python 脚本，容器每 30 秒直接执行 `--healthcheck` 校验 `http://127.0.0.1:9222/json/version`（CDP）与 VNC 端口可用性（`6080` / `6901`）。
 * **严格隔离 9222 + 鉴权加密 WSS (`9443`) 对称选路（协议对齐 Hub 端 `hubcore/pkg/edgeagent`）**：
-  * Chromium CDP `9222` 严格仅监听容器内部 `127.0.0.1:9222`（绝不直接暴露到公网）；默认不开启明文转发，仅在显式设置 `CDP_FORWARD_PORT`（或 `ENABLE_CDP_FORWARD=true`）时才由 Rust 进程内 Tokio TCP 转发器将指定端口（默认 `9223`）转发至 `127.0.0.1:9222`；
+  * Chromium CDP `9222` 严格仅监听容器内部 `127.0.0.1:9222`（绝不直接暴露到公网）；`CDP_FORWARD_PORT` 默认 `0`（禁用），显式设置为端口号（或 `true` 默认 `9223`）时才由 Rust 进程内 Tokio TCP 转发器转发至 `127.0.0.1:9222`；
   * 节点进程内集成双栈 TLS + `subtle` 恒定时间 `X-Edge-Auth` 密钥鉴权 WSS 服务端（默认 `EDGE_WSS_PORT=9443`），启动后上报公网 IPv4 / IPv6 与 `9443` 端口给 Hub (`POST /api/nodes/detect-mode`)，由 Hub 并发执行 TCP 三次握手（完全兼容 Oracle / 云主机的 1:1 NAT 内网网卡）；
   * 握手可达走 `public_wss`（Hub 主动入站 `wss://<节点IP>:9443/ws`），不可达则自动关闭入站监听并回落为 `reverse`（节点出站连 `wss://<Hub>/api/nodes/reverse-tunnel`）。
 * **HTTPS 无感双向剪贴板 & UTF-8 支持**：
@@ -158,7 +158,7 @@ docker run -d \
 | `PUBLIC_IPV4` / `PUBLIC_IPV6` | 自动嗅探 | 手动指定节点上报给 Hub 探测的公网 IPv4 / IPv6 |
 | `EDGE_WSS_PORT` | `9443` | 节点容器内部监听的双栈鉴权加密 WSS 服务端口 |
 | `EDGE_WSS_EXTERNAL_PORT` | `EDGE_WSS_PORT` | 宿主机映射到公网的 WSS 端口（如 `-p 19443:9443` 时填 `19443`） |
-| `CDP_FORWARD_PORT` | *(空，不启用)* | 可选纯 Rust Tokio 明文 CDP 转发端口；仅设置后才启动转发到 `127.0.0.1:9222`（填 `true` 默认使用 `9223`，或填自定义端口号；也支持 `ENABLE_CDP_FORWARD=true`） |
+| `CDP_FORWARD_PORT` | `0`（禁用） | 纯 Rust Tokio 明文 CDP 转发端口（转发至 `127.0.0.1:9222`）；填 `true` 默认 `9223` 或填自定义端口启用，设为 `0` / `false` / `off` / `none` / `disabled` 禁用 |
 | `OPENBOX_LANG` | `zh` | Openbox 桌面右键菜单默认语言（`zh` 中文 / `en` 英文，支持右键一键切换） |
 | `PANEL_POSITION` | `bottom` | `tint2` 快捷工具栏默认停靠位置（`bottom` 底部 / `top` 顶部，支持右键一键切换） |
 | `TZ` | `Asia/Shanghai` | 构建期 `--build-arg TZ=...` 与运行时默认时区（分阶段仅提取 `/etc/localtime` 与 `/etc/timezone`） |
