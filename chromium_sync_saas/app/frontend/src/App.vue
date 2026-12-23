@@ -253,6 +253,9 @@ async function boot() {
       if (st.channel_fees) channelFees.value = st.channel_fees
       setupRequired.value = Boolean(st.setup_required)
       if (setupRequired.value) return
+      if (typeof window !== 'undefined' && /^\/(setup|install)\/?$/i.test(window.location.pathname) && window.history?.replaceState) {
+        window.history.replaceState({}, '', '/')
+      }
     }
 
     if (hasToken && profResult.status === 'fulfilled' && profResult.value?.user) {
@@ -284,12 +287,12 @@ function onUnauthorized() {
 }
 
 async function onSetupDone(res) {
-  user.value = res.user || {}
-  plan.value = res.plan || null
-  level.value = res.level || null
+  if (typeof window !== 'undefined' && window.history?.replaceState) {
+    window.history.replaceState({}, '', '/')
+  }
   setupRequired.value = false
+  tab.value = 'nodes'
   authBooting.value = false
-  authed.value = true
   try {
     const st = await apiFetch('/api/auth/status')
     authStatus.value = st
@@ -297,8 +300,18 @@ async function onSetupDone(res) {
   } catch {
     // ignore
   }
-  await refreshProfile()
-  showToast('SaaS 平台初始化完成，欢迎进入控制台')
+  if (res?.token) {
+    localStorage.setItem('saas_token', res.token)
+    user.value = res.user || {}
+    plan.value = res.plan || null
+    level.value = res.level || null
+    authed.value = true
+    await refreshProfile()
+    showToast('SaaS 平台初始化完成，欢迎进入控制台')
+  } else {
+    authed.value = false
+    showToast('SaaS 平台初始化完成，请使用管理员账号登录')
+  }
 }
 
 async function onAuthed(res) {

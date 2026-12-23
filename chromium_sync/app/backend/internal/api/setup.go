@@ -125,14 +125,20 @@ func (s *Server) handleSetupComplete(w http.ResponseWriter, r *http.Request) {
 	s.cache.Reload(s.cfg.Bootstrap.RedisURL)
 	s.cfg.Bootstrap.SetupCompleted = true
 	_ = s.cfg.SaveBootstrap()
+	s.disableSetupRoutes()
 	s.syncer.RescheduleAllPolicies()
 
+	cs := s.cache.Status()
 	token, _ := s.issueAdminJWT(adminUser)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"success":      true,
-		"access_token": token,
-		"token":        token,
-		"username":     adminUser,
+		"success":        true,
+		"setup_required": false,
+		"redirect_url":   "/",
+		"db_type":        s.store.DBType(),
+		"cache_backend":  cs.Backend,
+		"access_token":   token,
+		"token":          token,
+		"username":       adminUser,
 	})
 }
 

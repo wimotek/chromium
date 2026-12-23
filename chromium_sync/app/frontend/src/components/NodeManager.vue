@@ -72,9 +72,12 @@ const loadBaseData = async () => {
     props.api('/api/remote-access'),
     props.api('/api/nodes/tofu-settings')
   ])
-  nodes.value = await nRes.json()
-  keys.value = await kRes.json()
-  groups.value = await gRes.json()
+  const nData = await nRes.json()
+  nodes.value = (Array.isArray(nData) ? nData : Array.isArray(nData?.nodes) ? nData.nodes : []).filter((item) => item && Number(item.id) > 0)
+  const kData = await kRes.json()
+  keys.value = Array.isArray(kData) ? kData : Array.isArray(kData?.keys) ? kData.keys : []
+  const gData = await gRes.json()
+  groups.value = Array.isArray(gData) ? gData : Array.isArray(gData?.groups) ? gData.groups : []
   const rData = await rRes.json()
   clusterJoinToken.value = rData.cluster_join_token || ''
   if (tRes.ok) {
@@ -93,13 +96,15 @@ const pollNodeStatus = async () => {
   try {
     const res = await props.api('/api/nodes')
     if (res.ok) {
-      nodes.value = await res.json()
+      const nData = await res.json()
+      nodes.value = (Array.isArray(nData) ? nData : Array.isArray(nData?.nodes) ? nData.nodes : []).filter((item) => item && Number(item.id) > 0)
       emit('update-nodes')
     }
     if (activeTab.value === 'audit') {
       const aRes = await props.api('/api/nodes/audit-logs')
       if (aRes.ok) {
-        auditLogs.value = await aRes.json()
+        const aData = await aRes.json()
+        auditLogs.value = Array.isArray(aData) ? aData : Array.isArray(aData?.logs) ? aData.logs : []
       }
     }
   } catch (e) {

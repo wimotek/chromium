@@ -593,10 +593,11 @@ async function loadAll(showFeedback = false) {
       apiFetch('/api/sync/logs'),
       apiFetch('/api/cookie-policy'),
     ])
-    policies.value = Array.isArray(p) ? p : []
-    ownedNodes.value = Array.isArray(n) ? n : []
-    groups.value = Array.isArray(g) && g.length > 0 ? g : ['默认分组']
-    logs.value = Array.isArray(l) ? l : []
+    policies.value = Array.isArray(p) ? p : Array.isArray(p?.policies) ? p.policies : []
+    ownedNodes.value = (Array.isArray(n) ? n : Array.isArray(n?.nodes) ? n.nodes : []).filter((item) => item && Number(item.id) > 0)
+    const rawGroups = Array.isArray(g) ? g : Array.isArray(g?.groups) ? g.groups : []
+    groups.value = rawGroups.length > 0 ? rawGroups : ['默认分组']
+    logs.value = Array.isArray(l) ? l : Array.isArray(l?.logs) ? l.logs : []
     if (c && typeof c === 'object') Object.assign(cookiePolicy, c)
     if (showFeedback) {
       emit('notify', { message: '同步策略与流水已刷新', type: 'info' })

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -43,6 +44,7 @@ type Server struct {
 	router   *cdprouter.Router
 	upgrader websocket.Upgrader
 	mux      *http.ServeMux
+	setupMux atomic.Pointer[http.ServeMux]
 }
 
 // NewServer builds the HTTP handler tree for chromium-sync Hub.
@@ -110,11 +112,9 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("POST /api/admin/oauth/test", s.requireAdmin(s.handleAdminTestOAuth))
 	m.HandleFunc("DELETE /api/admin/oauth/identities/{provider}/{sub}", s.requireAdmin(s.handleAdminUnlinkOAuth))
 
-	// Setup & System & Cache & Traffic
-	m.HandleFunc("GET /api/setup/status", s.handleSetupStatus)
-	m.HandleFunc("POST /api/setup/test-db", s.handleSetupTestDB)
-	m.HandleFunc("POST /api/setup/test-redis", s.handleSetupTestRedis)
-	m.HandleFunc("POST /api/setup/complete", s.handleSetupComplete)
+	// Setup routes are mounted conditionally via s.setupMux and removed after completion.
+	s.registerSetupRoutes()
+	// System & Cache & Traffic
 	m.HandleFunc("GET /api/system/runtime-info", s.requireAdmin(s.handleRuntimeInfo))
 	m.HandleFunc("GET /api/system/cache/status", s.requireAdmin(s.handleCacheStatus))
 	m.HandleFunc("POST /api/system/cache/test", s.requireAdmin(s.handleCacheTest))
@@ -251,6 +251,18 @@ func (s *Server) Handler() http.Handler {
 			}
 		}
 
+		// Setup Wizard dynamic route gate: completely unmounted (404) once installation finishes.
+		if strings.HasPrefix(r.URL.Path, "/api/setup/") || r.URL.Path == "/api/setup" {
+			sm := s.setupMux.Load()
+			if sm == nil || !s.store.IsSetupRequired(s.cfg) {
+				s.setupMux.Store(nil)
+				writeError(w, http.StatusNotFound, "Not found")
+				return
+			}
+			sm.ServeHTTP(w, r)
+			return
+		}
+
 		// GZip compression for non-WS JSON/HTML/JS/CSS responses
 		if !isWS && strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") && !strings.HasPrefix(r.URL.Path, "/mcp") {
 			gz := gzip.NewWriter(w)
@@ -266,6 +278,23 @@ func (s *Server) Handler() http.Handler {
 	})
 }
 
+func (s *Server) registerSetupRoutes() {
+	if !s.store.IsSetupRequired(s.cfg) {
+		s.setupMux.Store(nil)
+		return
+	}
+	sm := http.NewServeMux()
+	sm.HandleFunc("GET /api/setup/status", s.handleSetupStatus)
+	sm.HandleFunc("POST /api/setup/test-db", s.handleSetupTestDB)
+	sm.HandleFunc("POST /api/setup/test-redis", s.handleSetupTestRedis)
+	sm.HandleFunc("POST /api/setup/complete", s.handleSetupComplete)
+	s.setupMux.Store(sm)
+}
+
+func (s *Server) disableSetupRoutes() {
+	s.setupMux.Store(nil)
+}
+
 type gzipResponseWriter struct {
 	http.ResponseWriter
 	writer io.Writer
@@ -276,6 +305,11 @@ func (g *gzipResponseWriter) Write(b []byte) (int, error) {
 }
 
 func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
+	p := strings.TrimRight(r.URL.Path, "/")
+	if (p == "/setup" || p == "/install") && !s.store.IsSetupRequired(s.cfg) {
+		http.Redirect(w, r, "/", http.StatusFound)
+		return
+	}
 	hubnet.ServeEmbeddedSPA(w, r, webui.DistFS(), s.cfg.FrontendDistDir, s.cfg.ServeFrontend, map[string]any{
 		"service": "Wimotek Chromium Sync Hub (Go Native API Mode)",
 		"version": s.cfg.Version,

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,6 +24,18 @@ func (s *Server) handleSetupStatus(w http.ResponseWriter, r *http.Request) {
 		"cache_backend":  s.cache.Status().Backend,
 		"public_url":     s.cfg.PublicURL,
 		"version":        s.cfg.Version,
+		"defaults": map[string]any{
+			"db_type":                    s.cfg.Bootstrap.DBType,
+			"mysql_host":                 s.cfg.Bootstrap.MySQLHost,
+			"mysql_port":                 s.cfg.Bootstrap.MySQLPort,
+			"mysql_user":                 s.cfg.Bootstrap.MySQLUser,
+			"mysql_database":             s.cfg.Bootstrap.MySQLDatabase,
+			"redis_url":                  s.cfg.Bootstrap.RedisURL,
+			"hub_public_url":             s.cfg.PublicURL,
+			"saas_platform_fee_bps":      s.store.GetSettingInt64("platform_fee_bps", int64(s.cfg.DefaultFeeBps)),
+			"saas_allow_public_register": s.store.GetSettingDefault("allow_public_register", "1") == "1",
+			"saas_require_email_verify":  s.store.GetSettingDefault("require_email_verify", "0") == "1",
+		},
 	})
 }
 
@@ -64,12 +77,20 @@ func (s *Server) handleSetupTestSMTP(w http.ResponseWriter, r *http.Request) {
 		SMTPUser string `json:"smtp_user"`
 		SMTPPass string `json:"smtp_pass"`
 		ToEmail  string `json:"to_email"`
+		TestTo   string `json:"test_to"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "无效的 SMTP 参数")
 		return
 	}
-	err := s.notify.SendEmailDirect(body.SMTPHost, body.SMTPPort, body.SMTPUser, body.SMTPPass, body.ToEmail, "Wimotek SaaS 初始化邮件测试", "SMTP 连接测试成功。")
+	recipient := strings.TrimSpace(body.ToEmail)
+	if recipient == "" {
+		recipient = strings.TrimSpace(body.TestTo)
+	}
+	if recipient == "" {
+		recipient = strings.TrimSpace(body.SMTPUser)
+	}
+	err := s.notify.SendEmailDirect(body.SMTPHost, body.SMTPPort, body.SMTPUser, body.SMTPPass, recipient, "Wimotek SaaS 初始化邮件测试", "SMTP 连接测试成功。")
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "message": err.Error()})
 		return
@@ -83,22 +104,27 @@ func (s *Server) handleSetupComplete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		AdminUsername string `json:"admin_username"`
-		AdminEmail    string `json:"admin_email"`
-		AdminPassword string `json:"admin_password"`
-		DBType        string `json:"db_type"`
-		SQLitePath    string `json:"sqlite_path"`
-		MySQLHost     string `json:"mysql_host"`
-		MySQLPort     int    `json:"mysql_port"`
-		MySQLUser     string `json:"mysql_user"`
-		MySQLPassword string `json:"mysql_password"`
-		MySQLDatabase string `json:"mysql_database"`
-		RedisURL      string `json:"redis_url"`
-		HubPublicURL  string `json:"hub_public_url"`
-		SMTPHost      string `json:"smtp_host"`
-		SMTPPort      int    `json:"smtp_port"`
-		SMTPUser      string `json:"smtp_user"`
-		SMTPPass      string `json:"smtp_pass"`
+		AdminUsername           string `json:"admin_username"`
+		AdminEmail              string `json:"admin_email"`
+		AdminPassword           string `json:"admin_password"`
+		DBType                  string `json:"db_type"`
+		SQLitePath              string `json:"sqlite_path"`
+		MySQLHost               string `json:"mysql_host"`
+		MySQLPort               int    `json:"mysql_port"`
+		MySQLUser               string `json:"mysql_user"`
+		MySQLPassword           string `json:"mysql_password"`
+		MySQLDatabase           string `json:"mysql_database"`
+		RedisURL                string `json:"redis_url"`
+		HubPublicURL            string `json:"hub_public_url"`
+		SMTPHost                string `json:"smtp_host"`
+		SMTPPort                int    `json:"smtp_port"`
+		SMTPSSL                 *bool  `json:"smtp_ssl"`
+		SMTPSenderName          string `json:"smtp_sender_name"`
+		SMTPUser                string `json:"smtp_user"`
+		SMTPPass                string `json:"smtp_pass"`
+		SaasPlatformFeeBps      *int   `json:"saas_platform_fee_bps"`
+		SaasAllowPublicRegister *bool  `json:"saas_allow_public_register"`
+		SaasRequireEmailVerify  *bool  `json:"saas_require_email_verify"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "请求参数解析失败")
@@ -107,6 +133,10 @@ func (s *Server) handleSetupComplete(w http.ResponseWriter, r *http.Request) {
 	body.AdminUsername = strings.TrimSpace(body.AdminUsername)
 	if body.AdminUsername == "" {
 		body.AdminUsername = "admin"
+	}
+	if len([]rune(body.AdminUsername)) < 2 {
+		writeError(w, http.StatusBadRequest, "管理员用户名长度不得少于 2 个字符")
+		return
 	}
 	if len(body.AdminPassword) < 6 {
 		writeError(w, http.StatusBadRequest, "管理员密码长度不得少于 6 位")
@@ -139,25 +169,48 @@ func (s *Server) handleSetupComplete(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if body.RedisURL != "" {
-		s.cfg.Bootstrap.RedisURL = body.RedisURL
-		s.cache.Reload(body.RedisURL)
+	if strings.TrimSpace(body.RedisURL) != "" {
+		s.cfg.Bootstrap.RedisURL = strings.TrimSpace(body.RedisURL)
+		s.cache.Reload(s.cfg.Bootstrap.RedisURL)
 	}
 	if strings.TrimSpace(body.HubPublicURL) != "" {
 		s.cfg.PublicURL = strings.TrimRight(strings.TrimSpace(body.HubPublicURL), "/")
 		s.cfg.Bootstrap.HubPublicURL = s.cfg.PublicURL
 	}
-	if strings.TrimSpace(body.SMTPHost) != "" {
+	if body.SaasPlatformFeeBps != nil && *body.SaasPlatformFeeBps >= 0 && *body.SaasPlatformFeeBps <= 10000 {
+		_ = s.store.SetSetting("platform_fee_bps", strconv.Itoa(*body.SaasPlatformFeeBps))
+	}
+	if body.SaasAllowPublicRegister != nil {
+		if *body.SaasAllowPublicRegister {
+			_ = s.store.SetSetting("allow_public_register", "1")
+		} else {
+			_ = s.store.SetSetting("allow_public_register", "0")
+		}
+	}
+	if body.SaasRequireEmailVerify != nil {
+		if *body.SaasRequireEmailVerify {
+			_ = s.store.SetSetting("require_email_verify", "1")
+		} else {
+			_ = s.store.SetSetting("require_email_verify", "0")
+		}
+	}
+	if strings.TrimSpace(body.SMTPHost) != "" && strings.TrimSpace(body.SMTPUser) != "" {
+		smtpSSL := true
+		if body.SMTPSSL != nil {
+			smtpSSL = *body.SMTPSSL
+		}
 		_ = s.notify.SaveChannel("email", true, map[string]any{
-			"smtp_host": body.SMTPHost,
-			"smtp_port": body.SMTPPort,
-			"smtp_user": body.SMTPUser,
-			"smtp_pass": body.SMTPPass,
-			"to_email":  body.AdminEmail,
+			"smtp_host":        strings.TrimSpace(body.SMTPHost),
+			"smtp_port":        body.SMTPPort,
+			"smtp_ssl":         smtpSSL,
+			"smtp_sender_name": strings.TrimSpace(body.SMTPSenderName),
+			"smtp_user":        strings.TrimSpace(body.SMTPUser),
+			"smtp_pass":        body.SMTPPass,
+			"to_email":         strings.TrimSpace(body.AdminEmail),
 		})
 	}
 
-	admin, err := s.store.CreateUser(body.AdminUsername, body.AdminEmail, body.AdminPassword, "admin", 3, 0, 1000000)
+	admin, err := s.store.CreateUser(body.AdminUsername, strings.TrimSpace(body.AdminEmail), body.AdminPassword, "admin", 3, 0, 1000000)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "创建管理员失败: "+err.Error())
 		return
@@ -165,13 +218,22 @@ func (s *Server) handleSetupComplete(w http.ResponseWriter, r *http.Request) {
 
 	s.cfg.Bootstrap.SetupCompleted = true
 	_ = s.cfg.SaveBootstrap()
+	s.disableSetupRoutes()
 	s.store.RecordAudit(admin.ID, admin.Username, "setup.complete", "system", "init", hubnet.GetClientIP(r), "ok", map[string]any{"db_type": s.store.DBType()})
 
+	plan, _ := s.store.GetPlan(admin.PlanID)
+	level, _ := s.store.GetUserLevel(admin.LevelID)
 	tok, _ := s.issueJWT(admin)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status": "ok",
-		"token":  tok,
-		"user":   admin.FillComputed(true),
+		"status":         "ok",
+		"setup_required": false,
+		"redirect_url":   "/",
+		"db_type":        s.store.DBType(),
+		"cache_backend":  s.cache.Status().Backend,
+		"token":          tok,
+		"user":           admin.FillComputed(true),
+		"plan":           plan,
+		"level":          level,
 	})
 }
 

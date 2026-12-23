@@ -12,10 +12,14 @@ import (
 func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	setupRequired := s.store.IsSetupRequired(s.cfg)
 	_, authed := s.verifyAdminJWT(r.Header.Get("Authorization"))
+	cs := s.cache.Status()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"setup_required": setupRequired,
 		"authenticated":  authed,
 		"username":       s.store.GetSettingDefault("admin_username", "admin"),
+		"db_type":        s.store.DBType(),
+		"cache_backend":  cs.Backend,
+		"cache_state":    cs.Backend,
 	})
 }
 

@@ -131,7 +131,7 @@
                   <div v-else>
                     <span class="muted">未上架（仅个人私有）</span>
                     <div class="muted mono" style="font-size: 11px">
-                      平台核定底价 ¥{{ (n.seller_price_per_hour_units / 10000).toFixed(2) }}/h · ¥{{ (n.seller_price_per_gb_units / 10000).toFixed(2) }}/GB
+                      平台核定底价 ¥{{ (Number(n.seller_price_per_hour_units || 0) / 10000).toFixed(2) }}/h · ¥{{ (Number(n.seller_price_per_gb_units || 0) / 10000).toFixed(2) }}/GB
                     </div>
                   </div>
                 </td>
@@ -1071,8 +1071,15 @@ async function load(showFeedback = false) {
   refreshing.value = true
   try {
     const [nodesRes, leasesRes] = await Promise.all([apiFetch('/api/nodes'), apiFetch('/api/leases')])
-    nodes.value = nodesRes || []
-    buyerLeases.value = leasesRes?.buyer_leases || []
+    const rawNodes = Array.isArray(nodesRes) ? nodesRes : Array.isArray(nodesRes?.nodes) ? nodesRes.nodes : []
+    nodes.value = rawNodes.filter((item) => item && Number(item.id) > 0)
+    if (Array.isArray(leasesRes?.buyer_leases)) {
+      buyerLeases.value = leasesRes.buyer_leases
+    } else if (Array.isArray(leasesRes?.leases)) {
+      buyerLeases.value = leasesRes.leases.filter((l) => !props.user?.id || l.buyer_id === props.user.id)
+    } else {
+      buyerLeases.value = []
+    }
     if (showFeedback) {
       emit('notify', { message: '节点与租约状态已刷新', type: 'info' })
     }
@@ -1291,6 +1298,11 @@ async function openCookieDetails(n) {
 }
 
 async function deleteNode(id) {
+  if (!Number(id)) {
+    emit('notify', { message: '无效节点记录，已刷新列表', type: 'error' })
+    await load(false)
+    return
+  }
   try {
     await apiFetch(`/api/nodes/${id}`, { method: 'DELETE' })
     emit('notify', { message: '节点已移除', type: 'ok' })

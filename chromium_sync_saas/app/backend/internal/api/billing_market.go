@@ -413,13 +413,25 @@ func (s *Server) handleListMyLeases(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	activeOnly := r.URL.Query().Get("active_only") == "1" || r.URL.Query().Get("active_only") == "true"
 	leases, _ := s.store.ListLeases(u.ID, activeOnly)
+	buyerLeases := make([]store.NodeLease, 0)
+	sellerLeases := make([]store.NodeLease, 0)
 	for i := range leases {
 		if n, _ := s.store.GetNode(leases[i].NodeID); n != nil {
 			leases[i].NodeName = n.Name
 			leases[i].NodeRegion = n.ShareRegion
 		}
+		if leases[i].BuyerID == u.ID {
+			buyerLeases = append(buyerLeases, leases[i])
+		}
+		if leases[i].SellerID == u.ID {
+			sellerLeases = append(sellerLeases, leases[i])
+		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"leases": leases})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"leases":        leases,
+		"buyer_leases":  buyerLeases,
+		"seller_leases": sellerLeases,
+	})
 }
 
 func (s *Server) handleStopLease(w http.ResponseWriter, r *http.Request) {

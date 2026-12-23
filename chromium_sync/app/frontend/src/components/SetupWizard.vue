@@ -64,10 +64,10 @@ const testDbConnection = async () => {
       })
     })
     const data = await readJsonSafe(res)
-    if (res.ok) {
+    if (res.ok && data.ok !== false) {
       dbTestResult.value = { ok: true, msg: data.message }
     } else {
-      dbTestResult.value = { ok: false, msg: data.detail || `数据库连接失败 (HTTP ${res.status})` }
+      dbTestResult.value = { ok: false, msg: data.message || data.detail || `数据库连接失败 (HTTP ${res.status})` }
     }
   } catch (e) {
     dbTestResult.value = { ok: false, msg: String(e) }
@@ -90,10 +90,10 @@ const testRedisConnection = async () => {
       body: JSON.stringify({ redis_url: form.redis_url.trim() })
     })
     const data = await readJsonSafe(res)
-    if (res.ok) {
+    if (res.ok && data.ok !== false) {
       redisTestResult.value = { ok: true, msg: data.message }
     } else {
-      redisTestResult.value = { ok: false, msg: data.detail || `Redis 连接失败 (HTTP ${res.status})，保存后仍会自动回退至 SQLite Cache` }
+      redisTestResult.value = { ok: false, msg: data.message || data.detail || `Redis 连接失败 (HTTP ${res.status})，保存后仍会自动回退至 SQLite Cache` }
     }
   } catch (e) {
     redisTestResult.value = { ok: false, msg: String(e) }
@@ -162,6 +162,9 @@ const submitSetup = async () => {
       return
     }
     props.showToast(`安装向导完成！数据库: ${(data.db_type || form.db_type).toUpperCase()} | 缓存: ${data.cache_backend || 'sqlite_cache'}`, 'success')
+    if (typeof window !== 'undefined' && window.history?.replaceState) {
+      window.history.replaceState({}, '', '/')
+    }
     emit('completed', data)
   } catch (e) {
     props.showToast(`请求异常: ${e}`, 'error')

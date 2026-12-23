@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -46,6 +47,7 @@ type Server struct {
 	router   *cdprouter.Router
 	upgrader websocket.Upgrader
 	mux      *http.ServeMux
+	setupMux atomic.Pointer[http.ServeMux]
 }
 
 func NewServer(
@@ -93,12 +95,8 @@ func (s *Server) registerRoutes() {
 	// Health
 	m.HandleFunc("GET /health", s.handleHealth)
 
-	// Setup Wizard
-	m.HandleFunc("GET /api/setup/status", s.handleSetupStatus)
-	m.HandleFunc("POST /api/setup/test-db", s.handleSetupTestDB)
-	m.HandleFunc("POST /api/setup/test-redis", s.handleSetupTestRedis)
-	m.HandleFunc("POST /api/setup/test-smtp", s.handleSetupTestSMTP)
-	m.HandleFunc("POST /api/setup/complete", s.handleSetupComplete)
+	// Setup Wizard routes are mounted conditionally via s.setupMux and removed after completion.
+	s.registerSetupRoutes()
 
 	// Auth, Users, Profile, Referrals
 	m.HandleFunc("GET /api/auth/status", s.handleAuthStatus)
@@ -304,8 +302,38 @@ func (s *Server) securityAndRateLimitMiddleware(next http.Handler) http.Handler 
 			}
 		}
 
+		// Setup Wizard dynamic route gate: completely unmounted (404) once installation finishes.
+		if strings.HasPrefix(r.URL.Path, "/api/setup/") || r.URL.Path == "/api/setup" {
+			sm := s.setupMux.Load()
+			if sm == nil || !s.store.IsSetupRequired(s.cfg) {
+				s.setupMux.Store(nil)
+				writeError(w, http.StatusNotFound, "接口不存在")
+				return
+			}
+			sm.ServeHTTP(w, r)
+			return
+		}
+
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (s *Server) registerSetupRoutes() {
+	if !s.store.IsSetupRequired(s.cfg) {
+		s.setupMux.Store(nil)
+		return
+	}
+	sm := http.NewServeMux()
+	sm.HandleFunc("GET /api/setup/status", s.handleSetupStatus)
+	sm.HandleFunc("POST /api/setup/test-db", s.handleSetupTestDB)
+	sm.HandleFunc("POST /api/setup/test-redis", s.handleSetupTestRedis)
+	sm.HandleFunc("POST /api/setup/test-smtp", s.handleSetupTestSMTP)
+	sm.HandleFunc("POST /api/setup/complete", s.handleSetupComplete)
+	s.setupMux.Store(sm)
+}
+
+func (s *Server) disableSetupRoutes() {
+	s.setupMux.Store(nil)
 }
 
 type gzipResponseWriter struct {
@@ -489,6 +517,11 @@ func (s *Server) handleRechargeTwoSegmentPOST(w http.ResponseWriter, r *http.Req
 }
 
 func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
+	p := strings.TrimRight(r.URL.Path, "/")
+	if (p == "/setup" || p == "/install") && !s.store.IsSetupRequired(s.cfg) {
+		http.Redirect(w, r, "/", http.StatusFound)
+		return
+	}
 	hubnet.ServeEmbeddedSPA(w, r, webui.DistFS(), s.cfg.FrontendDistDir, s.cfg.ServeFrontend, map[string]any{
 		"service": "Wimotek Chromium Sync SaaS Hub (Go Native API Mode)",
 		"version": s.cfg.Version,

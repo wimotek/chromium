@@ -119,7 +119,10 @@ const loadBaseInfo = async () => {
     api('/api/notifications/settings'),
     api('/api/system/runtime-info')
   ])
-  if (nRes.ok) nodes.value = await nRes.json()
+  if (nRes.ok) {
+    const nData = await nRes.json()
+    nodes.value = Array.isArray(nData) ? nData : Array.isArray(nData?.nodes) ? nData.nodes : []
+  }
   if (pRes.ok) Object.assign(profile, await pRes.json())
   if (sRes.ok) {
     const sData = await sRes.json()
@@ -137,15 +140,21 @@ const loadBaseInfo = async () => {
 
 const checkSetupAndBoot = async () => {
   try {
-    const res = await fetch('/api/setup/status')
-    if (res.ok) {
-      const data = await res.json()
+    const authRes = await fetch('/api/auth/status')
+    if (authRes.ok) {
+      const data = await authRes.json()
       setupRequired.value = Boolean(data.setup_required)
-      setupDefaults.value = data.defaults || {}
       runtimeBadge.db_type = data.db_type || 'sqlite'
       runtimeBadge.cache_backend = data.cache_backend || 'sqlite_cache'
       runtimeBadge.cache_state = data.cache_state || data.cache_backend || 'sqlite_cache'
       runtimeBadge.cache_degraded = Boolean(data.cache_degraded || runtimeBadge.cache_state === 'degraded')
+      if (setupRequired.value) {
+        const res = await fetch('/api/setup/status')
+        if (res.ok) {
+          const st = await res.json()
+          setupDefaults.value = st.defaults || {}
+        }
+      }
     }
   } catch (e) {
     // 静默回退
@@ -154,13 +163,20 @@ const checkSetupAndBoot = async () => {
   }
 
   if (!setupRequired.value) {
+    if (typeof window !== 'undefined' && /^\/(setup|install)\/?$/i.test(window.location.pathname) && window.history?.replaceState) {
+      window.history.replaceState({}, '', '/')
+    }
     if (!token.value) refreshCaptcha()
     else loadBaseInfo()
   }
 }
 
 const onSetupCompleted = (data) => {
+  if (typeof window !== 'undefined' && window.history?.replaceState) {
+    window.history.replaceState({}, '', '/')
+  }
   setupRequired.value = false
+  activeNav.value = 'nodes'
   runtimeBadge.db_type = data.db_type || 'sqlite'
   runtimeBadge.cache_backend = data.cache_backend || 'sqlite_cache'
   runtimeBadge.cache_state = data.cache_state || data.cache_backend || 'sqlite_cache'
