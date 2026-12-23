@@ -570,7 +570,9 @@ func (s *Server) openInternalCDPClient(ctx context.Context, node *store.Node) (c
 		if sessionID != "" {
 			cmd["sessionId"] = sessionID
 		}
-		_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+		deadline := time.Now().Add(20 * time.Second)
+		_ = conn.SetReadDeadline(deadline)
+		_ = conn.SetWriteDeadline(deadline)
 		if err := conn.WriteJSON(cmd); err != nil {
 			return nil, err
 		}

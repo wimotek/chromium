@@ -99,7 +99,7 @@ func (m *SessionTicketManager) Verify(ticket string) (*SessionClaims, error) {
 	if claims.NodeUUID == "" {
 		return nil, ErrInvalidTicketFormat
 	}
-	if claims.Expires > 0 && time.Now().Unix() > claims.Expires {
+	if claims.Expires > 0 && time.Now().Unix() >= claims.Expires {
 		return nil, ErrExpiredTicket
 	}
 	return &claims, nil

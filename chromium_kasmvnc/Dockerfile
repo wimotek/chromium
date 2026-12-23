@@ -2,7 +2,7 @@
 # Stage 1: 编译薄入口 Rust 二进制 chromium-kasmvnc (调用共用库 common/edge-node-rust)
 # 构建上下文为 chromium/ (docker build -f chromium_kasmvnc/Dockerfile .)
 # ==============================================================================
-FROM rust:1.83-slim-bookworm AS rust-builder
+FROM rust:1-slim-bookworm AS rust-builder
 
 WORKDIR /src
 COPY common/edge-node-rust/ /src/common/edge-node-rust/
