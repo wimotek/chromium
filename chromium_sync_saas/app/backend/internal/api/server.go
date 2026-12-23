@@ -143,8 +143,9 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("GET /api/billing/recharge/orders", s.requireUser(s.handleListMyRechargeOrders))
 	m.HandleFunc("GET /api/billing/recharge/orders/{order_no}", s.requireUser(s.handleGetMyRechargeOrder))
 	m.HandleFunc("POST /api/billing/recharge/orders/{order_no}/cancel", s.requireUser(s.handleCancelMyRechargeOrder))
-	m.HandleFunc("POST /api/billing/recharge/{order_no}/sandbox-pay", s.requireUser(s.handleSandboxPay))
-	m.HandleFunc("POST /api/billing/recharge/notify/{channel}", s.handlePaymentWebhook)
+	// Dispatched in one route to avoid Go 1.22+ ServeMux conflict between
+	// /api/billing/recharge/{order_no}/sandbox-pay and /api/billing/recharge/notify/{channel}.
+	m.HandleFunc("POST /api/billing/recharge/{seg1}/{seg2}", s.handleRechargeTwoSegmentPOST)
 	m.HandleFunc("POST /api/billing/recharge", s.requireUser(s.handleQuickRecharge))
 
 	// Shared Node Market, Leases & Traffic
@@ -468,6 +469,22 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"cache_backend":  s.cache.Status().Backend,
 		"setup_required": s.store.IsSetupRequired(s.cfg),
 	})
+}
+
+func (s *Server) handleRechargeTwoSegmentPOST(w http.ResponseWriter, r *http.Request) {
+	seg1 := strings.TrimSpace(r.PathValue("seg1"))
+	seg2 := strings.TrimSpace(r.PathValue("seg2"))
+	if seg1 == "notify" && seg2 != "" {
+		r.SetPathValue("channel", seg2)
+		s.handlePaymentWebhook(w, r)
+		return
+	}
+	if seg2 == "sandbox-pay" && seg1 != "" {
+		r.SetPathValue("order_no", seg1)
+		s.requireUser(s.handleSandboxPay)(w, r)
+		return
+	}
+	writeError(w, http.StatusNotFound, "接口不存在")
 }
 
 func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
