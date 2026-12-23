@@ -186,10 +186,22 @@ func main() {
 	}
 	defer st.Close()
 
+	keyPrefix := cfg.Bootstrap.RedisKeyPrefix
+	if keyPrefix == "" {
+		keyPrefix = "wmtk_sync:"
+	}
+	cfgSrc := "default"
+	if cfg.Bootstrap.RedisURL != "" {
+		cfgSrc = "bootstrap"
+		if os.Getenv("REDIS_URL") != "" {
+			cfgSrc = "env"
+		}
+	}
 	cm, err := cache.NewManager(cache.Config{
-		RedisURL:   cfg.Bootstrap.RedisURL,
-		SQLitePath: cfg.CacheSQLitePath,
-		KeyPrefix:  "wmtk_sync:",
+		RedisURL:     cfg.Bootstrap.RedisURL,
+		SQLitePath:   cfg.CacheSQLitePath,
+		KeyPrefix:    keyPrefix,
+		ConfigSource: cfgSrc,
 	})
 	if err != nil {
 		log.Fatalf("[Hub] Cache manager init failed: %v", err)

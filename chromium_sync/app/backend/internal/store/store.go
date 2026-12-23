@@ -17,6 +17,7 @@ import (
 	"github.com/wimotek/chromium-sync-hub/internal/config"
 	"github.com/wimotek/hubcore/pkg/chromiumsync"
 	"github.com/wimotek/hubcore/pkg/edgeagent"
+	"github.com/wimotek/hubcore/pkg/oidcauth"
 	"golang.org/x/crypto/bcrypt"
 	_ "modernc.org/sqlite"
 )
@@ -341,6 +342,15 @@ func (s *Store) migrate() error {
 			duration_sec BIGINT DEFAULT 0,
 			UNIQUE(node_id, bucket_hour, channel_type)
 		)`, pk),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS user_oauth_identities (
+			id %s,
+			user_id BIGINT NOT NULL DEFAULT 1,
+			provider VARCHAR(64) NOT NULL,
+			provider_sub VARCHAR(191) NOT NULL,
+			email VARCHAR(255) DEFAULT '',
+			linked_at VARCHAR(64) DEFAULT '',
+			UNIQUE(provider, provider_sub)
+		)`, pk),
 	}
 
 	for _, stmt := range stmts {
@@ -383,8 +393,20 @@ func (s *Store) seedDefaults() error {
 		"notify_email_to":        "",
 		"notify_serverchan_enabled": "0",
 		"notify_serverchan_key":  "",
-		"notify_on_offline":      "1",
-		"notify_on_sync_fail":    "1",
+		"notify_on_offline":          "1",
+		"notify_on_sync_fail":        "1",
+		"oauth_issuer":               "",
+		"oauth_client_id":            "",
+		"oauth_client_secret":        "",
+		"oauth_redirect_uri":         "",
+		"router_default_strategy":    "health_first",
+		"router_failure_threshold":   "3",
+		"router_open_cooldown_sec":   "30",
+		"router_probe_timeout_sec":   "3",
+		"router_sticky_ttl_min":      "30",
+		"router_enable_pre_probe":    "1",
+		"router_enable_circuit":      "1",
+		"router_enable_stickiness":   "1",
 	}
 
 	for k, v := range defaults {
@@ -1127,3 +1149,89 @@ func (s *Store) DeleteSSHKey(filename string) error {
 	_, err := db.Exec(`DELETE FROM ssh_keys WHERE filename=?`, filename)
 	return err
 }
+
+// GetOAuthIdentity looks up a bound external OIDC identity by (provider, provider_sub).
+func (s *Store) GetOAuthIdentity(provider, providerSub string) (*oidcauth.IdentityRecord, error) {
+	s.mu.RLock()
+	db := s.db
+	s.mu.RUnlock()
+
+	var rec oidcauth.IdentityRecord
+	var email, linkedAt sql.NullString
+	err := db.QueryRow(`SELECT id, user_id, provider, provider_sub, email, linked_at
+		FROM user_oauth_identities WHERE provider = ? AND provider_sub = ? LIMIT 1`,
+		strings.TrimSpace(provider), strings.TrimSpace(providerSub)).
+		Scan(&rec.ID, &rec.UserID, &rec.Provider, &rec.ProviderSub, &email, &linkedAt)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	rec.Email = email.String
+	rec.LinkedAt = linkedAt.String
+	return &rec, nil
+}
+
+// ListOAuthIdentities returns all linked OIDC identities on the single-user Hub.
+func (s *Store) ListOAuthIdentities() ([]oidcauth.IdentityRecord, error) {
+	s.mu.RLock()
+	db := s.db
+	s.mu.RUnlock()
+
+	rows, err := db.Query(`SELECT id, user_id, provider, provider_sub, email, linked_at FROM user_oauth_identities ORDER BY id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]oidcauth.IdentityRecord, 0)
+	for rows.Next() {
+		var rec oidcauth.IdentityRecord
+		var email, linkedAt sql.NullString
+		if rows.Scan(&rec.ID, &rec.UserID, &rec.Provider, &rec.ProviderSub, &email, &linkedAt) == nil {
+			rec.Email = email.String
+			rec.LinkedAt = linkedAt.String
+			out = append(out, rec)
+		}
+	}
+	return out, nil
+}
+
+// LinkOAuthIdentity binds an external OIDC identity to the local admin account (user_id=1).
+func (s *Store) LinkOAuthIdentity(userID int64, provider, providerSub, email string) error {
+	if userID <= 0 {
+		userID = 1
+	}
+	s.mu.RLock()
+	db := s.db
+	isMySQL := s.dbType == "mysql"
+	s.mu.RUnlock()
+
+	ts := nowStr()
+	if isMySQL {
+		_, err := db.Exec(`INSERT INTO user_oauth_identities (user_id, provider, provider_sub, email, linked_at)
+			VALUES (?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE user_id=VALUES(user_id), email=VALUES(email), linked_at=VALUES(linked_at)`,
+			userID, strings.TrimSpace(provider), strings.TrimSpace(providerSub), strings.ToLower(strings.TrimSpace(email)), ts)
+		return err
+	}
+	_, err := db.Exec(`INSERT OR REPLACE INTO user_oauth_identities (user_id, provider, provider_sub, email, linked_at)
+		VALUES (?, ?, ?, ?, ?)`,
+		userID, strings.TrimSpace(provider), strings.TrimSpace(providerSub), strings.ToLower(strings.TrimSpace(email)), ts)
+	return err
+}
+
+// UnlinkOAuthIdentity removes a linked OIDC identity by (provider, provider_sub).
+func (s *Store) UnlinkOAuthIdentity(provider, providerSub string) error {
+	s.mu.RLock()
+	db := s.db
+	s.mu.RUnlock()
+	_, err := db.Exec(`DELETE FROM user_oauth_identities WHERE provider = ? AND provider_sub = ?`,
+		strings.TrimSpace(provider), strings.TrimSpace(providerSub))
+	return err
+}
+
+// HasLocalPassword returns true if the admin password hash is configured.
+func (s *Store) HasLocalPassword() bool {
+	return strings.TrimSpace(s.GetSettingDefault("admin_password_hash", "")) != ""
+}
+

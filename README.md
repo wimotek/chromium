@@ -44,16 +44,49 @@
 
 ---
 
-## 🤖 MCP Server、OpenClaw 与第三方 AI Agent 接入指南（单用户 & SaaS 通用）
+## 🔐 wimotek/Oauth 统一登录 (OIDC 1.0 + PKCE S256)
 
-两个 Hub 版本（[`chromium_sync`](./chromium_sync/) 与 [`chromium_sync_saas`](./chromium_sync_saas/)）均已同时内置 **原生 MCP Streamable HTTP 服务端点 (`/mcp`)** 与 **标准 CDP 发现/WebSocket 网关端点**，统一支持 **`X-API-Key` 请求头**、**`Authorization: Bearer <API_KEY>`** 以及 **`?api_key=` / `?token=`** 查询参数鉴权：
-* **`POST /mcp`**（原生 MCP Streamable HTTP，JSON-RPC 2.0，兼容 Claude Code / Cursor / Windsurf / Cline / Dify 等）：内置 `list_nodes`、`pick_node`、`browse_page`（独立内存 `BrowserContext` 隔离执行，支持匿名与 Cookie 注入）、`capture_screenshot`（返回原生 PNG 图像块）、`get_cookies`、`inject_cookies`、`trigger_sync` 7 个工具及 `chromium://nodes/online` 只读资源；SaaS 版严格继承租户隔离、租约计费、自有空闲 Cookie 红线与审计日志。
-* **`GET /cdp/{node_id}/json/version`**：返回浏览器协议版本及带签名的 `webSocketDebuggerUrl`；
-* **`GET /cdp/{node_id}/json/list`**（及 `/cdp/{node_id}/json`）：返回节点活动页签列表（SaaS 租用节点自动脱敏隔离，仅返回安全可控目标入口）；
-* **`WS /cdp/{node_id}/ws?api_key=<API_KEY>`**：全双工 CDP WebSocket 网关。
+单用户版与 SaaS 版均接入 `hubcore/pkg/oidcauth`，管理台与 `.env.example` 仅暴露 **4 个标准参数**：
+* `OAUTH_ISSUER`（默认 `https://auth.wimotek.com`，自动发现 `${OAUTH_ISSUER}/.well-known/openid-configuration`，15 分钟缓存）
+* `OAUTH_CLIENT_ID`
+* `OAUTH_CLIENT_SECRET`（仅服务端环境变量或数据库保存，绝不回传前端）
+* `OAUTH_REDIRECT_URI`（例如 `https://app.example.com/auth/callback`）
 
-我们亦在 [`chromium/openclaw-skill/chromium-cdp-hub/`](./openclaw-skill/chromium-cdp-hub/) 提供开箱即用的 **OpenClaw Skill（`SKILL.md` + `scripts/hub_pool.py` + `openclaw.json.example`）**：
-1. **单节点固定直连（只改 `openclaw.json`）**：在 `browser.profiles.<name>.cdpUrl` 中填入 `wss://<Hub>/cdp/{id}/ws?api_key=<Key>` 或 `https://<Hub>/cdp/{id}?api_key=<Key>` 即可。
-2. **多节点随机/轮询与采集任务（使用 Skill）**：支持 **无 Cookie 匿名采集（`--mode anon`）** 与 **带 Cookie 登录采集（`--mode cookie`，自有节点直接同步/注入、租用节点通过 `browser.new_context()` 隔离注入防泄密）**。
+核心安全特性：保留现有本地登录表单，新增统一 SSO 按钮（`/login?returnTo=...` 相对路径校验）、`prompt=login` & `max_age=0`、`/login` `/auth/callback` `/logout` 返回 `Cache-Control: no-store`、单点登出（`/logout` 联动 `end_session_endpoint`）、`user_oauth_identities` 唯一绑定、解绑唯一登录方式锁定保护；SaaS 版额外提供 `allow_new_user_registration` 开关（默认开启，关闭时后端硬拦截 `403 registration_disabled`）。
 
+---
 
+## ⚡ Redis 后台配置与用途
+
+后台支持 **分项参数 / URL 连接串** 双模配置、`rediss://` TLS、`keep_password` 掩码保留、热重载免重启、在线 `PING` / `INFO` / `DBSIZE` 诊断、前缀清理及 SQLite WAL 自动降级兜底。Redis 支撑以下子系统：
+`rate_limiting`、`auth_bruteforce_guard`、`captcha_challenge`、`oidc_pkce_state_and_pending_profile`、`mcp_sticky_sessions`、`cdp_circuit_breaker_state`、`traffic_micro_batching`。
+
+---
+
+## 🤖 MCP 服务、双模 CDP 路由与 AI 可访问接口文档（单用户 & SaaS 通用）
+
+两个 Hub 版本（[`chromium_sync`](./chromium_sync/) 与 [`chromium_sync_saas`](./chromium_sync_saas/)）均已升级为 **v2.1**，内置双模 CDP 路由与三大必做保障：
+
+### 方式一：统一网关入口（推荐）
+客户端仅连接单一入口，网关内部完成选路、探活、熔断、粘滞与故障转移：
+* **`POST /mcp`**（原生 MCP Streamable HTTP，JSON-RPC 2.0，省略 `node_id` 自动走网关路由）
+* **`GET /cdp/gateway/json/version`**、**`GET /cdp/gateway/json/list`**、**`WS /cdp/gateway/ws`**
+* 响应头实时输出可观测指标：`X-CDP-Node-Id`、`X-CDP-Strategy`、`X-CDP-Sticky-Hit`、`X-CDP-Circuit-State`、`X-CDP-Failover-From`、`X-CDP-Session-Reset`
+
+### 方式二：客户自选节点（5 种可观测策略）
+替代简单 `random.shuffle`，通过 `GET /api/v1/nodes?strategy=...`、`POST /api/v1/router/pick` 及 OpenClaw `hub_pool.py` 支持：
+`random`、`round_robin`、`weighted_round_robin`、`least_connections`、`health_first`（默认）。
+
+### 三大通用必做保障
+1. **连接前探活**：默认 3 秒 `GET /json/version` 主动探测。
+2. **失败熔断**：三态熔断器（`closed` / `open` / `half_open`），连续失败 3 次熔断 30 秒。
+3. **会话粘滞**：基于 `Mcp-Session-Id` / `X-Session-Id` / `?session_id=`（Redis/SQLite TTL 30 分钟），任务内不随意换节点；故障转移时显式标记 `session_reset: true`。
+
+### AI 可访问的公开接口文档
+* **`GET /llms.txt`**：精简端点索引
+* **`GET /llms-full.txt`**：完整 Markdown 接入规范
+* **`GET /openapi.json`**：OpenAPI 3.1 规范
+* **`GET /.well-known/mcp.json`**：MCP 工具与能力清单
+* **`GET /api/docs/ai`**、**`GET /docs`**：结构化 JSON 与人类/AI 友好 HTML 文档
+
+OpenClaw Skill（[`chromium/openclaw-skill/chromium-cdp-hub/`](./openclaw-skill/chromium-cdp-hub/)）已同步支持 `--mode gateway` / `--mode self-pick`、5 种策略与三大保障。

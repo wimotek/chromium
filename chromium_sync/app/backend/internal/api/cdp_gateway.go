@@ -168,7 +168,17 @@ func (s *Server) handleCDPWS(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if allowed, state := s.router.IsCircuitAllowed(node.ID); !allowed {
+		w.Header().Set("X-CDP-Circuit-State", string(state))
+		writeError(w, http.StatusServiceUnavailable, fmt.Sprintf("Node #%d circuit breaker is %s", node.ID, state))
+		return
+	}
+	w.Header().Set("X-CDP-Node-Id", fmt.Sprintf("%d", node.ID))
+	w.Header().Set("X-CDP-Circuit-State", "closed")
+	s.upgradeAndRelayCDP(w, r, node)
+}
 
+func (s *Server) upgradeAndRelayCDP(w http.ResponseWriter, r *http.Request, node *store.Node) {
 	ip := hubnet.GetClientIP(r)
 	if !s.cache.AcquireWSConn(ip, s.cfg.MaxWSPerIP) {
 		writeError(w, http.StatusTooManyRequests, "Too many concurrent WebSocket connections")
@@ -192,6 +202,7 @@ func (s *Server) handleCDPWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	s.router.RecordSuccess(node.ID, time.Since(start).Milliseconds())
 	if isEdgeTunnelNode(node) {
 		s.relayCDPThroughEdgeTunnel(node.ID, clientConn, targetPath)
 		return

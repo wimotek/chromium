@@ -144,17 +144,27 @@ func mcpToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "pick_node",
-			"description": "Select the healthiest online Chromium node (optionally filtered by group_name).",
-			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"group_name": map[string]any{"type": "string"}}},
+			"description": "Select a healthy online Chromium node using an observable strategy (random, round_robin, weighted_round_robin, least_connections, health_first) with pre-probe, circuit breaker & sticky session support.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"group_name": map[string]any{"type": "string"},
+					"strategy":   map[string]any{"type": "string", "enum": []string{"random", "round_robin", "weighted_round_robin", "least_connections", "health_first"}},
+					"session_id": map[string]any{"type": "string"},
+				},
+			},
 		},
 		{
 			"name":        "browse_page",
-			"description": "Navigate to a URL inside an isolated Chromium BrowserContext on a node and extract page title & visible text.",
+			"description": "Navigate to a URL inside an isolated Chromium BrowserContext on a node (omit node_id for unified gateway routing & failover) and extract page title & visible text.",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"url"},
 				"properties": map[string]any{
 					"node_id":      map[string]any{"type": "integer"},
+					"group_name":   map[string]any{"type": "string"},
+					"strategy":     map[string]any{"type": "string"},
+					"session_id":   map[string]any{"type": "string"},
 					"url":          map[string]any{"type": "string"},
 					"with_cookies": map[string]any{"type": "boolean"},
 					"wait_ms":      map[string]any{"type": "integer"},
@@ -301,7 +311,12 @@ func (s *Server) executeMCPTool(r *http.Request, name string, args map[string]an
 
 	case "pick_node":
 		group, _ := args["group_name"].(string)
-		n, err := s.pickEligibleNode(0, group)
+		strategy, _ := args["strategy"].(string)
+		sid, _ := args["session_id"].(string)
+		if sid == "" {
+			sid = s.extractSessionID(r)
+		}
+		n, res, err := s.selectNodeWithRouter(ctx, group, strategy, sid, 0, true)
 		if err != nil {
 			return mcpText(err.Error()), true
 		}
@@ -312,6 +327,7 @@ func (s *Server) executeMCPTool(r *http.Request, name string, args map[string]an
 			"group_name":   n.GroupName,
 			"cdp_http_url": fmt.Sprintf("%s/cdp/%d", access.BaseURL, n.ID),
 			"cdp_ws_url":   fmt.Sprintf("%s/cdp/%d/ws", access.WSBaseURL, n.ID),
+			"routing":      res,
 		}), false
 
 	case "get_cookies":
@@ -385,7 +401,13 @@ func (s *Server) executeMCPTool(r *http.Request, name string, args map[string]an
 			return mcpText("url must start with http:// or https://"), true
 		}
 		nodeID := argInt64(args["node_id"])
-		n, err := s.pickEligibleNode(nodeID, "")
+		group, _ := args["group_name"].(string)
+		strategy, _ := args["strategy"].(string)
+		sid, _ := args["session_id"].(string)
+		if sid == "" {
+			sid = s.extractSessionID(r)
+		}
+		n, _, err := s.selectNodeWithRouter(ctx, group, strategy, sid, nodeID, nodeID == 0)
 		if err != nil {
 			return mcpText(err.Error()), true
 		}
@@ -398,7 +420,13 @@ func (s *Server) executeMCPTool(r *http.Request, name string, args map[string]an
 		}
 		withCookies, _ := args["with_cookies"].(bool)
 		fullPage, _ := args["full_page"].(bool)
-		return s.runMCPIsolatedCDP(ctx, n, name == "capture_screenshot", targetURL, withCookies, fullPage, waitMs)
+		content, isErr := s.runMCPIsolatedCDP(ctx, n, name == "capture_screenshot", targetURL, withCookies, fullPage, waitMs)
+		if isErr {
+			s.router.RecordFailure(n.ID, name+" failed")
+		} else {
+			s.router.RecordSuccess(n.ID, 0)
+		}
+		return content, isErr
 
 	default:
 		return mcpText("Unknown MCP tool: " + name), true

@@ -17,6 +17,7 @@ import (
 	"github.com/wimotek/chromium-sync-saas/internal/config"
 	"github.com/wimotek/hubcore/pkg/chromiumsync"
 	"github.com/wimotek/hubcore/pkg/edgeagent"
+	"github.com/wimotek/hubcore/pkg/oidcauth"
 	"golang.org/x/crypto/bcrypt"
 	_ "modernc.org/sqlite"
 )
@@ -286,6 +287,15 @@ func (s *Store) migrate() error {
 			status VARCHAR(32) DEFAULT 'ok', detail_json TEXT,
 			created_at VARCHAR(64) NOT NULL
 		)`, pk),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS user_oauth_identities (
+			id %s,
+			user_id BIGINT NOT NULL,
+			provider VARCHAR(64) NOT NULL,
+			provider_sub VARCHAR(191) NOT NULL,
+			email VARCHAR(255) DEFAULT '',
+			linked_at VARCHAR(64) NOT NULL,
+			UNIQUE(provider, provider_sub)
+		)`, pk),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS settings (%s %s, value TEXT NOT NULL)`, s.quoteIdent("key"), keyCol),
 	}
 
@@ -370,6 +380,19 @@ func (s *Store) seedDefaults(cfg *config.Config) error {
 		"cookie_cleanup_domains":          "[]",
 		"cookie_cleanup_keywords":         "[]",
 		"cookie_cleanup_session":          "0",
+		"oauth_issuer":                    "",
+		"oauth_client_id":                 "",
+		"oauth_client_secret":             "",
+		"oauth_redirect_uri":              "",
+		"allow_new_user_registration":     "1",
+		"router_default_strategy":         "health_first",
+		"router_failure_threshold":        "3",
+		"router_open_cooldown_sec":        "30",
+		"router_probe_timeout_sec":        "3",
+		"router_sticky_ttl_min":           "30",
+		"router_enable_pre_probe":         "1",
+		"router_enable_circuit":           "1",
+		"router_enable_stickiness":        "1",
 	}
 	for k, v := range defaults {
 		if _, ok := s.GetSetting(k); !ok {
@@ -1885,3 +1908,166 @@ func (s *Store) QueryAuditLogs(actorID int64, action, status string, limit int) 
 	}
 	return out, nil
 }
+
+// --- OAuth / OIDC Identity Binding (user_oauth_identities) ---
+
+func (s *Store) GetUserByEmail(email string) (*User, error) {
+	email = strings.ToLower(strings.TrimSpace(email))
+	if email == "" {
+		return nil, nil
+	}
+	s.mu.RLock()
+	db := s.db
+	s.mu.RUnlock()
+	u, err := scanUser(db.QueryRow(`SELECT `+userCols+` FROM users WHERE LOWER(email) = ? LIMIT 1`, email))
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	return u, err
+}
+
+func (s *Store) CreateOAuthUser(username, email string, planID int64, initialBalance int64) (*User, error) {
+	username = strings.TrimSpace(username)
+	email = strings.ToLower(strings.TrimSpace(email))
+	if username == "" {
+		if local, _, ok := strings.Cut(email, "@"); ok && local != "" {
+			username = local
+		} else {
+			username = "user_" + edgeagent.GeneratePrefixedToken("", 4)
+		}
+	}
+	if planID <= 0 {
+		planID = 1
+	}
+	inviteCode := strings.ToUpper(edgeagent.GeneratePrefixedToken("", 4))
+	apiKey := edgeagent.GeneratePrefixedToken("saas_api_", 20)
+	joinToken := edgeagent.GeneratePrefixedToken("saas_join_", 20)
+
+	var emailArg any
+	if email != "" {
+		emailArg = email
+	}
+
+	s.mu.RLock()
+	db := s.db
+	s.mu.RUnlock()
+
+	// Empty password_hash signifies SSO-only account until a local password is set.
+	res, err := db.Exec(`INSERT INTO users (
+		username, email, email_verified, password_hash, role, status, plan_id,
+		invite_code, invited_by_id, level_id, balance_units, api_key, cluster_join_token, created_at
+	) VALUES (?, ?, 1, '', 'user', 'active', ?, ?, 0, 1, ?, ?, ?, ?)`,
+		username, emailArg, planID, inviteCode, initialBalance, apiKey, joinToken, nowStr())
+	if err != nil {
+		return nil, err
+	}
+	id, _ := res.LastInsertId()
+	if initialBalance > 0 {
+		s.AppendLedger(id, 0, 0, "welcome_bonus", initialBalance, initialBalance, 0, "OIDC 统一登录新用户注册体验金")
+	}
+	return s.GetUserByID(id)
+}
+
+func (s *Store) GetOAuthIdentity(provider, providerSub string) (*oidcauth.IdentityRecord, error) {
+	s.mu.RLock()
+	db := s.db
+	s.mu.RUnlock()
+	var rec oidcauth.IdentityRecord
+	var email, linkedAt sql.NullString
+	err := db.QueryRow(`SELECT id, user_id, provider, provider_sub, email, linked_at
+		FROM user_oauth_identities WHERE provider = ? AND provider_sub = ? LIMIT 1`,
+		strings.TrimSpace(provider), strings.TrimSpace(providerSub)).
+		Scan(&rec.ID, &rec.UserID, &rec.Provider, &rec.ProviderSub, &email, &linkedAt)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	rec.Email = email.String
+	rec.LinkedAt = linkedAt.String
+	return &rec, nil
+}
+
+func (s *Store) ListOAuthIdentitiesByUser(userID int64) ([]oidcauth.IdentityRecord, error) {
+	s.mu.RLock()
+	db := s.db
+	s.mu.RUnlock()
+	rows, err := db.Query(`SELECT id, user_id, provider, provider_sub, email, linked_at
+		FROM user_oauth_identities WHERE user_id = ? ORDER BY id ASC`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]oidcauth.IdentityRecord, 0)
+	for rows.Next() {
+		var rec oidcauth.IdentityRecord
+		var email, linkedAt sql.NullString
+		if rows.Scan(&rec.ID, &rec.UserID, &rec.Provider, &rec.ProviderSub, &email, &linkedAt) == nil {
+			rec.Email = email.String
+			rec.LinkedAt = linkedAt.String
+			out = append(out, rec)
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) ListAllOAuthIdentities() (map[int64][]oidcauth.IdentityRecord, error) {
+	s.mu.RLock()
+	db := s.db
+	s.mu.RUnlock()
+	rows, err := db.Query(`SELECT id, user_id, provider, provider_sub, email, linked_at
+		FROM user_oauth_identities ORDER BY id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[int64][]oidcauth.IdentityRecord)
+	for rows.Next() {
+		var rec oidcauth.IdentityRecord
+		var email, linkedAt sql.NullString
+		if rows.Scan(&rec.ID, &rec.UserID, &rec.Provider, &rec.ProviderSub, &email, &linkedAt) == nil {
+			rec.Email = email.String
+			rec.LinkedAt = linkedAt.String
+			out[rec.UserID] = append(out[rec.UserID], rec)
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) CountOAuthIdentitiesByUser(userID int64) int {
+	s.mu.RLock()
+	db := s.db
+	s.mu.RUnlock()
+	var cnt int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM user_oauth_identities WHERE user_id = ?`, userID).Scan(&cnt)
+	return cnt
+}
+
+func (s *Store) LinkOAuthIdentity(userID int64, provider, providerSub, email string) error {
+	s.mu.RLock()
+	db := s.db
+	isMySQL := s.dbType == "mysql"
+	s.mu.RUnlock()
+	ts := nowStr()
+	if isMySQL {
+		_, err := db.Exec(`INSERT INTO user_oauth_identities (user_id, provider, provider_sub, email, linked_at)
+			VALUES (?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE user_id=VALUES(user_id), email=VALUES(email), linked_at=VALUES(linked_at)`,
+			userID, strings.TrimSpace(provider), strings.TrimSpace(providerSub), strings.ToLower(strings.TrimSpace(email)), ts)
+		return err
+	}
+	_, err := db.Exec(`INSERT OR REPLACE INTO user_oauth_identities (user_id, provider, provider_sub, email, linked_at)
+		VALUES (?, ?, ?, ?, ?)`,
+		userID, strings.TrimSpace(provider), strings.TrimSpace(providerSub), strings.ToLower(strings.TrimSpace(email)), ts)
+	return err
+}
+
+func (s *Store) UnlinkOAuthIdentity(userID int64, provider, providerSub string) error {
+	s.mu.RLock()
+	db := s.db
+	s.mu.RUnlock()
+	_, err := db.Exec(`DELETE FROM user_oauth_identities WHERE user_id = ? AND provider = ? AND provider_sub = ?`,
+		userID, strings.TrimSpace(provider), strings.TrimSpace(providerSub))
+	return err
+}
+

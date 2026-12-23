@@ -42,6 +42,18 @@ services:
       - MYSQL_DATABASE=${MYSQL_DATABASE:-chromium_sync}
       # [可选参数] Redis 缓存优化（如 redis://redis:6379/0）；留空或不可达时自动熔断回退本地 SQLite WAL Cache (/data/cache.db)
       - REDIS_URL=${REDIS_URL:-}
+      - REDIS_KEY_PREFIX=${REDIS_KEY_PREFIX:-wmtk_sync:}
+      # [可选参数] wimotek/Oauth 统一登录 (OIDC 1.0 + PKCE S256，仅需 4 个参数，端点自动发现)
+      - OAUTH_ISSUER=${OAUTH_ISSUER:-https://auth.wimotek.com}
+      - OAUTH_CLIENT_ID=${OAUTH_CLIENT_ID:-}
+      - OAUTH_CLIENT_SECRET=${OAUTH_CLIENT_SECRET:-}
+      - OAUTH_REDIRECT_URI=${OAUTH_REDIRECT_URI:-}
+      # [可选参数] MCP / CDP 网关默认选路策略与三项必做保护
+      - ROUTER_DEFAULT_STRATEGY=${ROUTER_DEFAULT_STRATEGY:-health_first}
+      - ROUTER_FAILURE_THRESHOLD=${ROUTER_FAILURE_THRESHOLD:-3}
+      - ROUTER_OPEN_COOLDOWN_SEC=${ROUTER_OPEN_COOLDOWN_SEC:-30}
+      - ROUTER_PROBE_TIMEOUT_SEC=${ROUTER_PROBE_TIMEOUT_SEC:-3}
+      - ROUTER_STICKY_TTL_MIN=${ROUTER_STICKY_TTL_MIN:-30}
     healthcheck:
       test: ["CMD", "/app/backend/chromium-sync", "--healthcheck"]
       interval: 30s

@@ -48,6 +48,16 @@ type Config struct {
 	RateLimitPerMin     int
 	MaxWSPerIP          int
 	JWTSecret           string
+	OAuthIssuer         string
+	OAuthClientID       string
+	OAuthClientSecret   string
+	OAuthRedirectURI    string
+	OAuthAllowRegister  bool
+	RouterStrategy      string
+	RouterFailThresh    int
+	RouterCooldownSec   int
+	RouterProbeTimeout  int
+	RouterStickyTTLMin  int
 	Version             string
 	Bootstrap           BootstrapConfig
 }
@@ -154,7 +164,17 @@ func Load() *Config {
 		AllowNonPublicProbe: envBool("EDGE_AGENT_ALLOW_NON_PUBLIC_PROBE", false),
 		RateLimitPerMin:     envInt("HUB_RATE_LIMIT_PER_MIN", 360),
 		MaxWSPerIP:          envInt("HUB_MAX_WS_PER_IP", 64),
-		Version:             "2.0.0-saas-go",
+		OAuthIssuer:         envStr("OAUTH_ISSUER", "https://auth.wimotek.com"),
+		OAuthClientID:       envStr("OAUTH_CLIENT_ID", ""),
+		OAuthClientSecret:   envStr("OAUTH_CLIENT_SECRET", ""),
+		OAuthRedirectURI:    envStr("OAUTH_REDIRECT_URI", ""),
+		OAuthAllowRegister:  envBool("ALLOW_NEW_USER_REGISTRATION", true),
+		RouterStrategy:      envStr("ROUTER_DEFAULT_STRATEGY", "health_first"),
+		RouterFailThresh:    envInt("ROUTER_FAILURE_THRESHOLD", 3),
+		RouterCooldownSec:   envInt("ROUTER_OPEN_COOLDOWN_SEC", 30),
+		RouterProbeTimeout:  envInt("ROUTER_PROBE_TIMEOUT_SEC", 3),
+		RouterStickyTTLMin:  envInt("ROUTER_STICKY_TTL_MIN", 30),
+		Version:             "2.1.0-saas-go",
 		Bootstrap: BootstrapConfig{
 			DBType:         envStr("DB_TYPE", "sqlite"),
 			SQLitePath:     envStr("SQLITE_PATH", filepath.Join(dataDir, "saas.db")),

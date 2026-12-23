@@ -21,9 +21,11 @@ import (
 	"github.com/wimotek/chromium-sync-hub/internal/tunnel"
 	"github.com/wimotek/chromium-sync-hub/webui"
 	"github.com/wimotek/hubcore/pkg/cache"
+	"github.com/wimotek/hubcore/pkg/cdprouter"
 	"github.com/wimotek/hubcore/pkg/chromiumsync"
 	"github.com/wimotek/hubcore/pkg/edgeagent"
 	"github.com/wimotek/hubcore/pkg/hubnet"
+	"github.com/wimotek/hubcore/pkg/oidcauth"
 )
 
 // Server wires all Hub HTTP, WebSocket, CDP Gateway, MCP, and SPA routes.
@@ -35,10 +37,12 @@ type Server struct {
 	tunnel  *tunnel.Manager
 	syncer  *syncer.Service
 	notify  *notify.Service
-	audit   *chromiumsync.AuditLogger
-	tickets *edgeagent.SessionTicketManager
+	audit    *chromiumsync.AuditLogger
+	tickets  *edgeagent.SessionTicketManager
+	oidc     *oidcauth.Client
+	router   *cdprouter.Router
 	upgrader websocket.Upgrader
-	mux     *http.ServeMux
+	mux      *http.ServeMux
 }
 
 // NewServer builds the HTTP handler tree for chromium-sync Hub.
@@ -69,6 +73,8 @@ func NewServer(
 		},
 		mux: http.NewServeMux(),
 	}
+	s.oidc = oidcauth.NewClient(s.buildOIDCConfigFromStore())
+	s.router = cdprouter.NewRouter(s.buildRouterConfigFromStore(), cm)
 	s.registerRoutes()
 	return s
 }
@@ -85,12 +91,23 @@ func (s *Server) registerRoutes() {
 		})
 	})
 
-	// Auth
+	// Auth & wimotek/Oauth Unified SSO (OIDC 1.0 + PKCE S256)
 	m.HandleFunc("GET /api/auth/status", s.handleAuthStatus)
+	m.HandleFunc("GET /api/auth/oauth/status", s.handleOAuthPublicStatus)
+	m.HandleFunc("GET /api/auth/oauth/pending", s.handleOIDCPending)
+	m.HandleFunc("POST /api/auth/oauth/bind", s.handleOIDCBind)
+	m.HandleFunc("GET /login", s.handleOIDCLogin)
+	m.HandleFunc("GET /auth/callback", s.handleOIDCCallback)
+	m.HandleFunc("GET /auth/callback/", s.handleOIDCCallback)
+	m.HandleFunc("GET /logout", s.handleOIDCLogout)
+	m.HandleFunc("POST /logout", s.handleOIDCLogout)
 	m.HandleFunc("GET /api/captcha", s.handleCaptcha)
 	m.HandleFunc("POST /api/login", s.handleLogin)
 	m.HandleFunc("GET /api/profile", s.requireAdmin(s.handleGetProfile))
 	m.HandleFunc("POST /api/profile", s.requireAdmin(s.handleUpdateProfile))
+	m.HandleFunc("GET /api/admin/oauth/settings", s.requireAdmin(s.handleAdminGetOAuthSettings))
+	m.HandleFunc("POST /api/admin/oauth/settings", s.requireAdmin(s.handleAdminUpdateOAuthSettings))
+	m.HandleFunc("DELETE /api/admin/oauth/identities/{provider}/{sub}", s.requireAdmin(s.handleAdminUnlinkOAuth))
 
 	// Setup & System & Cache & Traffic
 	m.HandleFunc("GET /api/setup/status", s.handleSetupStatus)
@@ -101,6 +118,8 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("GET /api/system/cache/status", s.requireAdmin(s.handleCacheStatus))
 	m.HandleFunc("POST /api/system/cache/test", s.requireAdmin(s.handleCacheTest))
 	m.HandleFunc("POST /api/system/cache/reload", s.requireAdmin(s.handleCacheReload))
+	m.HandleFunc("POST /api/system/cache/reconnect", s.requireAdmin(s.handleCacheReconnect))
+	m.HandleFunc("POST /api/system/cache/flush", s.requireAdmin(s.handleCacheFlush))
 	m.HandleFunc("GET /api/traffic/summary", s.requireAdmin(s.handleTrafficSummary))
 	m.HandleFunc("GET /api/nodes/{id}/traffic", s.requireAdmin(s.handleNodeTraffic))
 	m.HandleFunc("POST /api/nodes/{id}/traffic/reset", s.requireAdmin(s.handleNodeTrafficReset))
@@ -162,7 +181,20 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("POST /api/v1/nodes/{id}/cookies", s.requireAPIKey(s.handleV1InjectCookies))
 	m.HandleFunc("POST /api/v1/sync", s.requireAPIKey(s.handleV1Sync))
 
-	// CDP Gateway
+	m.HandleFunc("GET /api/v1/router/status", s.requireAPIKey(s.handleRouterStatus))
+	m.HandleFunc("POST /api/v1/router/pick", s.requireAPIKey(s.handleRouterPick))
+	m.HandleFunc("GET /api/admin/router/settings", s.requireAdmin(s.handleRouterStatus))
+	m.HandleFunc("POST /api/admin/router/settings", s.requireAdmin(s.handleAdminUpdateRouterSettings))
+	m.HandleFunc("POST /api/admin/router/reset-circuit", s.requireAdmin(s.handleAdminResetCircuit))
+
+	// CDP Gateway — Mode 1 (Unified Entry with auto-routing, probe, circuit breaker, sticky session & failover)
+	m.HandleFunc("GET /cdp/gateway/json/version", s.requireAPIKey(s.handleCDPGatewayVersion))
+	m.HandleFunc("GET /cdp/gateway/json/list", s.requireAPIKey(s.handleCDPGatewayList))
+	m.HandleFunc("GET /cdp/gateway/json", s.requireAPIKey(s.handleCDPGatewayList))
+	m.HandleFunc("GET /cdp/gateway/ws", s.requireAPIKey(s.handleCDPGatewayWS))
+	m.HandleFunc("GET /cdp/gateway", s.requireAPIKey(s.handleCDPGatewayVersion))
+
+	// CDP Gateway — Mode 2 (Client Self-Pick Node with pre-probe & circuit breaker protection)
 	m.HandleFunc("GET /cdp/{id}/json/version", s.requireAPIKey(s.handleCDPVersion))
 	m.HandleFunc("GET /cdp/{id}/json/list", s.requireAPIKey(s.handleCDPList))
 	m.HandleFunc("GET /cdp/{id}/json", s.requireAPIKey(s.handleCDPList))
@@ -172,6 +204,14 @@ func (s *Server) registerRoutes() {
 	// MCP Streamable HTTP
 	m.HandleFunc("/mcp", s.requireAPIKey(s.handleMCP))
 	m.HandleFunc("/mcp/", s.requireAPIKey(s.handleMCP))
+
+	// Public AI-Accessible API Documentation
+	m.HandleFunc("GET /llms.txt", s.handleLLMsTxt)
+	m.HandleFunc("GET /llms-full.txt", s.handleLLMsFullTxt)
+	m.HandleFunc("GET /openapi.json", s.handleOpenAPI)
+	m.HandleFunc("GET /.well-known/mcp.json", s.handleMCPManifest)
+	m.HandleFunc("GET /api/docs/ai", s.handleAIDocsJSON)
+	m.HandleFunc("GET /docs", s.handleDocsHTML)
 
 	// Frontend SPA static files fallback
 	m.HandleFunc("/", s.handleSPA)
@@ -189,7 +229,8 @@ func (s *Server) Handler() http.Handler {
 			if strings.Contains(origin, r.Host) || (s.cfg.PublicURL != "" && strings.HasPrefix(s.cfg.PublicURL, origin)) {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Set("Vary", "Origin")
-				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, X-Join-Token, X-Session-Ticket, Mcp-Session-Id")
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, X-Join-Token, X-Session-Ticket, Mcp-Session-Id, X-Session-Id")
+				w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id, X-CDP-Node-Id, X-CDP-Strategy, X-CDP-Sticky-Hit, X-CDP-Circuit-State, X-CDP-Failover-From, X-CDP-Session-Reset")
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 			}
 		}

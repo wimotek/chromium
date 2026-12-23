@@ -29,7 +29,7 @@ import (
 	"github.com/wimotek/hubcore/pkg/hubnet"
 )
 
-const appVersion = "2.0.0-saas-go"
+const appVersion = "2.1.0-saas-go"
 
 func runSelfTest() int {
 	if !edgeagent.IsPublicIP("8.8.8.8") || edgeagent.IsPublicIP("127.0.0.1") || edgeagent.IsPublicIP("100.64.0.1") {
@@ -175,10 +175,17 @@ func main() {
 	}
 	defer st.Close()
 
+	cfgSrc := "default"
+	if os.Getenv("REDIS_URL") != "" {
+		cfgSrc = "env"
+	} else if cfg.Bootstrap.RedisURL != "" {
+		cfgSrc = "bootstrap"
+	}
 	cm, err := cache.NewManager(cache.Config{
-		RedisURL:   cfg.Bootstrap.RedisURL,
-		SQLitePath: cfg.CacheSQLitePath,
-		KeyPrefix:  cfg.Bootstrap.RedisKeyPrefix,
+		RedisURL:     cfg.Bootstrap.RedisURL,
+		SQLitePath:   cfg.CacheSQLitePath,
+		KeyPrefix:    cfg.Bootstrap.RedisKeyPrefix,
+		ConfigSource: cfgSrc,
 	})
 	if err != nil {
 		log.Fatalf("[SaaS Hub] failed to initialize cache: %v", err)

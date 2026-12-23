@@ -55,11 +55,61 @@
       </section>
 
       <section class="auth-card">
-        <div class="auth-tabs" v-if="status.allow_public_register">
-          <button class="auth-tab-btn" :class="{ active: mode === 'login' }" @click="switchMode('login')">账号密码登录</button>
-          <button class="auth-tab-btn" :class="{ active: mode === 'register' }" @click="switchMode('register')">注册新租户</button>
-        </div>
-        <h2 v-else style="margin: 0 0 16px; font-size: 18px; color: #f8fafc">账号密码登录</h2>
+        <template v-if="!pendingOAuth">
+          <div class="auth-tabs" v-if="status.allow_public_register">
+            <button class="auth-tab-btn" :class="{ active: mode === 'login' }" @click="switchMode('login')">账号密码登录</button>
+            <button class="auth-tab-btn" :class="{ active: mode === 'register' }" @click="switchMode('register')">注册新租户</button>
+          </div>
+          <h2 v-else style="margin: 0 0 16px; font-size: 18px; color: #f8fafc">账号密码登录</h2>
+        </template>
+        <template v-else>
+          <div class="row" style="justify-content: space-between; margin-bottom: 12px">
+            <h2 style="margin: 0; font-size: 18px; color: #f8fafc">首次统一身份登录 · 账号关联</h2>
+            <button class="btn btn-sm" @click="cancelPendingOAuth">返回</button>
+          </div>
+          <div class="banner banner-info" style="font-size: 12px; margin-bottom: 14px">
+            已通过 <strong>{{ pendingOAuth.provider || 'OIDC' }}</strong> 认证：
+            <strong class="mono">{{ pendingOAuth.email || pendingOAuth.username || pendingOAuth.name }}</strong>
+          </div>
+          <div v-if="pendingOAuth.allow_new_user_registration" class="auth-tabs" style="margin-bottom: 14px">
+            <button class="auth-tab-btn" :class="{ active: oauthMode === 'bind' }" @click="oauthMode = 'bind'; err = ''">绑定已有本地账号</button>
+            <button class="auth-tab-btn" :class="{ active: oauthMode === 'register' }" @click="oauthMode = 'register'; err = ''">注册新账号</button>
+          </div>
+          <div v-else class="banner banner-warn" style="font-size: 12px; margin-bottom: 14px">
+            管理员已关闭新用户注册，请绑定已有本地账号或联系管理员。
+          </div>
+
+          <template v-if="oauthMode === 'bind' || !pendingOAuth.allow_new_user_registration">
+            <div class="field">
+              <label>已有本地用户名或邮箱</label>
+              <input class="input" v-model.trim="oauthBindForm.username" placeholder="请输入本地账号用户名或邮箱" autocomplete="username" />
+            </div>
+            <div class="field">
+              <label>本地登录密码</label>
+              <input class="input" type="password" v-model="oauthBindForm.password" placeholder="验证本地密码以完成绑定" autocomplete="current-password" @keyup.enter="submitOAuthBind" />
+            </div>
+            <div v-if="err" class="banner banner-danger">{{ err }}</div>
+            <button class="btn btn-primary" style="width: 100%; padding: 11px; font-size: 14px; font-weight: 600" @click="submitOAuthBind" :disabled="loading">
+              {{ loading ? '绑定中...' : '验证并绑定账号' }}
+            </button>
+          </template>
+          <template v-else>
+            <div class="field">
+              <label>设置新用户名</label>
+              <input class="input mono" v-model.trim="oauthRegForm.username" placeholder="3~32 位字母/数字/下划线" />
+            </div>
+            <div class="field">
+              <label>认证邮箱（来自 SSO）</label>
+              <input class="input mono" :value="pendingOAuth.email" disabled />
+            </div>
+            <div v-if="err" class="banner banner-danger">{{ err }}</div>
+            <button class="btn btn-primary" style="width: 100%; padding: 11px; font-size: 14px; font-weight: 600" @click="submitOAuthRegister" :disabled="loading">
+              {{ loading ? '创建中...' : '使用 SSO 身份注册新账号' }}
+            </button>
+          </template>
+        </template>
+
+        <template v-if="!pendingOAuth">
 
         <div v-if="mode === 'register'" class="banner banner-info" style="font-size: 12px">
           注册即分配独立租户空间、专属 <span class="mono">JOIN_TOKEN</span> 与 <span class="mono">API_KEY</span>
@@ -136,13 +186,27 @@
         <button class="btn btn-primary" style="width: 100%; padding: 11px; font-size: 14px; font-weight: 600" @click="submit" :disabled="loading">
           {{ loading ? '正在提交验证...' : mode === 'login' ? '立即登录' : '验证并注册账号' }}
         </button>
+
+        <div style="margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border); text-align: center">
+          <a
+            :href="ssoLoginUrl"
+            class="btn"
+            style="display: inline-flex; width: 100%; justify-content: center; padding: 10px; font-size: 13.5px; text-decoration: none; box-sizing: border-box"
+          >
+            Sign in with Unified SSO · 统一身份登录
+          </a>
+          <div v-if="status.oauth && !status.oauth.enabled" class="muted" style="font-size: 11px; margin-top: 6px">
+            SSO 尚未配置参数时，请先使用本地账号登录并在管理台配置
+          </div>
+        </div>
+        </template>
       </section>
     </div>
   </div>
 </template>
 
 <script setup>
-import { onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { apiFetch } from '../../api'
 
 const props = defineProps({ status: { type: Object, default: () => ({}) } })
@@ -156,6 +220,16 @@ const emailTip = ref('')
 const err = ref('')
 const captchaSvg = ref('')
 const announcements = ref([])
+const pendingOAuth = ref(null)
+const pendingOAuthToken = ref('')
+const oauthMode = ref('bind')
+const oauthBindForm = reactive({ username: '', password: '' })
+const oauthRegForm = reactive({ username: '' })
+const ssoLoginUrl = computed(() => {
+  const path = typeof window !== 'undefined' ? `${window.location.pathname}${window.location.search}` : '/'
+  const safeReturn = path.startsWith('/') && !path.startsWith('//') ? path : '/'
+  return `/login?returnTo=${encodeURIComponent(safeReturn)}`
+})
 let cdTimer = null
 
 const form = reactive({
@@ -292,8 +366,110 @@ async function submit() {
   }
 }
 
+function cleanAuthQueryParams() {
+  if (typeof window === 'undefined' || !window.history?.replaceState) return
+  const url = new URL(window.location.href)
+  url.searchParams.delete('oauth_token')
+  url.searchParams.delete('oauth_pending')
+  url.searchParams.delete('oauth_error')
+  window.history.replaceState({}, '', url.pathname + url.search + url.hash)
+}
+
+function cancelPendingOAuth() {
+  pendingOAuth.value = null
+  pendingOAuthToken.value = ''
+  err.value = ''
+  cleanAuthQueryParams()
+}
+
+async function loadPendingOAuth(tok) {
+  loading.value = true
+  err.value = ''
+  try {
+    const res = await apiFetch(`/api/auth/oauth/pending?token=${encodeURIComponent(tok)}`)
+    pendingOAuth.value = res
+    pendingOAuthToken.value = tok
+    oauthRegForm.username = res.username || (res.email ? String(res.email).split('@')[0] : '')
+    oauthMode.value = res.allow_new_user_registration ? 'bind' : 'bind'
+  } catch (e) {
+    err.value = e.message || 'OIDC 登录状态已过期'
+    cleanAuthQueryParams()
+  } finally {
+    loading.value = false
+  }
+}
+
+async function submitOAuthBind() {
+  if (loading.value) return
+  if (!oauthBindForm.username || !oauthBindForm.password) {
+    err.value = '请输入已有本地账号用户名和密码'
+    return
+  }
+  loading.value = true
+  err.value = ''
+  try {
+    const res = await apiFetch('/api/auth/oauth/bind', {
+      method: 'POST',
+      body: JSON.stringify({
+        pending_token: pendingOAuthToken.value,
+        username: oauthBindForm.username,
+        password: oauthBindForm.password,
+      }),
+    })
+    localStorage.setItem('saas_token', res.token)
+    cleanAuthQueryParams()
+    emit('authenticated', res)
+  } catch (e) {
+    err.value = e.message || '绑定失败'
+  } finally {
+    loading.value = false
+  }
+}
+
+async function submitOAuthRegister() {
+  if (loading.value) return
+  if (!oauthRegForm.username || oauthRegForm.username.length < 3) {
+    err.value = '用户名至少 3 个字符'
+    return
+  }
+  loading.value = true
+  err.value = ''
+  try {
+    const res = await apiFetch('/api/auth/oauth/register', {
+      method: 'POST',
+      body: JSON.stringify({
+        pending_token: pendingOAuthToken.value,
+        username: oauthRegForm.username,
+      }),
+    })
+    localStorage.setItem('saas_token', res.token)
+    cleanAuthQueryParams()
+    emit('authenticated', res)
+  } catch (e) {
+    err.value = e.message || '注册失败'
+  } finally {
+    loading.value = false
+  }
+}
+
 onMounted(() => {
   const params = new URLSearchParams(window.location.search)
+  const oauthTok = params.get('oauth_token')
+  if (oauthTok) {
+    localStorage.setItem('saas_token', oauthTok)
+    cleanAuthQueryParams()
+    emit('authenticated', { token: oauthTok })
+    return
+  }
+  const oauthErr = params.get('oauth_error')
+  if (oauthErr) {
+    err.value = `统一身份登录失败：${oauthErr}`
+    cleanAuthQueryParams()
+  }
+  const oauthPending = params.get('oauth_pending')
+  if (oauthPending) {
+    loadPendingOAuth(oauthPending)
+  }
   const refCode = (params.get('ref') || params.get('invite') || '').trim().toUpperCase()
   if (refCode) {
     form.invite_code = refCode

@@ -14,6 +14,10 @@ import (
 
 func (s *Server) handleAdminGetSettings(w http.ResponseWriter, r *http.Request) {
 	all := s.store.GetAllSettings()
+	if all["oauth_client_secret"] != "" {
+		all["has_oauth_client_secret"] = "1"
+	}
+	delete(all, "oauth_client_secret")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"settings":   all,
 		"public_url": s.cfg.PublicURL,
@@ -29,10 +33,11 @@ func (s *Server) handleAdminSaveSettings(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	for k, v := range body {
-		if strings.TrimSpace(k) == "" {
+		trimmed := strings.TrimSpace(k)
+		if trimmed == "" || trimmed == "oauth_client_secret" || trimmed == "has_oauth_client_secret" {
 			continue
 		}
-		_ = s.store.SetSetting(k, fmt.Sprintf("%v", v))
+		_ = s.store.SetSetting(trimmed, fmt.Sprintf("%v", v))
 	}
 	if pub, ok := body["hub_public_url"].(string); ok {
 		s.cfg.PublicURL = strings.TrimRight(strings.TrimSpace(pub), "/")
@@ -91,6 +96,13 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAdminListUsers(w http.ResponseWriter, r *http.Request) {
 	users, _ := s.store.ListUsers()
+	oauthMap, _ := s.store.ListAllOAuthIdentities()
+	for i := range users {
+		users[i].HasLocalPassword = users[i].PasswordHash != ""
+		if ids, ok := oauthMap[users[i].ID]; ok {
+			users[i].OAuthIdentities = ids
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"users": users})
 }
 
@@ -407,31 +419,7 @@ func (s *Server) handleAdminDeleteRecharge(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted"})
 }
 
-// --- System Cache & GeoIP ---
-
-func (s *Server) handleCacheStatus(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.cache.Status())
-}
-
-func (s *Server) handleCacheTest(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		RedisURL string `json:"redis_url"`
-	}
-	_ = decodeJSON(r, &body)
-	ok, msg, latency := s.cache.TestTarget(body.RedisURL)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": ok, "message": msg, "latency_ms": latency})
-}
-
-func (s *Server) handleCacheReload(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		RedisURL string `json:"redis_url"`
-	}
-	_ = decodeJSON(r, &body)
-	s.cfg.Bootstrap.RedisURL = strings.TrimSpace(body.RedisURL)
-	_ = s.cfg.SaveBootstrap()
-	st := s.cache.Reload(s.cfg.Bootstrap.RedisURL)
-	writeJSON(w, http.StatusOK, map[string]any{"status": st})
-}
+// --- System GeoIP (Cache endpoints moved to oidc_docs_router.go) ---
 
 func (s *Server) handleGeoIPStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.geoip.Status())

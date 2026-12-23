@@ -6,6 +6,7 @@ import (
 	"strconv"
 
 	"github.com/wimotek/hubcore/pkg/chromiumsync"
+	"github.com/wimotek/hubcore/pkg/oidcauth"
 )
 
 // UnitsPerYuan represents 1.0000 CNY = 10000 units (zero floating-point drift).
@@ -116,8 +117,10 @@ type User struct {
 	LastMonthlyClaimYM     string `json:"last_monthly_claim_ym"`
 	APIKey                 string `json:"api_key,omitempty"`
 	ClusterJoinToken       string `json:"cluster_join_token,omitempty"`
-	CreatedAt              string `json:"created_at"`
-	LastLoginAt            string `json:"last_login_at"`
+	CreatedAt              string                    `json:"created_at"`
+	LastLoginAt            string                    `json:"last_login_at"`
+	HasLocalPassword       bool                      `json:"has_local_password"`
+	OAuthIdentities        []oidcauth.IdentityRecord `json:"oauth_identities,omitempty"`
 }
 
 // FillComputed populates human-readable yuan strings and optionally strips secrets.
@@ -128,6 +131,7 @@ func (u *User) FillComputed(includeSecrets bool) User {
 	cp.TotalSpentYuan = UnitsToYuanStr(cp.TotalSpentUnits)
 	cp.TotalEarnedYuan = UnitsToYuanStr(cp.TotalEarnedUnits)
 	cp.SelfReverseBilledYuan = UnitsToYuanStr(cp.SelfReverseBilledUnits)
+	cp.HasLocalPassword = cp.PasswordHash != ""
 	if !includeSecrets {
 		cp.APIKey = ""
 		cp.ClusterJoinToken = ""

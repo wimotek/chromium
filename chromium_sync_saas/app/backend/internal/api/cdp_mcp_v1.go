@@ -10,6 +10,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/wimotek/chromium-sync-saas/internal/store"
+	"github.com/wimotek/hubcore/pkg/cdprouter"
 	"github.com/wimotek/hubcore/pkg/chromiumsync"
 	"github.com/wimotek/hubcore/pkg/edgeagent"
 	"github.com/wimotek/hubcore/pkg/hubnet"
@@ -44,6 +45,12 @@ func (s *Server) handleV1Nodes(w http.ResponseWriter, r *http.Request) {
 		scope = "all"
 	}
 	access := hubnet.ResolveHubAccessInfo(r, s.cfg.PublicURL, s.cfg.SSLEnabled, s.cfg.Port)
+	cands, _, _ := s.tenantCandidates(u, scope, strings.TrimSpace(r.URL.Query().Get("group")))
+	snaps := s.router.Snapshot(cands)
+	snapMap := make(map[int64]cdprouter.NodeSnapshot, len(snaps))
+	for _, sn := range snaps {
+		snapMap[sn.ID] = sn
+	}
 	out := make([]map[string]any, 0)
 
 	if scope == "all" || scope == "own" {
@@ -52,6 +59,7 @@ func (s *Server) handleV1Nodes(w http.ResponseWriter, r *http.Request) {
 			if n.APIEnabled != 1 || strings.EqualFold(n.ClientType, "android") {
 				continue
 			}
+			sn := snapMap[n.ID]
 			out = append(out, map[string]any{
 				"id":                 n.ID,
 				"name":               n.Name,
@@ -61,6 +69,11 @@ func (s *Server) handleV1Nodes(w http.ResponseWriter, r *http.Request) {
 				"active_lease_count": n.ActiveLeaseCount,
 				"cookie_locked":      n.ActiveLeaseCount > 0,
 				"region":             n.ShareRegion,
+				"health_score":       sn.HealthScore,
+				"circuit_state":      sn.CircuitState,
+				"avg_latency_ms":     sn.AvgLatencyMs,
+				"active_conns":       sn.ActiveConns,
+				"weight":             sn.Weight,
 				"cdp_http":           fmt.Sprintf("%s/cdp/%d", access.BaseURL, n.ID),
 				"cdp_ws":             fmt.Sprintf("%s/cdp/%d/ws", access.WSBaseURL, n.ID),
 			})
@@ -77,6 +90,7 @@ func (s *Server) handleV1Nodes(w http.ResponseWriter, r *http.Request) {
 			if n == nil || n.Enabled != 1 {
 				continue
 			}
+			sn := snapMap[n.ID]
 			out = append(out, map[string]any{
 				"id":                   n.ID,
 				"name":                 n.ShareTitle,
@@ -86,12 +100,38 @@ func (s *Server) handleV1Nodes(w http.ResponseWriter, r *http.Request) {
 				"online":               s.tunnel.IsConnected(n.ID),
 				"cookie_locked":        true,
 				"region":               n.ShareRegion,
+				"health_score":         sn.HealthScore,
+				"circuit_state":        sn.CircuitState,
+				"avg_latency_ms":       sn.AvgLatencyMs,
+				"active_conns":         sn.ActiveConns,
+				"weight":               sn.Weight,
 				"cdp_http":             fmt.Sprintf("%s/cdp/%d", access.BaseURL, n.ID),
 				"cdp_ws":               fmt.Sprintf("%s/cdp/%d/ws", access.WSBaseURL, n.ID),
 			})
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"nodes": out, "count": len(out)})
+
+	resp := map[string]any{
+		"nodes":      out,
+		"count":      len(out),
+		"strategies": cdprouter.AllStrategies,
+		"gateway": map[string]any{
+			"cdp_http":  access.BaseURL + "/cdp/gateway",
+			"cdp_ws":    access.WSBaseURL + "/cdp/gateway/ws",
+			"mcp":       access.BaseURL + "/mcp",
+			"llms_txt":  access.BaseURL + "/llms.txt",
+			"openapi":   access.BaseURL + "/openapi.json",
+			"docs_html": access.BaseURL + "/docs",
+		},
+	}
+	if strat := strings.TrimSpace(r.URL.Query().Get("strategy")); strat != "" {
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+		if _, _, sel, err := s.selectTenantNode(ctx, u, scope, strings.TrimSpace(r.URL.Query().Get("group")), strat, s.extractSessionID(r), 0, true); err == nil {
+			resp["recommended"] = sel
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleV1GetCookies(w http.ResponseWriter, r *http.Request) {
@@ -250,8 +290,20 @@ func (s *Server) handleCDPWebSocket(w http.ResponseWriter, r *http.Request) {
 		writeError(w, code, msg)
 		return
 	}
+	if allowed, cState := s.router.IsCircuitAllowed(node.ID); !allowed {
+		w.Header().Set("X-CDP-Circuit-State", string(cState))
+		writeError(w, http.StatusServiceUnavailable, fmt.Sprintf("节点 #%d 当前处于熔断状态 (%s)，请切换节点或使用 /cdp/gateway 统一入口", node.ID, cState))
+		return
+	}
+	w.Header().Set("X-CDP-Node-Id", fmt.Sprintf("%d", node.ID))
+	w.Header().Set("X-CDP-Strategy", "manual")
+	s.relaySaaSCDPWebSocket(w, r, node, lease)
+}
+
+func (s *Server) relaySaaSCDPWebSocket(w http.ResponseWriter, r *http.Request, node *store.Node, lease *store.NodeLease) {
 	sess := s.tunnel.GetSession(node.ID)
 	if sess == nil {
+		s.router.RecordFailure(node.ID, "tunnel offline")
 		writeError(w, http.StatusBadGateway, "目标节点当前离线")
 		return
 	}
@@ -269,12 +321,15 @@ func (s *Server) handleCDPWebSocket(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	targetPath := strings.TrimSpace(r.URL.Query().Get("target"))
+	openStart := time.Now()
 	if _, err := sess.SendCommand(r.Context(), "cdp_ws_open", map[string]any{
 		"stream_id": streamID,
 		"target":    targetPath,
 	}, 10*time.Second); err != nil {
+		s.router.RecordFailure(node.ID, "cdp_ws_open: "+err.Error())
 		return
 	}
+	s.router.RecordSuccess(node.ID, time.Since(openStart).Milliseconds())
 
 	var leaseID int64
 	if lease != nil {
@@ -387,7 +442,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		if args == nil {
 			args = map[string]any{}
 		}
-		res, err := s.execMCPTool(r.Context(), u, name, args)
+		res, err := s.execMCPTool(r.Context(), u, sessionID, name, args)
 		if err != nil {
 			reply(map[string]any{
 				"isError": true,
@@ -404,54 +459,128 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) execMCPTool(ctx context.Context, u *store.User, name string, args map[string]any) (any, error) {
+func (s *Server) execMCPTool(ctx context.Context, u *store.User, sessionID, name string, args map[string]any) (any, error) {
 	switch name {
 	case "list_nodes":
+		cands, _, _ := s.tenantCandidates(u, argString(args, "scope"), argString(args, "group"))
+		snaps := s.router.Snapshot(cands)
+		snapMap := make(map[int64]cdprouter.NodeSnapshot, len(snaps))
+		for _, sn := range snaps {
+			snapMap[sn.ID] = sn
+		}
 		own, _ := s.store.ListNodes(u.ID)
 		leases, _ := s.store.ListLeases(u.ID, true)
 		items := make([]map[string]any, 0)
 		for _, n := range own {
 			if n.APIEnabled == 1 && !strings.EqualFold(n.ClientType, "android") {
-				items = append(items, map[string]any{"id": n.ID, "name": n.Name, "role": "owner", "online": s.tunnel.IsConnected(n.ID), "region": n.ShareRegion})
+				sn := snapMap[n.ID]
+				items = append(items, map[string]any{
+					"id":             n.ID,
+					"name":           n.Name,
+					"role":           "owner",
+					"online":         s.tunnel.IsConnected(n.ID),
+					"region":         n.ShareRegion,
+					"health_score":   sn.HealthScore,
+					"circuit_state":  sn.CircuitState,
+					"avg_latency_ms": sn.AvgLatencyMs,
+					"active_conns":   sn.ActiveConns,
+				})
 			}
 		}
 		for _, l := range leases {
 			if l.BuyerID == u.ID {
-				items = append(items, map[string]any{"id": l.NodeID, "role": "leased", "lease_id": l.ID, "online": s.tunnel.IsConnected(l.NodeID)})
+				sn := snapMap[l.NodeID]
+				items = append(items, map[string]any{
+					"id":             l.NodeID,
+					"role":           "leased",
+					"lease_id":       l.ID,
+					"online":         s.tunnel.IsConnected(l.NodeID),
+					"health_score":   sn.HealthScore,
+					"circuit_state":  sn.CircuitState,
+					"avg_latency_ms": sn.AvgLatencyMs,
+					"active_conns":   sn.ActiveConns,
+				})
 			}
 		}
-		return map[string]any{"nodes": items}, nil
+		return map[string]any{"nodes": items, "strategies": cdprouter.AllStrategies}, nil
+
+	case "pick_node":
+		sid := argString(args, "session_id")
+		if sid == "" {
+			sid = sessionID
+		}
+		node, lease, sel, err := s.selectTenantNode(ctx, u, argString(args, "scope"), argString(args, "group"), argString(args, "strategy"), sid, argInt64(args, "preferred_node_id"), true)
+		if err != nil {
+			return nil, err
+		}
+		role := "owner"
+		if lease != nil {
+			role = "leased"
+		}
+		return map[string]any{
+			"node_id":    node.ID,
+			"name":       node.Name,
+			"role":       role,
+			"session_id": sid,
+			"routing":    sel,
+		}, nil
 
 	case "browse_page", "capture_screenshot", "execute_javascript":
+		sid := argString(args, "session_id")
+		if sid == "" {
+			sid = sessionID
+		}
 		nodeID := argInt64(args, "node_id")
-		node, lease, isOwner, msg, _ := s.resolveAuthorizedNode(u, nodeID)
-		if node == nil {
-			return nil, fmt.Errorf("%s", msg)
+		var (
+			node    *store.Node
+			lease   *store.NodeLease
+			isOwner bool
+			routing *cdprouter.SelectResult
+		)
+		if nodeID > 0 {
+			var msg string
+			node, lease, isOwner, msg, _ = s.resolveAuthorizedNode(u, nodeID)
+			if node == nil {
+				return nil, fmt.Errorf("%s", msg)
+			}
+			if allowed, cState := s.router.IsCircuitAllowed(node.ID); !allowed {
+				return nil, fmt.Errorf("节点 #%d 当前熔断 (%s)，请省略 node_id 让网关自动故障转移", node.ID, cState)
+			}
+		} else {
+			var err error
+			node, lease, routing, err = s.selectTenantNode(ctx, u, argString(args, "scope"), argString(args, "group"), argString(args, "strategy"), sid, 0, true)
+			if err != nil {
+				return nil, err
+			}
+			isOwner = node.OwnerID == u.ID && lease == nil
 		}
 		// Tenant privacy enforcement: rented nodes ALWAYS force isolated incognito BrowserContext (with_cookies=false)
-		isolated := !isOwner || node.ActiveLeaseCount > 0
-		if lease != nil {
-			isolated = true
-		}
+		isolated := !isOwner || node.ActiveLeaseCount > 0 || lease != nil
 		payload := map[string]any{
-			"url":            args["url"],
-			"script":         args["script"],
-			"isolated":       isolated,
-			"with_cookies":   !isolated,
-			"wait_ms":        args["wait_ms"],
-			"selector":       args["selector"],
-			"full_page":      args["full_page"],
+			"url":          args["url"],
+			"script":       args["script"],
+			"isolated":     isolated,
+			"with_cookies": !isolated,
+			"wait_ms":      args["wait_ms"],
+			"selector":     args["selector"],
+			"full_page":    args["full_page"],
 		}
 		cctx, cancel := context.WithTimeout(ctx, 35*time.Second)
 		defer cancel()
 		action := "mcp_" + name
+		start := time.Now()
 		resp, err := s.tunnel.SendCommand(cctx, node.ID, action, payload, 35*time.Second)
 		if err != nil {
+			s.router.RecordFailure(node.ID, err.Error())
 			return nil, err
 		}
+		s.router.RecordSuccess(node.ID, time.Since(start).Milliseconds())
 		if lease != nil {
 			raw, _ := json.Marshal(resp)
 			s.store.AddLeaseConsumedBytes(lease.ID, int64(len(raw)))
+		}
+		if routing != nil {
+			resp["wimotek_routing"] = routing
 		}
 		return resp, nil
 
@@ -504,12 +633,21 @@ func argInt64(args map[string]any, key string) int64 {
 	return 0
 }
 
+func argString(args map[string]any, key string) string {
+	if v, ok := args[key].(string); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
 func mcpSaaSToolDefs() []map[string]any {
+	strategyProp := map[string]any{"type": "string", "enum": []string{"random", "round_robin", "weighted_round_robin", "least_connections", "health_first"}, "description": "选路策略"}
 	return []map[string]any{
-		{"name": "list_nodes", "description": "列出当前租户自有及正在租用的在线浏览器节点", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{}}},
-		{"name": "browse_page", "description": "在指定节点访问网页并提取正文（租用节点强制使用隔离隐身上下文）", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"node_id": map[string]any{"type": "integer"}, "url": map[string]any{"type": "string"}}, "required": []string{"node_id", "url"}}},
-		{"name": "capture_screenshot", "description": "在指定节点截取网页截图（Base64 PNG）", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"node_id": map[string]any{"type": "integer"}, "url": map[string]any{"type": "string"}, "full_page": map[string]any{"type": "boolean"}}, "required": []string{"node_id", "url"}}},
-		{"name": "execute_javascript", "description": "在指定节点执行页面 JavaScript 并返回结果", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"node_id": map[string]any{"type": "integer"}, "url": map[string]any{"type": "string"}, "script": map[string]any{"type": "string"}}, "required": []string{"node_id", "script"}}},
+		{"name": "list_nodes", "description": "列出当前租户自有及正在租用的在线浏览器节点（含健康度评分、熔断状态与平均延迟）", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"scope": map[string]any{"type": "string"}, "group": map[string]any{"type": "string"}}}},
+		{"name": "pick_node", "description": "基于可观测策略、连接前探活、熔断器与会话粘滞选择最佳租户节点", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"strategy": strategyProp, "session_id": map[string]any{"type": "string"}, "scope": map[string]any{"type": "string"}, "group": map[string]any{"type": "string"}}}},
+		{"name": "browse_page", "description": "访问网页并提取正文（省略 node_id 则走统一网关自动选路与故障转移；租用节点强制隔离隐身）", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"node_id": map[string]any{"type": "integer"}, "url": map[string]any{"type": "string"}, "strategy": strategyProp, "session_id": map[string]any{"type": "string"}, "group": map[string]any{"type": "string"}}, "required": []string{"url"}}},
+		{"name": "capture_screenshot", "description": "截取网页截图（Base64 PNG，支持统一网关粘滞与自动故障转移）", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"node_id": map[string]any{"type": "integer"}, "url": map[string]any{"type": "string"}, "full_page": map[string]any{"type": "boolean"}, "strategy": strategyProp, "session_id": map[string]any{"type": "string"}}, "required": []string{"url"}}},
+		{"name": "execute_javascript", "description": "执行页面 JavaScript 并返回结果（省略 node_id 可走统一网关选路）", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"node_id": map[string]any{"type": "integer"}, "url": map[string]any{"type": "string"}, "script": map[string]any{"type": "string"}, "strategy": strategyProp, "session_id": map[string]any{"type": "string"}}, "required": []string{"script"}}},
 		{"name": "get_node_cookies", "description": "获取自有空闲节点的 Cookie（严禁访问租用节点或出租中节点）", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"node_id": map[string]any{"type": "integer"}}, "required": []string{"node_id"}}},
 		{"name": "sync_cookies", "description": "执行当前租户的 Cookie 同步策略（自动跳过出租中节点）", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"policy_id": map[string]any{"type": "integer"}}}},
 		{"name": "get_wallet_status", "description": "查询当前租户钱包余额、自有节点数和活跃租约数", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{}}},

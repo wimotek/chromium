@@ -21,8 +21,10 @@ import (
 	"github.com/wimotek/chromium-sync-saas/internal/tunnel"
 	"github.com/wimotek/chromium-sync-saas/webui"
 	"github.com/wimotek/hubcore/pkg/cache"
+	"github.com/wimotek/hubcore/pkg/cdprouter"
 	"github.com/wimotek/hubcore/pkg/edgeagent"
 	"github.com/wimotek/hubcore/pkg/hubnet"
+	"github.com/wimotek/hubcore/pkg/oidcauth"
 )
 
 type ctxKey string
@@ -40,6 +42,8 @@ type Server struct {
 	notify   *notify.Service
 	geoip    *geoip.Service
 	tickets  *edgeagent.SessionTicketManager
+	oidc     *oidcauth.Client
+	router   *cdprouter.Router
 	upgrader websocket.Upgrader
 	mux      *http.ServeMux
 }
@@ -77,6 +81,8 @@ func NewServer(
 		},
 		mux: http.NewServeMux(),
 	}
+	s.oidc = oidcauth.NewClient(s.buildOIDCConfigFromStore())
+	s.router = cdprouter.New(s.buildRouterConfigFromStore(), cm)
 	s.registerRoutes()
 	return s
 }
@@ -104,6 +110,16 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("GET /api/referrals/overview", s.requireUser(s.handleReferralOverview))
 	m.HandleFunc("POST /api/profile/rotate-credentials", s.requireUser(s.handleRotateCredentials))
 	m.HandleFunc("POST /api/user/password", s.requireUser(s.handleChangePassword))
+
+	// wimotek/Oauth Unified SSO (OIDC 1.0 + PKCE S256)
+	m.HandleFunc("GET /login", s.handleOIDCLogin)
+	m.HandleFunc("GET /auth/callback", s.handleOIDCCallback)
+	m.HandleFunc("GET /auth/callback/", s.handleOIDCCallback)
+	m.HandleFunc("GET /logout", s.handleOIDCLogout)
+	m.HandleFunc("POST /logout", s.handleOIDCLogout)
+	m.HandleFunc("GET /api/auth/oauth/pending", s.handleOIDCPending)
+	m.HandleFunc("POST /api/auth/oauth/bind", s.handleOIDCBind)
+	m.HandleFunc("POST /api/auth/oauth/register", s.handleOIDCRegister)
 
 	// Announcements
 	m.HandleFunc("GET /api/announcements/public", s.handlePublicAnnouncements)
@@ -201,15 +217,31 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("GET /api/system/cache/status", s.requireAdmin(s.handleCacheStatus))
 	m.HandleFunc("POST /api/system/cache/test", s.requireAdmin(s.handleCacheTest))
 	m.HandleFunc("POST /api/system/cache/reload", s.requireAdmin(s.handleCacheReload))
+	m.HandleFunc("POST /api/system/cache/reconnect", s.requireAdmin(s.handleCacheReconnect))
+	m.HandleFunc("POST /api/system/cache/flush", s.requireAdmin(s.handleCacheFlush))
+	m.HandleFunc("GET /api/admin/oauth/settings", s.requireAdmin(s.handleAdminGetOAuthSettings))
+	m.HandleFunc("POST /api/admin/oauth/settings", s.requireAdmin(s.handleAdminUpdateOAuthSettings))
+	m.HandleFunc("DELETE /api/admin/users/{uid}/oauth/{provider}/{sub}", s.requireAdmin(s.handleAdminUnlinkUserOAuth))
+	m.HandleFunc("POST /api/admin/router/settings", s.requireAdmin(s.handleAdminUpdateRouterSettings))
+	m.HandleFunc("POST /api/admin/router/reset-circuit", s.requireAdmin(s.handleAdminResetCircuit))
 	m.HandleFunc("GET /api/admin/geoip/status", s.requireAdmin(s.handleGeoIPStatus))
 	m.HandleFunc("POST /api/admin/geoip/update", s.requireAdmin(s.handleGeoIPUpdate))
 
-	// Open API v1, CDP Gateway & Native MCP Streamable HTTP
+	// Open API v1, CDP Gateway (Mode 1 Unified + Mode 2 Self-Pick) & Native MCP Streamable HTTP
 	m.HandleFunc("GET /api/v1/nodes", s.requireAPIUser(s.handleV1Nodes))
 	m.HandleFunc("GET /api/v1/nodes/{id}/cookies", s.requireAPIUser(s.handleV1GetCookies))
 	m.HandleFunc("POST /api/v1/nodes/{id}/cookies", s.requireAPIUser(s.handleV1SetCookies))
 	m.HandleFunc("POST /api/v1/sync", s.requireAPIUser(s.handleV1Sync))
+	m.HandleFunc("GET /api/v1/router/status", s.requireAPIUser(s.handleRouterStatus))
+	m.HandleFunc("POST /api/v1/router/pick", s.requireAPIUser(s.handleRouterPick))
 
+	// Mode 1: Unified CDP Gateway
+	m.HandleFunc("GET /cdp/gateway/json/version", s.requireAPIUser(s.handleCDPGatewayVersion))
+	m.HandleFunc("GET /cdp/gateway/json/list", s.requireAPIUser(s.handleCDPGatewayList))
+	m.HandleFunc("GET /cdp/gateway/json", s.requireAPIUser(s.handleCDPGatewayList))
+	m.HandleFunc("GET /cdp/gateway/ws", s.requireAPIUser(s.handleCDPGatewayWS))
+
+	// Mode 2: Direct node selection
 	m.HandleFunc("GET /cdp/{id}/json/version", s.requireAPIUser(s.handleCDPVersion))
 	m.HandleFunc("GET /cdp/{id}/json/list", s.requireAPIUser(s.handleCDPList))
 	m.HandleFunc("GET /cdp/{id}/json", s.requireAPIUser(s.handleCDPList))
@@ -221,6 +253,14 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("POST /mcp/", s.requireAPIUser(s.handleMCP))
 	m.HandleFunc("GET /mcp/", s.requireAPIUser(s.handleMCP))
 	m.HandleFunc("DELETE /mcp/", s.requireAPIUser(s.handleMCP))
+
+	// Public AI-Accessible API Documentation
+	m.HandleFunc("GET /llms.txt", s.handleLLMsTxt)
+	m.HandleFunc("GET /llms-full.txt", s.handleLLMsFullTxt)
+	m.HandleFunc("GET /openapi.json", s.handleOpenAPI)
+	m.HandleFunc("GET /.well-known/mcp.json", s.handleMCPManifest)
+	m.HandleFunc("GET /api/docs/ai", s.handleAIDocsJSON)
+	m.HandleFunc("GET /docs", s.handleDocsHTML)
 
 	// Frontend SPA
 	m.HandleFunc("/", s.handleSPA)
@@ -241,7 +281,8 @@ func (s *Server) securityAndRateLimitMiddleware(next http.Handler) http.Handler 
 			if strings.Contains(origin, r.Host) || (s.cfg.PublicURL != "" && strings.HasPrefix(s.cfg.PublicURL, origin)) {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Set("Vary", "Origin")
-				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, Mcp-Session-Id")
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, Mcp-Session-Id, X-Session-Id")
+				w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id, X-CDP-Node-Id, X-CDP-Strategy, X-CDP-Sticky-Hit, X-CDP-Circuit-State, X-CDP-Failover-From, X-CDP-Session-Reset")
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 			}
 		}

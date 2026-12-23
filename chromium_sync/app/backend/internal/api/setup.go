@@ -45,12 +45,13 @@ func (s *Server) handleSetupTestRedis(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "Invalid Redis payload")
 		return
 	}
-	ok, msg, latencyMs := s.cache.TestTarget(req.RedisURL)
+	ok, msg, latencyMs, info := s.cache.TestTargetDetailed(req.RedisURL)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":         ok,
 		"success":    ok,
 		"message":    msg,
 		"latency_ms": latencyMs,
+		"redis_info": info,
 	})
 }
 
@@ -150,41 +151,6 @@ func (s *Server) handleRuntimeInfo(w http.ResponseWriter, r *http.Request) {
 		"hub_url":       access.BaseURL,
 		"ws_url":        access.WSBaseURL,
 		"serve_frontend": s.cfg.ServeFrontend,
-	})
-}
-
-func (s *Server) handleCacheStatus(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.cache.Status())
-}
-
-func (s *Server) handleCacheTest(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		RedisURL string `json:"redis_url"`
-	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "Invalid JSON")
-		return
-	}
-	ok, msg, ms := s.cache.TestTarget(req.RedisURL)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":         ok,
-		"success":    ok,
-		"message":    msg,
-		"latency_ms": ms,
-	})
-}
-
-func (s *Server) handleCacheReload(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		RedisURL string `json:"redis_url"`
-	}
-	_ = decodeJSON(r, &req)
-	s.cfg.Bootstrap.RedisURL = strings.TrimSpace(req.RedisURL)
-	_ = s.cfg.SaveBootstrap()
-	st := s.cache.Reload(s.cfg.Bootstrap.RedisURL)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"success": true,
-		"status":  st,
 	})
 }
 

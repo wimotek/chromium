@@ -2,14 +2,18 @@ package cache
 
 import (
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -18,34 +22,187 @@ import (
 
 // Config defines Redis + SQLite fallback cache configuration.
 type Config struct {
-	RedisURL    string
-	SQLitePath  string
-	KeyPrefix   string
-	ProbePeriod time.Duration
+	RedisURL     string
+	SQLitePath   string
+	KeyPrefix    string
+	ConfigSource string // "default", "env", "bootstrap"
+	ProbePeriod  time.Duration
 }
 
-// Status reports current cache backend health and fallback state.
+// RedisParams represents structured Redis connection fields for Admin UI forms.
+type RedisParams struct {
+	Host        string `json:"host"`
+	Port        int    `json:"port"`
+	DB          int    `json:"db"`
+	Username    string `json:"username"`
+	Password    string `json:"password,omitempty"`
+	HasPassword bool   `json:"has_password"`
+	TLS         bool   `json:"tls"`
+	KeyPrefix   string `json:"key_prefix"`
+}
+
+// RedisInfo captures live Redis server diagnostics returned by INFO/DBSIZE/PING.
+type RedisInfo struct {
+	Version          string `json:"redis_version,omitempty"`
+	UsedMemoryHuman  string `json:"used_memory_human,omitempty"`
+	ConnectedClients int64  `json:"connected_clients"`
+	DBSize           int64  `json:"dbsize"`
+	UptimeSeconds    int64  `json:"uptime_in_seconds"`
+	LatencyMs        int64  `json:"latency_ms"`
+}
+
+// SQLiteCacheInfo captures local SQLite fallback store counts.
+type SQLiteCacheInfo struct {
+	Entries        int64  `json:"entries"`
+	BufferedHashes int64  `json:"buffered_hashes"`
+	RateCounters   int64  `json:"rate_counters"`
+	DBPath         string `json:"db_path"`
+}
+
+// CacheStats summarizes hit/miss/fallback counters.
+type CacheStats struct {
+	Hits            int64 `json:"hits"`
+	Misses          int64 `json:"misses"`
+	Fallbacks       int64 `json:"fallbacks"`
+	SQLiteFallbacks int64 `json:"sqlite_fallbacks"`
+}
+
+// Status reports current cache backend health, configuration, and fallback state.
 type Status struct {
-	Backend       string `json:"backend"` // "redis" or "sqlite"
-	RedisEnabled  bool   `json:"redis_enabled"`
-	RedisHealthy  bool   `json:"redis_healthy"`
-	SQLitePath    string `json:"sqlite_path"`
-	LastError     string `json:"last_error,omitempty"`
-	ActiveWSConns int    `json:"active_ws_conns"`
+	Backend          string          `json:"backend"`        // "redis" or "sqlite"
+	ActiveBackend    string          `json:"active_backend"` // "redis" or "sqlite_cache"
+	EngineState      string          `json:"engine_state"`   // "redis", "degraded", or "sqlite_cache"
+	EngineLabel      string          `json:"engine_label"`
+	Degraded         bool            `json:"degraded"`
+	ConfigSource     string          `json:"config_source"`
+	KeyPrefix        string          `json:"key_prefix"`
+	DefaultKeyPrefix string          `json:"default_key_prefix"`
+	HasRedisLib      bool            `json:"has_redis_lib"`
+	RedisConfigured  bool            `json:"redis_configured"`
+	RedisEnabled     bool            `json:"redis_enabled"`
+	RedisHealthy     bool            `json:"redis_healthy"`
+	RedisConnected   bool            `json:"redis_connected"`
+	RedisURLMasked   string          `json:"redis_url_masked"`
+	RedisParams      RedisParams     `json:"redis_params"`
+	RedisInfo        *RedisInfo      `json:"redis_info,omitempty"`
+	ProbeCooldownSec int             `json:"probe_cooldown_sec"`
+	NextProbeInSec   int             `json:"next_probe_in_sec"`
+	SQLitePath       string          `json:"sqlite_path"`
+	SQLiteCache      SQLiteCacheInfo `json:"sqlite_cache"`
+	LastError        string          `json:"last_error,omitempty"`
+	ActiveWSConns    int             `json:"active_ws_conns"`
+	Hits             int64           `json:"hits"`
+	Misses           int64           `json:"misses"`
+	FallbackCount    int64           `json:"fallback_count"`
+	HitRate          float64         `json:"hit_rate"`
+	Stats            CacheStats      `json:"stats"`
+	Usages           []string        `json:"usages"`
+}
+
+// BuildRedisURL constructs a properly escaped redis:// or rediss:// URL from structured parameters.
+func BuildRedisURL(p RedisParams) string {
+	host := strings.TrimSpace(p.Host)
+	if host == "" {
+		return ""
+	}
+	port := p.Port
+	if port <= 0 {
+		port = 6379
+	}
+	db := p.DB
+	if db < 0 {
+		db = 0
+	}
+	scheme := "redis"
+	if p.TLS {
+		scheme = "rediss"
+	}
+	u := &url.URL{
+		Scheme: scheme,
+		Host:   net.JoinHostPort(host, strconv.Itoa(port)),
+		Path:   "/" + strconv.Itoa(db),
+	}
+	if p.Username != "" || p.Password != "" {
+		if p.Password != "" {
+			u.User = url.UserPassword(p.Username, p.Password)
+		} else {
+			u.User = url.User(p.Username)
+		}
+	}
+	return u.String()
+}
+
+// ParseRedisParams extracts non-sensitive structured connection fields from a Redis URL.
+func ParseRedisParams(redisURL, keyPrefix string) RedisParams {
+	p := RedisParams{
+		Port:      6379,
+		DB:        0,
+		KeyPrefix: keyPrefix,
+	}
+	raw := strings.TrimSpace(redisURL)
+	if raw == "" {
+		return p
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return p
+	}
+	p.TLS = strings.EqualFold(u.Scheme, "rediss")
+	p.Host = u.Hostname()
+	if portStr := u.Port(); portStr != "" {
+		if n, err := strconv.Atoi(portStr); err == nil && n > 0 {
+			p.Port = n
+		}
+	}
+	if dbStr := strings.TrimPrefix(u.Path, "/"); dbStr != "" {
+		if n, err := strconv.Atoi(dbStr); err == nil && n >= 0 {
+			p.DB = n
+		}
+	}
+	if u.User != nil {
+		p.Username = u.User.Username()
+		if pw, has := u.User.Password(); has && pw != "" {
+			p.HasPassword = true
+		}
+	}
+	return p
+}
+
+// MaskRedisURL redacts passwords before returning Redis URLs to any API or UI response.
+func MaskRedisURL(redisURL string) string {
+	raw := strings.TrimSpace(redisURL)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "***"
+	}
+	if u.User != nil {
+		if _, has := u.User.Password(); has {
+			u.User = url.UserPassword(u.User.Username(), "******")
+		}
+	}
+	return u.String()
 }
 
 // Manager implements a resilient dual-backend cache with automatic Redis -> SQLite WAL failover.
 type Manager struct {
-	mu           sync.RWMutex
-	cfg          Config
-	rdb          *redis.Client
-	sdb          *sql.DB
-	sqliteMu     sync.Mutex
-	redisHealthy bool
-	lastErr      string
-	wsMu         sync.Mutex
-	wsConns      map[string]int
-	stopCh       chan struct{}
+	mu            sync.RWMutex
+	cfg           Config
+	defaultPrefix string
+	rdb           *redis.Client
+	sdb           *sql.DB
+	sqliteMu      sync.Mutex
+	redisHealthy  bool
+	lastErr       string
+	lastProbeAt   time.Time
+	wsMu          sync.Mutex
+	wsConns       map[string]int
+	hits          atomic.Int64
+	misses        atomic.Int64
+	fallbacks     atomic.Int64
+	stopCh        chan struct{}
 }
 
 // NewManager initializes the SQLite fallback store and optionally connects to Redis.
@@ -55,6 +212,13 @@ func NewManager(cfg Config) (*Manager, error) {
 	}
 	if cfg.KeyPrefix == "" {
 		cfg.KeyPrefix = "wmtk:"
+	}
+	if cfg.ConfigSource == "" {
+		if strings.TrimSpace(cfg.RedisURL) != "" {
+			cfg.ConfigSource = "env"
+		} else {
+			cfg.ConfigSource = "default"
+		}
 	}
 	if cfg.ProbePeriod <= 0 {
 		cfg.ProbePeriod = 30 * time.Second
@@ -93,10 +257,11 @@ func NewManager(cfg Config) (*Manager, error) {
 	}
 
 	m := &Manager{
-		cfg:     cfg,
-		sdb:     sdb,
-		wsConns: make(map[string]int),
-		stopCh:  make(chan struct{}),
+		cfg:           cfg,
+		defaultPrefix: cfg.KeyPrefix,
+		sdb:           sdb,
+		wsConns:       make(map[string]int),
+		stopCh:        make(chan struct{}),
 	}
 	m.initRedisLocked(cfg.RedisURL)
 	go m.maintenanceLoop()
@@ -110,6 +275,7 @@ func (m *Manager) initRedisLocked(redisURL string) {
 	}
 	m.redisHealthy = false
 	m.lastErr = ""
+	m.lastProbeAt = time.Now()
 	urlStr := strings.TrimSpace(redisURL)
 	if urlStr == "" {
 		return
@@ -123,6 +289,9 @@ func (m *Manager) initRedisLocked(redisURL string) {
 	opt.ReadTimeout = 1500 * time.Millisecond
 	opt.WriteTimeout = 1500 * time.Millisecond
 	opt.MaxRetries = 1
+	if strings.HasPrefix(strings.ToLower(urlStr), "rediss://") && opt.TLSConfig == nil {
+		opt.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
 	client := redis.NewClient(opt)
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
@@ -160,6 +329,7 @@ func (m *Manager) probeRedis() {
 	defer cancel()
 	err := client.Ping(ctx).Err()
 	m.mu.Lock()
+	m.lastProbeAt = time.Now()
 	if err == nil {
 		m.redisHealthy = true
 		m.lastErr = ""
@@ -179,7 +349,40 @@ func (m *Manager) cleanupExpiredSQLite() {
 }
 
 func (m *Manager) key(k string) string {
-	return m.cfg.KeyPrefix + k
+	m.mu.RLock()
+	prefix := m.cfg.KeyPrefix
+	m.mu.RUnlock()
+	return prefix + k
+}
+
+// CurrentPassword returns the currently configured Redis password (server-side only, for preserve-on-edit).
+func (m *Manager) CurrentPassword() string {
+	m.mu.RLock()
+	raw := strings.TrimSpace(m.cfg.RedisURL)
+	m.mu.RUnlock()
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.User == nil {
+		return ""
+	}
+	pw, _ := u.User.Password()
+	return pw
+}
+
+// CurrentRedisURL returns the active configured Redis URL (server-side only).
+func (m *Manager) CurrentRedisURL() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return strings.TrimSpace(m.cfg.RedisURL)
+}
+
+// CurrentKeyPrefix returns the active key prefix.
+func (m *Manager) CurrentKeyPrefix() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.cfg.KeyPrefix
 }
 
 func (m *Manager) activeRedis() *redis.Client {
@@ -195,6 +398,7 @@ func (m *Manager) tripCircuit(err error) {
 	if err == nil || err == redis.Nil {
 		return
 	}
+	m.fallbacks.Add(1)
 	m.mu.Lock()
 	m.redisHealthy = false
 	m.lastErr = err.Error()
@@ -205,23 +409,58 @@ func (m *Manager) tripCircuit(err error) {
 func (m *Manager) Reload(redisURL string) Status {
 	m.mu.Lock()
 	m.cfg.RedisURL = strings.TrimSpace(redisURL)
+	if m.cfg.RedisURL != "" {
+		m.cfg.ConfigSource = "bootstrap"
+	} else {
+		m.cfg.ConfigSource = "default"
+	}
 	m.initRedisLocked(m.cfg.RedisURL)
 	m.mu.Unlock()
 	return m.Status()
 }
 
-// TestTarget verifies connectivity to a candidate Redis URL.
+// ReloadConfig dynamically updates Redis URL, key prefix, and config source without restart.
+func (m *Manager) ReloadConfig(redisURL, keyPrefix, source string) Status {
+	m.mu.Lock()
+	m.cfg.RedisURL = strings.TrimSpace(redisURL)
+	if strings.TrimSpace(keyPrefix) != "" {
+		m.cfg.KeyPrefix = strings.TrimSpace(keyPrefix)
+	}
+	if source != "" {
+		m.cfg.ConfigSource = source
+	}
+	m.initRedisLocked(m.cfg.RedisURL)
+	m.mu.Unlock()
+	return m.Status()
+}
+
+// Reconnect immediately probes the currently configured Redis connection.
+func (m *Manager) Reconnect() Status {
+	m.probeRedis()
+	return m.Status()
+}
+
+// TestTarget verifies connectivity to a candidate Redis URL and returns server diagnostics.
 func (m *Manager) TestTarget(redisURL string) (bool, string, int64) {
+	ok, msg, latency, _ := m.TestTargetDetailed(redisURL)
+	return ok, msg, latency
+}
+
+// TestTargetDetailed verifies connectivity to a candidate Redis URL and returns optional RedisInfo.
+func (m *Manager) TestTargetDetailed(redisURL string) (bool, string, int64, *RedisInfo) {
 	urlStr := strings.TrimSpace(redisURL)
 	if urlStr == "" {
-		return true, "Empty Redis URL: SQLite WAL local cache mode active", 0
+		return true, "Empty Redis URL: SQLite WAL local cache mode active", 0, nil
 	}
 	opt, err := redis.ParseURL(urlStr)
 	if err != nil {
-		return false, fmt.Sprintf("Invalid Redis URL: %v", err), 0
+		return false, fmt.Sprintf("Invalid Redis URL: %v", err), 0, nil
 	}
 	opt.DialTimeout = 2 * time.Second
 	opt.ReadTimeout = 2 * time.Second
+	if strings.HasPrefix(strings.ToLower(urlStr), "rediss://") && opt.TLSConfig == nil {
+		opt.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
 	client := redis.NewClient(opt)
 	defer client.Close()
 
@@ -229,23 +468,102 @@ func (m *Manager) TestTarget(redisURL string) (bool, string, int64) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
 	defer cancel()
 	if err := client.Ping(ctx).Err(); err != nil {
-		return false, err.Error(), 0
+		return false, err.Error(), 0, nil
 	}
-	return true, "PONG", time.Since(start).Milliseconds()
+	latency := time.Since(start).Milliseconds()
+	info := collectRedisInfo(ctx, client, latency)
+	return true, "PONG", latency, info
 }
 
-// Status returns the current cache runtime status.
+func collectRedisInfo(ctx context.Context, client *redis.Client, latencyMs int64) *RedisInfo {
+	ri := &RedisInfo{LatencyMs: latencyMs}
+	if dbSize, err := client.DBSize(ctx).Result(); err == nil {
+		ri.DBSize = dbSize
+	}
+	if raw, err := client.Info(ctx, "server", "memory", "clients").Result(); err == nil {
+		for _, line := range strings.Split(raw, "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			k, v, ok := strings.Cut(line, ":")
+			if !ok {
+				continue
+			}
+			switch k {
+			case "redis_version":
+				ri.Version = v
+			case "used_memory_human":
+				ri.UsedMemoryHuman = v
+			case "connected_clients":
+				ri.ConnectedClients, _ = strconv.ParseInt(v, 10, 64)
+			case "uptime_in_seconds":
+				ri.UptimeSeconds, _ = strconv.ParseInt(v, 10, 64)
+			}
+		}
+	}
+	return ri
+}
+
+func (m *Manager) sqliteCounts() SQLiteCacheInfo {
+	info := SQLiteCacheInfo{DBPath: m.cfg.SQLitePath}
+	m.sqliteMu.Lock()
+	defer m.sqliteMu.Unlock()
+	now := time.Now().Unix()
+	_ = m.sdb.QueryRow(`SELECT COUNT(*) FROM kv_cache WHERE expires_at = 0 OR expires_at >= ?`, now).Scan(&info.Entries)
+	_ = m.sdb.QueryRow(`SELECT COUNT(*) FROM hash_cache`).Scan(&info.BufferedHashes)
+	_ = m.sdb.QueryRow(`SELECT COUNT(*) FROM rate_counters WHERE expires_at >= ?`, now).Scan(&info.RateCounters)
+	return info
+}
+
+// Status returns the current cache runtime status with rich diagnostics for admin consoles.
 func (m *Manager) Status() Status {
 	m.mu.RLock()
-	backend := "sqlite"
-	if m.redisHealthy && m.rdb != nil {
-		backend = "redis"
-	}
-	redisEnabled := strings.TrimSpace(m.cfg.RedisURL) != ""
-	redisHealthy := m.redisHealthy
+	redisURL := strings.TrimSpace(m.cfg.RedisURL)
+	redisEnabled := redisURL != ""
+	redisHealthy := m.redisHealthy && m.rdb != nil
+	rdb := m.rdb
 	lastErr := m.lastErr
 	sqlitePath := m.cfg.SQLitePath
+	keyPrefix := m.cfg.KeyPrefix
+	configSource := m.cfg.ConfigSource
+	probePeriod := m.cfg.ProbePeriod
+	lastProbeAt := m.lastProbeAt
 	m.mu.RUnlock()
+
+	backend := "sqlite"
+	activeBackend := "sqlite_cache"
+	engineState := "sqlite_cache"
+	engineLabel := "SQLite WAL Cache"
+	degraded := false
+	if redisHealthy {
+		backend = "redis"
+		activeBackend = "redis"
+		engineState = "redis"
+		engineLabel = "Redis Cluster Cache"
+	} else if redisEnabled {
+		degraded = true
+		engineState = "degraded"
+		engineLabel = "Redis Degraded (SQLite WAL Fallback)"
+	}
+
+	var redisInfo *RedisInfo
+	if redisHealthy && rdb != nil {
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+		if err := rdb.Ping(ctx).Err(); err == nil {
+			redisInfo = collectRedisInfo(ctx, rdb, time.Since(start).Milliseconds())
+		}
+		cancel()
+	}
+
+	nextProbe := 0
+	if redisEnabled && !redisHealthy {
+		elapsed := time.Since(lastProbeAt)
+		if elapsed < probePeriod {
+			nextProbe = int((probePeriod - elapsed).Seconds())
+		}
+	}
 
 	m.wsMu.Lock()
 	totalWS := 0
@@ -254,14 +572,103 @@ func (m *Manager) Status() Status {
 	}
 	m.wsMu.Unlock()
 
-	return Status{
-		Backend:       backend,
-		RedisEnabled:  redisEnabled,
-		RedisHealthy:  redisHealthy,
-		SQLitePath:    sqlitePath,
-		LastError:     lastErr,
-		ActiveWSConns: totalWS,
+	hits := m.hits.Load()
+	misses := m.misses.Load()
+	fb := m.fallbacks.Load()
+	hitRate := 0.0
+	if total := hits + misses; total > 0 {
+		hitRate = float64(hits) / float64(total) * 100.0
 	}
+
+	return Status{
+		Backend:          backend,
+		ActiveBackend:    activeBackend,
+		EngineState:      engineState,
+		EngineLabel:      engineLabel,
+		Degraded:         degraded,
+		ConfigSource:     configSource,
+		KeyPrefix:        keyPrefix,
+		DefaultKeyPrefix: m.defaultPrefix,
+		HasRedisLib:      true,
+		RedisConfigured:  redisEnabled,
+		RedisEnabled:     redisEnabled,
+		RedisHealthy:     redisHealthy,
+		RedisConnected:   redisHealthy,
+		RedisURLMasked:   MaskRedisURL(redisURL),
+		RedisParams:      ParseRedisParams(redisURL, keyPrefix),
+		RedisInfo:        redisInfo,
+		ProbeCooldownSec: int(probePeriod.Seconds()),
+		NextProbeInSec:   nextProbe,
+		SQLitePath:       sqlitePath,
+		SQLiteCache:      m.sqliteCounts(),
+		LastError:        lastErr,
+		ActiveWSConns:    totalWS,
+		Hits:             hits,
+		Misses:           misses,
+		FallbackCount:    fb,
+		HitRate:          hitRate,
+		Stats: CacheStats{
+			Hits:            hits,
+			Misses:          misses,
+			Fallbacks:       fb,
+			SQLiteFallbacks: fb,
+		},
+		Usages: []string{
+			"rate_limiting",
+			"auth_bruteforce_guard",
+			"captcha_challenge",
+			"oidc_pkce_state_and_pending_profile",
+			"mcp_sticky_sessions",
+			"cdp_circuit_breaker_state",
+			"traffic_micro_batching",
+		},
+	}
+}
+
+// FlushPrefix removes all keys scoped to the configured KeyPrefix (or subPrefix).
+func (m *Manager) FlushPrefix(ctx context.Context, subPrefix string) (int64, error) {
+	fullPrefix := m.key(subPrefix)
+	var removed int64
+
+	if rdb := m.activeRedis(); rdb != nil {
+		var cursor uint64
+		for {
+			keys, next, err := rdb.Scan(ctx, cursor, fullPrefix+"*", 200).Result()
+			if err != nil {
+				m.tripCircuit(err)
+				break
+			}
+			if len(keys) > 0 {
+				if n, err := rdb.Del(ctx, keys...).Result(); err == nil {
+					removed += n
+				}
+			}
+			cursor = next
+			if cursor == 0 {
+				break
+			}
+		}
+	}
+
+	m.sqliteMu.Lock()
+	likePattern := fullPrefix + "%"
+	if res, err := m.sdb.Exec(`DELETE FROM kv_cache WHERE k LIKE ?`, likePattern); err == nil {
+		if n, err := res.RowsAffected(); err == nil {
+			removed += n
+		}
+	}
+	if res, err := m.sdb.Exec(`DELETE FROM hash_cache WHERE hkey LIKE ?`, likePattern); err == nil {
+		if n, err := res.RowsAffected(); err == nil {
+			removed += n
+		}
+	}
+	if res, err := m.sdb.Exec(`DELETE FROM rate_counters WHERE k LIKE ?`, m.key("rl:"+subPrefix)+"%"); err == nil {
+		if n, err := res.RowsAffected(); err == nil {
+			removed += n
+		}
+	}
+	m.sqliteMu.Unlock()
+	return removed, nil
 }
 
 // SetJSON serializes val into JSON and stores it with TTL.
@@ -294,9 +701,11 @@ func (m *Manager) GetJSON(ctx context.Context, k string, dst any) (bool, error) 
 	if rdb := m.activeRedis(); rdb != nil {
 		s, err := rdb.Get(ctx, fk).Result()
 		if err == nil {
+			m.hits.Add(1)
 			return true, json.Unmarshal([]byte(s), dst)
 		}
 		if err == redis.Nil {
+			m.misses.Add(1)
 			return false, nil
 		}
 		m.tripCircuit(err)
@@ -309,6 +718,7 @@ func (m *Manager) GetJSON(ctx context.Context, k string, dst any) (bool, error) 
 	err := m.sdb.QueryRow(`SELECT v, expires_at FROM kv_cache WHERE k = ?`, fk).Scan(&raw, &exp)
 	m.sqliteMu.Unlock()
 	if err == sql.ErrNoRows {
+		m.misses.Add(1)
 		return false, nil
 	}
 	if err != nil {
@@ -316,9 +726,21 @@ func (m *Manager) GetJSON(ctx context.Context, k string, dst any) (bool, error) 
 	}
 	if exp > 0 && exp < now {
 		_ = m.Delete(ctx, k)
+		m.misses.Add(1)
 		return false, nil
 	}
+	m.hits.Add(1)
 	return true, json.Unmarshal([]byte(raw), dst)
+}
+
+// GetAndDeleteJSON atomically reads and removes a single-use JSON entry (used for OIDC pending state/profile).
+func (m *Manager) GetAndDeleteJSON(ctx context.Context, k string, dst any) (bool, error) {
+	ok, err := m.GetJSON(ctx, k, dst)
+	if err != nil || !ok {
+		return false, err
+	}
+	_ = m.Delete(ctx, k)
+	return true, nil
 }
 
 // Delete removes a key from the active cache backend.

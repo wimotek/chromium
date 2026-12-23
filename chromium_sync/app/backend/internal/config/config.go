@@ -21,6 +21,7 @@ type BootstrapConfig struct {
 	MySQLPassword  string `json:"mysql_password"`
 	MySQLDatabase  string `json:"mysql_database"`
 	RedisURL       string `json:"redis_url"`
+	RedisKeyPrefix string `json:"redis_key_prefix"`
 	JWTSecret      string `json:"jwt_secret"`
 	HubPublicURL   string `json:"hub_public_url"`
 	HubBindHost    string `json:"hub_bind_host"`
@@ -44,9 +45,18 @@ type Config struct {
 	PublicURL        string
 	Bootstrap        BootstrapConfig
 	JWTSecret        string
-	RateLimitPerMin  int
-	MaxWSPerIP       int
-	Version          string
+	RateLimitPerMin    int
+	MaxWSPerIP         int
+	OAuthIssuer        string
+	OAuthClientID      string
+	OAuthClientSecret  string
+	OAuthRedirectURI   string
+	RouterStrategy     string
+	RouterFailThresh   int
+	RouterCooldownSec  int
+	RouterProbeTimeout int
+	RouterStickyTTLMin int
+	Version            string
 }
 
 func envStr(key, def string) string {
@@ -137,18 +147,28 @@ func Load() *Config {
 		SSLCertPath:     envStr("SSL_CERT_PATH", "/etc/ssl/app/fullchain.pem"),
 		SSLKeyPath:      envStr("SSL_KEY_PATH", "/etc/ssl/app/privkey.pem"),
 		PublicURL:       publicURL,
-		RateLimitPerMin: envInt("HUB_RATE_LIMIT_PER_MIN", 360),
-		MaxWSPerIP:      envInt("HUB_MAX_WS_PER_IP", 64),
-		Version:         "2.0.0-go",
+		RateLimitPerMin:    envInt("HUB_RATE_LIMIT_PER_MIN", 360),
+		MaxWSPerIP:         envInt("HUB_MAX_WS_PER_IP", 64),
+		OAuthIssuer:        envStr("OAUTH_ISSUER", "https://auth.wimotek.com"),
+		OAuthClientID:      envStr("OAUTH_CLIENT_ID", ""),
+		OAuthClientSecret:  envStr("OAUTH_CLIENT_SECRET", ""),
+		OAuthRedirectURI:   envStr("OAUTH_REDIRECT_URI", ""),
+		RouterStrategy:     envStr("ROUTER_DEFAULT_STRATEGY", "health_first"),
+		RouterFailThresh:   envInt("ROUTER_FAILURE_THRESHOLD", 3),
+		RouterCooldownSec:  envInt("ROUTER_OPEN_COOLDOWN_SEC", 30),
+		RouterProbeTimeout: envInt("ROUTER_PROBE_TIMEOUT_SEC", 3),
+		RouterStickyTTLMin: envInt("ROUTER_STICKY_TTL_MIN", 30),
+		Version:            "2.1.0-go",
 		Bootstrap: BootstrapConfig{
-			DBType:        envStr("DB_TYPE", "sqlite"),
-			SQLitePath:    envStr("SQLITE_PATH", filepath.Join(dataDir, "app.db")),
-			MySQLHost:     envStr("MYSQL_HOST", "127.0.0.1"),
-			MySQLPort:     envInt("MYSQL_PORT", 3306),
-			MySQLUser:     envStr("MYSQL_USER", "root"),
-			MySQLPassword: envStr("MYSQL_PASSWORD", ""),
-			MySQLDatabase: envStr("MYSQL_DATABASE", "chromium_sync"),
-			RedisURL:      envStr("REDIS_URL", ""),
+			DBType:         envStr("DB_TYPE", "sqlite"),
+			SQLitePath:     envStr("SQLITE_PATH", filepath.Join(dataDir, "app.db")),
+			MySQLHost:      envStr("MYSQL_HOST", "127.0.0.1"),
+			MySQLPort:      envInt("MYSQL_PORT", 3306),
+			MySQLUser:      envStr("MYSQL_USER", "root"),
+			MySQLPassword:  envStr("MYSQL_PASSWORD", ""),
+			MySQLDatabase:  envStr("MYSQL_DATABASE", "chromium_sync"),
+			RedisURL:       envStr("REDIS_URL", ""),
+			RedisKeyPrefix: envStr("REDIS_KEY_PREFIX", "wmtk_sync:"),
 		},
 	}
 
@@ -178,6 +198,9 @@ func Load() *Config {
 			}
 			if saved.RedisURL != "" {
 				cfg.Bootstrap.RedisURL = saved.RedisURL
+			}
+			if saved.RedisKeyPrefix != "" {
+				cfg.Bootstrap.RedisKeyPrefix = saved.RedisKeyPrefix
 			}
 			if saved.JWTSecret != "" {
 				cfg.Bootstrap.JWTSecret = saved.JWTSecret

@@ -49,8 +49,8 @@ func (s *Server) handleSetupTestRedis(w http.ResponseWriter, r *http.Request) {
 		RedisURL string `json:"redis_url"`
 	}
 	_ = decodeJSON(r, &body)
-	ok, msg, latency := s.cache.TestTarget(body.RedisURL)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": ok, "message": msg, "latency_ms": latency})
+	ok, msg, latency, info := s.cache.TestTargetDetailed(body.RedisURL)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": ok, "message": msg, "latency_ms": latency, "redis_info": info})
 }
 
 func (s *Server) handleSetupTestSMTP(w http.ResponseWriter, r *http.Request) {
@@ -183,8 +183,10 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 		"allow_public_register": s.store.GetSettingDefault("allow_public_register", "1") == "1",
 		"require_email_verify":  s.store.GetSettingDefault("require_email_verify", "0") == "1",
 		"referral_enabled":      s.store.GetSettingDefault("referral_enabled", "1") == "1",
-		"welcome_bonus_yuan":    store.UnitsToYuanStr(s.store.GetSettingInt64("welcome_bonus_units", 50000)),
-		"version":               s.cfg.Version,
+		"welcome_bonus_yuan":          store.UnitsToYuanStr(s.store.GetSettingInt64("welcome_bonus_units", 50000)),
+		"oauth":                       s.oidc.PublicConfig(),
+		"allow_new_user_registration": s.isNewUserRegistrationAllowed(),
+		"version":                     s.cfg.Version,
 	})
 }
 
