@@ -1064,11 +1064,17 @@ fn has_dri_render_node() -> bool {
         return false;
     };
     entries.flatten().any(|entry| {
-        entry
+        let is_render_node = entry
             .file_name()
             .to_str()
             .map(|name| name.starts_with("renderD"))
-            .unwrap_or(false)
+            .unwrap_or(false);
+        is_render_node
+            && fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(entry.path())
+                .is_ok()
     })
 }
 
@@ -1263,6 +1269,14 @@ async fn async_supervisor_main(
             .as_str(),
         "1" | "true" | "yes" | "on"
     );
+    let agent_mode = !matches!(
+        env::var("CHROME_AGENT_MODE")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "false" | "no" | "off"
+    );
 
     let launch_targets: Vec<String> = if rt.extra_args.is_empty() {
         vec![rt.homepage.clone()]
@@ -1318,7 +1332,6 @@ async fn async_supervisor_main(
                 "--disable-infobars",
                 "--crash-dumps-dir=/tmp/crashpad",
                 "--password-store=basic",
-                "--num-raster-threads=4",
                 "--disable-sync",
                 "--disable-background-networking",
                 "--disable-default-apps",
@@ -1339,6 +1352,15 @@ async fn async_supervisor_main(
                 cmd.arg("--disable-blink-features=AutomationControlled");
             }
             cmd.args(&gpu_flags);
+            if agent_mode {
+                cmd.args([
+                    "--disable-background-timer-throttling",
+                    "--disable-backgrounding-occluded-windows",
+                    "--disable-renderer-backgrounding",
+                    "--disable-ipc-flooding-protection",
+                    "--disable-hang-monitor",
+                ]);
+            }
             if ignore_cert_errors {
                 cmd.args([
                     "--ignore-certificate-errors",

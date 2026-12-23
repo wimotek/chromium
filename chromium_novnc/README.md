@@ -149,7 +149,8 @@ docker run -d \
 | `VNC_PASSWORD` | *(空)* | VNC 访问密码（留空则免密） |
 | `VNC_USER` | `kasm-user` | KasmVNC 登录用户名 |
 | `CHROME_ARGS` | *(空)* | 追加到 Chromium 的额外命令行 Flag |
-| `CHROME_GPU_MODE` | `auto` | GPU/WebGL 模式（`auto` / `hardware` / `swiftshader` / `disable`）；`auto` 检测到 `/dev/dri/renderD*` 自动走硬件加速，否则启用内置 SwiftShader WebGL，改善 Cloudflare Turnstile 等站点兼容性 |
+| `CHROME_GPU_MODE` | `auto` | GPU/WebGL 模式（`auto` / `hardware` / `swiftshader` / `disable`）；`auto` 检测到可读写 `/dev/dri/renderD*` 自动走硬件加速，否则启用内置 SwiftShader WebGL |
+| `CHROME_AGENT_MODE` | `true` | AI Agent / CDP 稳定性优化；默认开启后台标签不降频、不休眠遮挡窗口、关闭 IPC 限流与无响应阻塞弹窗（低配虚机纯人工浏览可设为 `false` 省 CPU） |
 | `CHROME_IGNORE_CERT_ERRORS` | `false` | 设为 `true` 时才追加 `--ignore-certificate-errors` 与 `--allow-running-insecure-content`（默认关闭以保持正常 HTTPS/Turnstile 校验） |
 | `HUB_URL` | *(空)* | `chromium_sync` Hub 地址，配置后自动激活进程内 `edge_node_core` 边缘代理 |
 | `JOIN_TOKEN` | *(空)* | 集群入网通行码（留空走 Hub TOFU 待审流程） |

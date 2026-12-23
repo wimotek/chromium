@@ -4,7 +4,12 @@ GPU_MODE="${CHROME_GPU_MODE:-auto}"
 GPU_MODE="${GPU_MODE,,}"
 
 has_dri() {
-  compgen -G "/dev/dri/renderD*" >/dev/null 2>&1
+  for dev in /dev/dri/renderD*; do
+    if [[ -r "$dev" && -w "$dev" ]]; then
+      return 0
+    fi
+  done
+  return 1
 }
 
 case "$GPU_MODE" in
@@ -29,6 +34,20 @@ esac
 case "${CHROME_IGNORE_CERT_ERRORS,,}" in
   1|true|yes|on)
     EXTRA_FLAGS+=(--ignore-certificate-errors --allow-running-insecure-content)
+    ;;
+esac
+
+case "${CHROME_AGENT_MODE:-true}" in
+  0|false|FALSE|no|NO|off|OFF)
+    ;;
+  *)
+    EXTRA_FLAGS+=(
+      --disable-background-timer-throttling
+      --disable-backgrounding-occluded-windows
+      --disable-renderer-backgrounding
+      --disable-ipc-flooding-protection
+      --disable-hang-monitor
+    )
     ;;
 esac
 
