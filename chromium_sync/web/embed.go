@@ -1,4 +1,4 @@
-package webui
+package web
 
 import (
 	"embed"
@@ -8,7 +8,7 @@ import (
 //go:embed all:dist
 var rawDistFS embed.FS
 
-// DistFS returns the Vue 3 compiled SaaS SPA filesystem rooted at dist/.
+// DistFS returns the Vue 3 compiled SPA filesystem rooted at dist/.
 func DistFS() fs.FS {
 	sub, err := fs.Sub(rawDistFS, "dist")
 	if err != nil {

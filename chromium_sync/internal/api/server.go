@@ -20,7 +20,7 @@ import (
 	"github.com/wimotek/chromium-sync-hub/internal/syncer"
 	"github.com/wimotek/chromium-sync-hub/internal/traffic"
 	"github.com/wimotek/chromium-sync-hub/internal/tunnel"
-	"github.com/wimotek/chromium-sync-hub/webui"
+	"github.com/wimotek/chromium-sync-hub/web"
 	"github.com/wimotek/hubcore/pkg/cache"
 	"github.com/wimotek/hubcore/pkg/cdprouter"
 	"github.com/wimotek/hubcore/pkg/chromiumsync"
@@ -310,7 +310,7 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/", http.StatusFound)
 		return
 	}
-	hubnet.ServeEmbeddedSPA(w, r, webui.DistFS(), s.cfg.FrontendDistDir, s.cfg.ServeFrontend, map[string]any{
+	hubnet.ServeEmbeddedSPA(w, r, web.DistFS(), s.cfg.FrontendDistDir, s.cfg.ServeFrontend, map[string]any{
 		"service": "Wimotek Chromium Sync Hub (Go Native API Mode)",
 		"version": s.cfg.Version,
 		"mode":    "api-only",

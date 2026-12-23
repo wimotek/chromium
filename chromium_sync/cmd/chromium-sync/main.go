@@ -21,7 +21,7 @@ import (
 	"github.com/wimotek/chromium-sync-hub/internal/syncer"
 	"github.com/wimotek/chromium-sync-hub/internal/traffic"
 	"github.com/wimotek/chromium-sync-hub/internal/tunnel"
-	"github.com/wimotek/chromium-sync-hub/webui"
+	"github.com/wimotek/chromium-sync-hub/web"
 	"github.com/wimotek/hubcore/pkg/cache"
 	"github.com/wimotek/hubcore/pkg/chromiumsync"
 	"github.com/wimotek/hubcore/pkg/edgeagent"
@@ -52,7 +52,7 @@ func runSelfTest() int {
 		fmt.Fprintln(os.Stderr, "[SELF-TEST] cookie smart merge failed")
 		return 1
 	}
-	fmt.Printf("[SELF-TEST] Wimotek Chromium Sync Hub %s (Go Native + hubcore, embedded_ui=%v) OK\n", appVersion, hubnet.HasEmbeddedIndex(webui.DistFS()))
+	fmt.Printf("[SELF-TEST] Wimotek Chromium Sync Hub %s (Go Native + hubcore, embedded_ui=%v) OK\n", appVersion, hubnet.HasEmbeddedIndex(web.DistFS()))
 	return 0
 }
 
@@ -107,14 +107,14 @@ func main() {
 	})
 
 	if *showVersion {
-		fmt.Printf("wimotek-chromium-sync %s (go-native, all-in-one, embedded_ui=%v)\n", appVersion, hubnet.HasEmbeddedIndex(webui.DistFS()))
+		fmt.Printf("wimotek-chromium-sync %s (go-native, all-in-one, embedded_ui=%v)\n", appVersion, hubnet.HasEmbeddedIndex(web.DistFS()))
 		os.Exit(0)
 	}
 	if *selfTest {
 		os.Exit(runSelfTest())
 	}
 	if *exportFrontend != "" {
-		n, err := hubnet.ExportEmbeddedFrontend(webui.DistFS(), *exportFrontend)
+		n, err := hubnet.ExportEmbeddedFrontend(web.DistFS(), *exportFrontend)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[Export] Failed to export embedded frontend: %v\n", err)
 			os.Exit(1)
@@ -172,7 +172,7 @@ func main() {
 	if cfg.ServeFrontend {
 		if cfg.FrontendDistDir != "" {
 			uiMode = "external-dir:" + cfg.FrontendDistDir
-		} else if hubnet.HasEmbeddedIndex(webui.DistFS()) {
+		} else if hubnet.HasEmbeddedIndex(web.DistFS()) {
 			uiMode = "embedded-spa"
 		} else {
 			uiMode = "embedded-empty (api fallback)"

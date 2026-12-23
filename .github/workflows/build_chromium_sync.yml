@@ -47,7 +47,7 @@ jobs:
       - name: 构建前 Go 单元测试与静态检查
         run: |
           (cd common/hubcore && go mod tidy && go test ./... -v)
-          (cd "${WORKING_DIR}" && mkdir -p webui/dist && touch webui/dist/.gitkeep && go mod tidy && go vet ./...)
+          (cd "${WORKING_DIR}" && mkdir -p web/dist && touch web/dist/.gitkeep && go mod tidy && go vet ./...)
 
       - name: 设置 QEMU
         uses: docker/setup-qemu-action@v3

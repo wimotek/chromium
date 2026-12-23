@@ -49,7 +49,7 @@ jobs:
       - name: Pre-build hubcore unit tests & Go vet
         run: |
           (cd common/hubcore && go mod tidy && go test ./... -v)
-          (cd "${WORKING_DIR}" && mkdir -p webui/dist && touch webui/dist/.gitkeep && go mod tidy && go vet ./...)
+          (cd "${WORKING_DIR}" && mkdir -p web/dist && touch web/dist/.gitkeep && go mod tidy && go vet ./...)
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3

@@ -31,9 +31,9 @@ COPY common/hubcore/ /src/common/hubcore/
 COPY chromium_sync_saas/go.mod chromium_sync_saas/go.sum* /src/chromium_sync_saas/
 COPY chromium_sync_saas/cmd/ /src/chromium_sync_saas/cmd/
 COPY chromium_sync_saas/internal/ /src/chromium_sync_saas/internal/
-COPY chromium_sync_saas/webui/ /src/chromium_sync_saas/webui/
-# 将阶段 1 构建出的 Vue 3 SaaS 静态产物注入 webui/dist/，直接内嵌进单一 Go 二进制包
-COPY --from=frontend-builder /build/dist /src/chromium_sync_saas/webui/dist
+COPY chromium_sync_saas/web/embed.go /src/chromium_sync_saas/web/embed.go
+# 将阶段 1 构建出的 Vue 3 SaaS 静态产物注入 web/dist/，直接内嵌进单一 Go 二进制包
+COPY --from=frontend-builder /build/dist /src/chromium_sync_saas/web/dist
 
 # 1. 运行共享核心 Go Module (hubcore) 单元测试
 # 2. 静态交叉编译前后端合一的纯 Go SaaS Hub 单二进制

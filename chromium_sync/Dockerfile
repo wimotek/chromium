@@ -31,9 +31,9 @@ COPY common/hubcore/ /src/common/hubcore/
 COPY chromium_sync/go.mod chromium_sync/go.sum* /src/chromium_sync/
 COPY chromium_sync/cmd/ /src/chromium_sync/cmd/
 COPY chromium_sync/internal/ /src/chromium_sync/internal/
-COPY chromium_sync/webui/ /src/chromium_sync/webui/
-# 将阶段 1 构建出的 Vue 3 静态产物注入 webui/dist/，直接内嵌进单一 Go 二进制包
-COPY --from=frontend-builder /build/dist /src/chromium_sync/webui/dist
+COPY chromium_sync/web/embed.go /src/chromium_sync/web/embed.go
+# 将阶段 1 构建出的 Vue 3 静态产物注入 web/dist/，直接内嵌进单一 Go 二进制包
+COPY --from=frontend-builder /build/dist /src/chromium_sync/web/dist
 
 # 先对共享 Go Module (github.com/wimotek/hubcore) 执行单元测试，再静态交叉编译单文件 All-in-One Hub
 RUN cd /src/common/hubcore && go mod tidy && go test ./... -v \
