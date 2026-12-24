@@ -61,6 +61,42 @@ func HasEmbeddedIndex(embeddedFS fs.FS) bool {
 	return err == nil && !info.IsDir()
 }
 
+func isStaticAssetRequest(cleanPath string) bool {
+	if strings.HasPrefix(cleanPath, "/assets/") {
+		return true
+	}
+	ext := strings.ToLower(path.Ext(cleanPath))
+	switch ext {
+	case ".js", ".mjs", ".css", ".map", ".json", ".wasm", ".svg", ".ico", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".woff", ".woff2", ".ttf":
+		return true
+	default:
+		return false
+	}
+}
+
+func resolveStaticContentType(ext string) string {
+	switch strings.ToLower(ext) {
+	case ".js", ".mjs":
+		return "text/javascript; charset=utf-8"
+	case ".css":
+		return "text/css; charset=utf-8"
+	case ".json":
+		return "application/json; charset=utf-8"
+	case ".ico":
+		return "image/x-icon"
+	case ".svg":
+		return "image/svg+xml"
+	case ".woff2":
+		return "font/woff2"
+	case ".woff":
+		return "font/woff"
+	case ".wasm":
+		return "application/wasm"
+	default:
+		return mime.TypeByExtension(ext)
+	}
+}
+
 func serveDiskSPA(w http.ResponseWriter, r *http.Request, dir string) {
 	cleanDir := filepath.Clean(dir)
 	clean := path.Clean("/" + r.URL.Path)
@@ -71,9 +107,18 @@ func serveDiskSPA(w http.ResponseWriter, r *http.Request, dir string) {
 	if full == cleanDir || strings.HasPrefix(full, cleanDir+string(os.PathSeparator)) {
 		if info, err := os.Stat(full); err == nil && !info.IsDir() {
 			setStaticCacheHeaders(w, clean)
+			if ct := resolveStaticContentType(path.Ext(clean)); ct != "" {
+				w.Header().Set("Content-Type", ct)
+			}
 			http.ServeFile(w, r, full)
 			return
 		}
+	}
+	// Never return index.html for missing static assets/chunks (avoids silent MIME errors and blank async tabs).
+	if isStaticAssetRequest(clean) {
+		w.Header().Set("Cache-Control", "no-store")
+		http.NotFound(w, r)
+		return
 	}
 	w.Header().Set("Cache-Control", "no-cache, must-revalidate")
 	http.ServeFile(w, r, filepath.Join(cleanDir, "index.html"))
@@ -89,6 +134,13 @@ func serveFS(w http.ResponseWriter, r *http.Request, fsys fs.FS) {
 	if info, err := fs.Stat(fsys, rel); err == nil && !info.IsDir() {
 		setStaticCacheHeaders(w, "/"+rel)
 		writeFSFile(w, r, fsys, rel)
+		return
+	}
+
+	// Never return index.html for missing static assets/chunks (avoids silent MIME errors and blank async tabs).
+	if isStaticAssetRequest("/" + rel) {
+		w.Header().Set("Cache-Control", "no-store")
+		http.NotFound(w, r)
 		return
 	}
 
@@ -112,11 +164,7 @@ func writeFSFile(w http.ResponseWriter, r *http.Request, fsys fs.FS, rel string)
 		return
 	}
 	ext := strings.ToLower(path.Ext(rel))
-	if ext == ".ico" {
-		w.Header().Set("Content-Type", "image/x-icon")
-	} else if ext == ".svg" {
-		w.Header().Set("Content-Type", "image/svg+xml")
-	} else if ct := mime.TypeByExtension(ext); ct != "" {
+	if ct := resolveStaticContentType(ext); ct != "" {
 		w.Header().Set("Content-Type", ct)
 	} else {
 		w.Header().Set("Content-Type", http.DetectContentType(data))

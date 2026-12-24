@@ -10,13 +10,17 @@
       <div class="card-title">
         <span>多策略 Cookie 自动同步调度中枢（组对组 / 节点对组 / 一对多 / 全网双向合并）</span>
         <div class="row">
-          <button class="btn btn-sm" :disabled="refreshing" @click="loadAll(true)">
-            {{ refreshing ? '刷新中...' : '刷新状态' }}
+          <button class="btn icon-btn" :disabled="refreshing" title="刷新状态" aria-label="刷新状态" @click="loadAll(true)">
+            <AppIcon name="refresh" :size="15" :spin="refreshing" />
           </button>
           <button class="btn btn-sm" style="border-color: var(--primary); color: var(--primary)" @click="openCookiePolicyModal">
-            全局过滤与清理策略
+            <AppIcon name="filter" :size="14" />
+            <span>全局过滤策略</span>
           </button>
-          <button class="btn btn-sm btn-primary" @click="openCreatePolicy">+ 新增调度策略</button>
+          <button class="btn btn-sm btn-primary" @click="openCreatePolicy">
+            <AppIcon name="plus" :size="14" />
+            <span>新增策略</span>
+          </button>
         </div>
       </div>
 
@@ -463,8 +467,9 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { apiFetch } from '../../api'
+import AppIcon from '../../components/AppIcon.vue'
 
 const emit = defineEmits(['notify'])
 
@@ -795,12 +800,32 @@ async function clearAllLogs() {
   }
 }
 
+function startPolling() {
+  if (refreshTimer) return
+  refreshTimer = setInterval(() => loadAll(false), 20000)
+}
+
+function stopPolling() {
+  if (refreshTimer) {
+    clearInterval(refreshTimer)
+    refreshTimer = null
+  }
+}
+
 onMounted(() => {
   loadAll(false)
-  refreshTimer = setInterval(() => loadAll(false), 20000)
+  startPolling()
+})
+
+onActivated(() => {
+  startPolling()
+})
+
+onDeactivated(() => {
+  stopPolling()
 })
 
 onUnmounted(() => {
-  if (refreshTimer) clearInterval(refreshTimer)
+  stopPolling()
 })
 </script>

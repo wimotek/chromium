@@ -6,15 +6,19 @@
         class="subnav-btn"
         :class="{ active: activeSubTab === 'nodes' }"
         @click="activeSubTab = 'nodes'"
+        style="display: inline-flex; align-items: center; gap: 6px"
       >
-        我的节点（自有 {{ nodes.length }} / {{ quotas.max_nodes || '-' }} · 已租用 {{ activeBuyerLeases.length }}）
+        <AppIcon name="server" :size="14" />
+        <span>我的节点（自有 {{ nodes.length }} / {{ quotas.max_nodes || '-' }} · 已租用 {{ activeBuyerLeases.length }}）</span>
       </button>
       <button
         class="subnav-btn"
         :class="{ active: activeSubTab === 'credentials' }"
         @click="activeSubTab = 'credentials'"
+        style="display: inline-flex; align-items: center; gap: 6px"
       >
-        接入凭据与 API 指南（JOIN_TOKEN · API-Key）
+        <AppIcon name="key" :size="14" />
+        <span>接入凭据与 API 指南</span>
       </button>
     </div>
 
@@ -30,8 +34,8 @@
             <button class="btn btn-sm" @click="showPublishGuide = !showPublishGuide">
               {{ showPublishGuide ? '收起上架教程' : '如何接入并上架？' }}
             </button>
-            <button class="btn btn-sm" :disabled="refreshing" @click="load(true)">
-              {{ refreshing ? '刷新中...' : '刷新状态' }}
+            <button class="btn icon-btn" :disabled="refreshing" title="刷新状态" aria-label="刷新状态" @click="load(true)">
+              <AppIcon name="refresh" :size="15" :spin="refreshing" />
             </button>
           </div>
         </div>
@@ -785,6 +789,7 @@
 <script setup>
 import { computed, onMounted, reactive, ref } from 'vue'
 import { apiFetch, fmtBytes, fmtDuration } from '../../api'
+import AppIcon from '../../components/AppIcon.vue'
 
 const props = defineProps({
   user: { type: Object, required: true },

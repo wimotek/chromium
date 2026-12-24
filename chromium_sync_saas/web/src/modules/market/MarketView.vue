@@ -10,8 +10,8 @@
           <span class="tag tag-ok">
             您共减免 {{ (discountBps / 100).toFixed(1) }}% (套餐 {{ (planDiscountBps / 100).toFixed(1) }}% + 等级 {{ (levelDiscountBps / 100).toFixed(1) }}%)
           </span>
-          <button class="btn btn-sm" :disabled="refreshing" @click="loadAll(true)">
-            {{ refreshing ? '刷新中...' : '刷新市场' }}
+          <button class="btn icon-btn" :disabled="refreshing" title="刷新市场" aria-label="刷新市场" @click="loadAll(true)">
+            <AppIcon name="refresh" :size="15" :spin="refreshing" />
           </button>
         </div>
       </div>
@@ -262,6 +262,7 @@
 <script setup>
 import { computed, onMounted, reactive, ref } from 'vue'
 import { apiFetch, fmtBytes, fmtDuration } from '../../api'
+import AppIcon from '../../components/AppIcon.vue'
 
 defineProps({
   quotas: { type: Object, default: () => ({}) },

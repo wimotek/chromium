@@ -1,16 +1,32 @@
 <template>
   <div v-if="visibleAnnouncements.length > 0 && !dismissed" class="announcement-ticker">
     <div class="banner" :class="bannerClass(current.level)" style="margin-bottom: 0; display: flex; align-items: center; justify-content: space-between; gap: 12px">
-      <div class="row" style="gap: 8px; flex: 1">
-        <span class="tag" :class="tagClass(current.level)">{{ current.is_pinned ? '置顶公告' : '系统公告' }}</span>
+      <div class="row" style="gap: 8px; flex: 1; min-width: 0">
+        <AppIcon name="megaphone" :size="15" />
+        <span class="tag" :class="tagClass(current.level)">{{ current.is_pinned ? '置顶' : '公告' }}</span>
         <strong>{{ current.title }}</strong>
         <span class="muted" style="color: inherit; opacity: 0.9">— {{ current.content }}</span>
       </div>
       <div class="row" style="gap: 6px; flex-shrink: 0">
-        <button v-if="visibleAnnouncements.length > 1" class="btn btn-sm" @click="nextItem">
-          下一条 ({{ idx + 1 }}/{{ visibleAnnouncements.length }})
+        <button
+          v-if="visibleAnnouncements.length > 1"
+          type="button"
+          class="btn btn-sm"
+          :title="`切换下一条公告 (${idx + 1}/${visibleAnnouncements.length})`"
+          @click="nextItem"
+        >
+          <span class="mono">{{ idx + 1 }}/{{ visibleAnnouncements.length }}</span>
+          <AppIcon name="chevron-right" :size="14" />
         </button>
-        <button class="btn btn-sm" @click="dismissed = true">收起</button>
+        <button
+          type="button"
+          class="btn icon-btn-sm"
+          title="收起公告"
+          aria-label="收起公告"
+          @click="dismissed = true"
+        >
+          <AppIcon name="x" :size="13" />
+        </button>
       </div>
     </div>
   </div>
@@ -19,6 +35,7 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
 import { apiFetch } from '../../api'
+import AppIcon from '../../components/AppIcon.vue'
 
 const visibleAnnouncements = ref([])
 const idx = ref(0)

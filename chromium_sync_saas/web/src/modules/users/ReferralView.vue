@@ -27,8 +27,8 @@
     <div class="card">
       <div class="card-title">
         <span>分享您的专属邀请链接（好友注册完成邮箱验证后双方即时到账）</span>
-        <button class="btn btn-sm" :disabled="refreshing" @click="load(true)">
-          {{ refreshing ? '刷新中...' : '刷新收益明细' }}
+        <button class="btn icon-btn" :disabled="refreshing" title="刷新收益明细" aria-label="刷新收益明细" @click="load(true)">
+          <AppIcon name="refresh" :size="15" :spin="refreshing" />
         </button>
       </div>
       <div class="grid-2">
@@ -36,14 +36,18 @@
           <label>我的专属邀请码</label>
           <div class="row">
             <input class="input mono" :value="overview.invite_code" readonly style="flex: 1" />
-            <button class="btn btn-sm btn-primary" @click="copy(overview.invite_code, '邀请码已复制')">复制邀请码</button>
+            <button class="btn icon-btn btn-primary" title="复制邀请码" aria-label="复制邀请码" @click="copy(overview.invite_code, '邀请码已复制')">
+              <AppIcon name="copy" :size="15" />
+            </button>
           </div>
         </div>
         <div class="field">
           <label>专属推广注册链接</label>
           <div class="row">
             <input class="input mono" :value="inviteLink" readonly style="flex: 1" />
-            <button class="btn btn-sm btn-emerald" @click="copy(inviteLink, '专属邀请链接已复制')">复制链接</button>
+            <button class="btn icon-btn btn-emerald" title="复制邀请链接" aria-label="复制邀请链接" @click="copy(inviteLink, '专属邀请链接已复制')">
+              <AppIcon name="copy" :size="15" />
+            </button>
           </div>
         </div>
       </div>
@@ -83,6 +87,7 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
 import { apiFetch } from '../../api'
+import AppIcon from '../../components/AppIcon.vue'
 
 const emit = defineEmits(['notify'])
 const overview = ref({

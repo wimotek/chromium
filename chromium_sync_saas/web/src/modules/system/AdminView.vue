@@ -54,8 +54,13 @@
         <div class="card-title">
           <span>用户管理 · 新增 / 资料认证 / 密码重置 / 调账 / 封禁与删除</span>
           <div class="row">
-            <button class="btn btn-sm" :disabled="refreshing" @click="load(true)">{{ refreshing ? '刷新中...' : '刷新列表' }}</button>
-            <button class="btn btn-sm btn-primary" @click="openCreateUserModal">+ 新增用户账号</button>
+            <button class="btn icon-btn" :disabled="refreshing" title="刷新列表" aria-label="刷新列表" @click="load(true)">
+              <AppIcon name="refresh" :size="15" :spin="refreshing" />
+            </button>
+            <button class="btn btn-sm btn-primary" @click="openCreateUserModal">
+              <AppIcon name="plus" :size="14" />
+              <span>新增用户</span>
+            </button>
           </div>
         </div>
 
@@ -1798,6 +1803,7 @@
 <script setup>
 import { computed, onMounted, reactive, ref } from 'vue'
 import { apiFetch } from '../../api'
+import AppIcon from '../../components/AppIcon.vue'
 import AnnouncementManager from '../announcements/AnnouncementManager.vue'
 import NotificationSettingsCard from '../notifications/NotificationSettingsCard.vue'
 

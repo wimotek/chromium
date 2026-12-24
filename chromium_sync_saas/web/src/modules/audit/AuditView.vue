@@ -11,10 +11,12 @@
         </select>
         <input class="input" style="width: 180px" v-model="actionFilter" placeholder="按 action 过滤" @keyup.enter="load(true)" />
         <button class="btn btn-sm" :disabled="loading" @click="load(true)">
-          {{ loading ? '筛选中...' : '筛选' }}
+          <AppIcon name="filter" :size="14" />
+          <span>{{ loading ? '筛选中...' : '筛选' }}</span>
         </button>
         <button class="btn btn-sm btn-primary" :disabled="exporting" @click="exportJsonl">
-          {{ exporting ? '导出中...' : '导出 JSONL' }}
+          <AppIcon name="download" :size="14" />
+          <span>{{ exporting ? '导出中...' : '导出 JSONL' }}</span>
         </button>
       </div>
     </div>
@@ -55,6 +57,7 @@
 <script setup>
 import { onMounted, ref } from 'vue'
 import { apiFetch } from '../../api'
+import AppIcon from '../../components/AppIcon.vue'
 
 const emit = defineEmits(['notify'])
 const logs = ref([])

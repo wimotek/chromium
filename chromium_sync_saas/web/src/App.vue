@@ -3,19 +3,27 @@
     <SetupWizard v-if="setupRequired" @completed="onSetupDone" />
 
     <div v-else-if="authBooting" class="auth-wrap">
-      <div class="card auth-card" style="text-align: center; padding: 36px 24px">
-        <h2 style="margin: 0 0 8px">Chromium Sync SaaS</h2>
+      <div class="card auth-card" style="text-align: center; padding: 36px 24px; align-items: center; gap: 10px">
+        <AppIcon name="loader" :size="26" spin extra-class="async-state-spinner" />
+        <h2 style="margin: 0; font-size: 18px">Chromium Sync SaaS</h2>
         <div class="muted" style="font-size: 13px">正在验证登录会话与节点环境，请稍候...</div>
       </div>
     </div>
 
     <div v-else-if="bootError" class="auth-wrap">
-      <div class="card auth-card" style="text-align: center; padding: 36px 24px">
-        <h2 style="margin: 0 0 8px">页面加载暂未完成</h2>
-        <div class="muted" style="font-size: 13px; margin-bottom: 18px">{{ bootError }}</div>
+      <div class="card auth-card" style="text-align: center; padding: 36px 24px; align-items: center; gap: 10px">
+        <AppIcon name="alert-circle" :size="28" extra-class="async-state-err-icon" />
+        <h2 style="margin: 0; font-size: 18px">页面加载暂未完成</h2>
+        <div class="muted" style="font-size: 13px; margin-bottom: 8px">{{ bootError }}</div>
         <div class="row" style="justify-content: center; gap: 10px">
-          <button class="btn btn-primary" @click="boot">重试连接</button>
-          <button class="btn" @click="logout">重新登录</button>
+          <button class="btn btn-primary" @click="boot">
+            <AppIcon name="refresh" :size="14" />
+            <span>重试连接</span>
+          </button>
+          <button class="btn" @click="logout">
+            <AppIcon name="logout" :size="14" />
+            <span>重新登录</span>
+          </button>
         </div>
       </div>
     </div>
@@ -25,105 +33,187 @@
     <button
       v-if="!authed || setupRequired"
       type="button"
-      class="btn btn-sm theme-fab"
-      :title="`当前主题：${themeLabel}（点击切换）`"
+      class="btn icon-btn theme-fab"
+      :title="`主题：${themeLabel}（点击切换）`"
+      :aria-label="`切换主题，当前：${themeLabel}`"
       @click="cycleTheme"
     >
-      {{ themeLabel }}
+      <AppIcon :name="themeIcon" :size="17" />
     </button>
 
     <template v-else>
       <header class="topbar">
-        <div class="brand">
-          <span>Chromium Sync SaaS</span>
-          <span class="brand-sub">{{ user.role === 'admin' ? 'ADMIN 运营版' : '租户工作台' }}</span>
+        <div class="brand" @click="selectTab('nodes')" style="cursor: pointer" title="返回我的节点与凭据">
+          <span class="brand-mark" aria-hidden="true">
+            <AppIcon name="bolt" :size="15" />
+          </span>
+          <span>Chromium Sync</span>
+          <span class="brand-sub">{{ user.role === 'admin' ? 'ADMIN' : 'SaaS' }}</span>
         </div>
 
-        <nav class="nav desktop-nav">
-          <button class="nav-btn" :class="{ active: tab === 'nodes' }" @click="selectTab('nodes')">我的节点与凭据</button>
-          <button class="nav-btn" :class="{ active: tab === 'market' }" @click="selectTab('market')">共享交易市场</button>
-          <button class="nav-btn" :class="{ active: tab === 'sync' }" @click="selectTab('sync')">Cookie 同步</button>
-          <button class="nav-btn" :class="{ active: tab === 'billing' }" @click="selectTab('billing')">
-            套餐与钱包 (<span class="mono">¥{{ user.balance_yuan || '0.00' }}</span>)
+        <nav class="nav desktop-nav" aria-label="主导航">
+          <button class="nav-btn" :class="{ active: tab === 'nodes' }" @click="selectTab('nodes')">
+            <AppIcon name="server" :size="15" />
+            <span>节点与凭据</span>
           </button>
-          <button class="nav-btn" :class="{ active: tab === 'referrals' }" @click="selectTab('referrals')">推广邀请</button>
-          <button class="nav-btn" :class="{ active: tab === 'audit' }" @click="selectTab('audit')">审计日志</button>
-          <button v-if="user.role === 'admin'" class="nav-btn" :class="{ active: tab === 'admin' }" @click="selectTab('admin')">运营管理台</button>
+          <button class="nav-btn" :class="{ active: tab === 'market' }" @click="selectTab('market')">
+            <AppIcon name="store" :size="15" />
+            <span>交易市场</span>
+          </button>
+          <button class="nav-btn" :class="{ active: tab === 'sync' }" @click="selectTab('sync')">
+            <AppIcon name="refresh" :size="15" />
+            <span>Cookie 同步</span>
+          </button>
+          <button class="nav-btn" :class="{ active: tab === 'billing' }" @click="selectTab('billing')">
+            <AppIcon name="wallet" :size="15" />
+            <span>套餐与钱包</span>
+            <span class="wallet-pill mono">¥{{ user.balance_yuan || '0.00' }}</span>
+          </button>
+          <button class="nav-btn" :class="{ active: tab === 'referrals' }" @click="selectTab('referrals')">
+            <AppIcon name="gift" :size="15" />
+            <span>推广邀请</span>
+          </button>
+          <button class="nav-btn" :class="{ active: tab === 'audit' }" @click="selectTab('audit')">
+            <AppIcon name="shield" :size="15" />
+            <span>审计日志</span>
+          </button>
+          <button v-if="user.role === 'admin'" class="nav-btn" :class="{ active: tab === 'admin' }" @click="selectTab('admin')">
+            <AppIcon name="sliders" :size="15" />
+            <span>运营管理台</span>
+          </button>
         </nav>
 
         <div class="topbar-right">
-          <div class="row topbar-user-meta" style="gap: 8px">
-            <span v-if="level" class="tag" :style="{ color: level.badge_color, borderColor: level.badge_color }">{{ level.name }}</span>
-            <span class="tag tag-info">{{ user.username }} · {{ plan?.name || 'Starter' }}</span>
+          <div class="row topbar-user-meta" style="gap: 6px">
+            <span
+              v-if="level"
+              class="tag tag-with-icon"
+              :style="{ color: level.badge_color, borderColor: level.badge_color }"
+              :title="`当前等级：${level.name}`"
+            >
+              <AppIcon name="award" :size="12" />
+              <span>{{ level.name }}</span>
+            </span>
+            <span class="tag tag-info tag-with-icon" :title="`${user.username} · ${plan?.name || 'Starter'}`">
+              <AppIcon name="user" :size="12" />
+              <span>{{ user.username }}</span>
+            </span>
           </div>
           <button
             type="button"
-            class="btn btn-sm"
-            :title="`主题模式：${themeLabel}（点击切换：跟随系统 / 亮色 / 暗色）`"
+            class="btn icon-btn"
+            :title="`主题：${themeLabel}（点击切换：跟随系统 / 亮色 / 暗色）`"
+            :aria-label="`切换主题，当前：${themeLabel}`"
             @click="cycleTheme"
           >
-            {{ themeLabel }}
+            <AppIcon :name="themeIcon" :size="16" />
           </button>
           <button
-            class="btn btn-sm mobile-menu-btn"
+            type="button"
+            class="btn icon-btn mobile-menu-btn"
             :aria-expanded="mobileMenuOpen"
-            title="窄屏 / 移动端页面切换菜单"
+            :title="mobileMenuOpen ? '收起菜单' : '展开导航菜单'"
+            :aria-label="mobileMenuOpen ? '收起菜单' : '展开导航菜单'"
             @click="mobileMenuOpen = !mobileMenuOpen"
           >
-            {{ mobileMenuOpen ? '收起菜单' : '导航菜单' }}
+            <AppIcon :name="mobileMenuOpen ? 'x' : 'menu'" :size="17" />
           </button>
-          <button class="btn btn-sm" @click="logout">退出</button>
+          <button
+            type="button"
+            class="btn icon-btn icon-btn-danger-hover"
+            title="退出登录"
+            aria-label="退出登录"
+            @click="logout"
+          >
+            <AppIcon name="logout" :size="16" />
+          </button>
         </div>
       </header>
 
       <div v-if="mobileMenuOpen" class="mobile-nav-drawer">
         <div class="row" style="padding: 4px 2px 8px; border-bottom: 1px solid var(--border); margin-bottom: 4px">
-          <span v-if="level" class="tag" :style="{ color: level.badge_color, borderColor: level.badge_color }">{{ level.name }}</span>
-          <span class="tag tag-info">{{ user.username }} · {{ plan?.name || 'Starter' }}</span>
+          <span v-if="level" class="tag tag-with-icon" :style="{ color: level.badge_color, borderColor: level.badge_color }">
+            <AppIcon name="award" :size="12" />
+            <span>{{ level.name }}</span>
+          </span>
+          <span class="tag tag-info tag-with-icon">
+            <AppIcon name="user" :size="12" />
+            <span>{{ user.username }} · {{ plan?.name || 'Starter' }}</span>
+          </span>
         </div>
-        <button class="nav-btn" :class="{ active: tab === 'nodes' }" @click="selectTab('nodes')">我的节点与凭据</button>
-        <button class="nav-btn" :class="{ active: tab === 'market' }" @click="selectTab('market')">共享交易市场</button>
-        <button class="nav-btn" :class="{ active: tab === 'sync' }" @click="selectTab('sync')">Cookie 同步</button>
-        <button class="nav-btn" :class="{ active: tab === 'billing' }" @click="selectTab('billing')">
-          套餐与钱包 (¥{{ user.balance_yuan || '0.00' }})
+        <button class="nav-btn" :class="{ active: tab === 'nodes' }" @click="selectTab('nodes')">
+          <AppIcon name="server" :size="15" />
+          <span>我的节点与凭据</span>
         </button>
-        <button class="nav-btn" :class="{ active: tab === 'referrals' }" @click="selectTab('referrals')">推广邀请</button>
-        <button class="nav-btn" :class="{ active: tab === 'audit' }" @click="selectTab('audit')">审计日志</button>
-        <button v-if="user.role === 'admin'" class="nav-btn" :class="{ active: tab === 'admin' }" @click="selectTab('admin')">运营管理台</button>
+        <button class="nav-btn" :class="{ active: tab === 'market' }" @click="selectTab('market')">
+          <AppIcon name="store" :size="15" />
+          <span>共享交易市场</span>
+        </button>
+        <button class="nav-btn" :class="{ active: tab === 'sync' }" @click="selectTab('sync')">
+          <AppIcon name="refresh" :size="15" />
+          <span>Cookie 同步</span>
+        </button>
+        <button class="nav-btn" :class="{ active: tab === 'billing' }" @click="selectTab('billing')">
+          <AppIcon name="wallet" :size="15" />
+          <span>套餐与钱包</span>
+          <span class="wallet-pill mono">¥{{ user.balance_yuan || '0.00' }}</span>
+        </button>
+        <button class="nav-btn" :class="{ active: tab === 'referrals' }" @click="selectTab('referrals')">
+          <AppIcon name="gift" :size="15" />
+          <span>推广邀请</span>
+        </button>
+        <button class="nav-btn" :class="{ active: tab === 'audit' }" @click="selectTab('audit')">
+          <AppIcon name="shield" :size="15" />
+          <span>审计日志</span>
+        </button>
+        <button v-if="user.role === 'admin'" class="nav-btn" :class="{ active: tab === 'admin' }" @click="selectTab('admin')">
+          <AppIcon name="sliders" :size="15" />
+          <span>运营管理台</span>
+        </button>
       </div>
 
       <AnnouncementBanner />
 
       <main class="main">
-        <MyNodesView
-          v-if="tab === 'nodes'"
-          :user="user"
-          :quotas="quotas"
-          :platform-fee-bps="authStatus.platform_fee_bps || 2500"
-          :channel-fees="channelFees"
-          :user-level="level"
-          @notify="showToast"
-          @refresh-profile="refreshProfile"
-          @go-market="selectTab('market')"
-        />
-        <MarketView
-          v-else-if="tab === 'market'"
-          :quotas="quotas"
-          @notify="showToast"
-          @refresh-profile="refreshProfile"
-          @go-my-nodes="selectTab('nodes')"
-        />
-        <SyncPolicyView v-else-if="tab === 'sync'" @notify="showToast" />
-        <BillingView
-          v-else-if="tab === 'billing'"
-          :return-order-no="billingReturnOrderNo"
-          @return-order-handled="billingReturnOrderNo = ''"
-          @notify="showToast"
-          @refresh-profile="refreshProfile"
-        />
-        <ReferralView v-else-if="tab === 'referrals'" @notify="showToast" />
-        <AuditView v-else-if="tab === 'audit'" @notify="showToast" />
-        <AdminView v-else-if="tab === 'admin' && user.role === 'admin'" :current-user-id="user.id" @notify="showToast" />
+        <KeepAlive :max="7">
+          <MyNodesView
+            v-if="tab === 'nodes'"
+            :key="'nodes'"
+            :user="user"
+            :quotas="quotas"
+            :platform-fee-bps="authStatus.platform_fee_bps || 2500"
+            :channel-fees="channelFees"
+            :user-level="level"
+            @notify="showToast"
+            @refresh-profile="refreshProfile"
+            @go-market="selectTab('market')"
+          />
+          <MarketView
+            v-else-if="tab === 'market'"
+            :key="'market'"
+            :quotas="quotas"
+            @notify="showToast"
+            @refresh-profile="refreshProfile"
+            @go-my-nodes="selectTab('nodes')"
+          />
+          <SyncPolicyView v-else-if="tab === 'sync'" :key="'sync'" @notify="showToast" />
+          <BillingView
+            v-else-if="tab === 'billing'"
+            :key="'billing'"
+            :return-order-no="billingReturnOrderNo"
+            @return-order-handled="billingReturnOrderNo = ''"
+            @notify="showToast"
+            @refresh-profile="refreshProfile"
+          />
+          <ReferralView v-else-if="tab === 'referrals'" :key="'referrals'" @notify="showToast" />
+          <AuditView v-else-if="tab === 'audit'" :key="'audit'" @notify="showToast" />
+          <AdminView
+            v-else-if="tab === 'admin' && user.role === 'admin'"
+            :key="'admin'"
+            :current-user-id="user.id"
+            @notify="showToast"
+          />
+        </KeepAlive>
       </main>
     </template>
 
@@ -135,27 +225,112 @@
       role="status"
       aria-live="polite"
     >
-      <span class="toast-icon">{{ toastType === 'error' ? '!' : toastType === 'ok' ? '✓' : 'i' }}</span>
+      <span class="toast-icon">
+        <AppIcon
+          :name="toastType === 'error' ? 'alert-circle' : toastType === 'ok' ? 'check-circle' : 'info'"
+          :size="15"
+        />
+      </span>
       <span>{{ toastMsg }}</span>
-      <button type="button" class="toast-close" aria-label="关闭提示" @click="toastMsg = ''">×</button>
+      <button type="button" class="toast-close" aria-label="关闭提示" @click="toastMsg = ''">
+        <AppIcon name="x" :size="14" />
+      </button>
     </div>
   </div>
 </template>
 
 <script setup>
-import { computed, defineAsyncComponent, onMounted, onUnmounted, ref } from 'vue'
+import { computed, defineAsyncComponent, h, onMounted, onUnmounted, ref } from 'vue'
 import { apiFetch } from './api'
+import AppIcon from './components/AppIcon.vue'
+import AsyncViewState from './components/AsyncViewState.vue'
 import AnnouncementBanner from './modules/announcements/AnnouncementBanner.vue'
 import MyNodesView from './modules/nodes/MyNodesView.vue'
 import AuthGate from './modules/users/AuthGate.vue'
 import SetupWizard from './modules/system/SetupWizard.vue'
 
-const MarketView = defineAsyncComponent(() => import('./modules/market/MarketView.vue'))
-const SyncPolicyView = defineAsyncComponent(() => import('./modules/sync/SyncPolicyView.vue'))
-const BillingView = defineAsyncComponent(() => import('./modules/billing/BillingView.vue'))
-const ReferralView = defineAsyncComponent(() => import('./modules/users/ReferralView.vue'))
-const AuditView = defineAsyncComponent(() => import('./modules/audit/AuditView.vue'))
-const AdminView = defineAsyncComponent(() => import('./modules/system/AdminView.vue'))
+const loadMarketView = () => import('./modules/market/MarketView.vue')
+const loadSyncPolicyView = () => import('./modules/sync/SyncPolicyView.vue')
+const loadBillingView = () => import('./modules/billing/BillingView.vue')
+const loadReferralView = () => import('./modules/users/ReferralView.vue')
+const loadAuditView = () => import('./modules/audit/AuditView.vue')
+const loadAdminView = () => import('./modules/system/AdminView.vue')
+
+const AsyncLoadingView = {
+  render: () => h(AsyncViewState, { mode: 'loading' }),
+}
+
+function createAsyncView(loader) {
+  return defineAsyncComponent({
+    loader,
+    loadingComponent: AsyncLoadingView,
+    errorComponent: {
+      emits: [],
+      render() {
+        return h(AsyncViewState, {
+          mode: 'error',
+          onRetry: () => {
+            if (typeof window !== 'undefined') window.location.reload()
+          },
+        })
+      },
+    },
+    delay: 60,
+    timeout: 15000,
+    onError(error, retry, fail, attempts) {
+      if (attempts <= 1 && !String(error?.message || '').includes('dynamically imported module')) {
+        retry()
+      } else {
+        fail()
+      }
+    },
+  })
+}
+
+const MarketView = createAsyncView(loadMarketView)
+const SyncPolicyView = createAsyncView(loadSyncPolicyView)
+const BillingView = createAsyncView(loadBillingView)
+const ReferralView = createAsyncView(loadReferralView)
+const AuditView = createAsyncView(loadAuditView)
+const AdminView = createAsyncView(loadAdminView)
+
+let chunksPrefetched = false
+let prefetchTimer = null
+
+function prefetchRouteChunks() {
+  if (chunksPrefetched || typeof window === 'undefined') return
+  chunksPrefetched = true
+  const loaders = [loadMarketView, loadSyncPolicyView, loadBillingView, loadReferralView, loadAuditView]
+  if (user.value?.role === 'admin') {
+    loaders.push(loadAdminView)
+  }
+  const runNext = (idx) => {
+    if (idx >= loaders.length) return
+    loaders[idx]().catch(() => {})
+    prefetchTimer = setTimeout(() => runNext(idx + 1), 180)
+  }
+  if (typeof window.requestIdleCallback === 'function') {
+    window.requestIdleCallback(() => runNext(0), { timeout: 1500 })
+  } else {
+    prefetchTimer = setTimeout(() => runNext(0), 600)
+  }
+}
+
+function handleVitePreloadError(event) {
+  if (typeof window === 'undefined') return
+  try {
+    const key = 'saas_chunk_reload_at'
+    const last = Number(sessionStorage.getItem(key) || 0)
+    const now = Date.now()
+    if (!last || now - last > 15000) {
+      sessionStorage.setItem(key, String(now))
+      event?.preventDefault?.()
+      window.location.reload()
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 const setupRequired = ref(false)
 const authBooting = ref(true)
@@ -202,6 +377,11 @@ const themeLabel = computed(() => {
   if (themeMode.value === 'light') return '亮色'
   if (themeMode.value === 'dark') return '暗色'
   return '跟随系统'
+})
+const themeIcon = computed(() => {
+  if (themeMode.value === 'light') return 'sun'
+  if (themeMode.value === 'dark') return 'moon'
+  return 'monitor'
 })
 
 function applyTheme(mode) {
@@ -251,6 +431,7 @@ function syncTabToUrl(nextTab) {
 }
 
 function selectTab(nextTab) {
+  if (nextTab === 'admin' && user.value?.role !== 'admin') return
   tab.value = nextTab
   mobileMenuOpen.value = false
   syncTabToUrl(nextTab)
@@ -358,6 +539,7 @@ async function boot() {
         tab.value = 'nodes'
       }
       authed.value = true
+      prefetchRouteChunks()
       if (tab.value !== 'billing') {
         bootRefreshTimer = setTimeout(() => {
           bootRefreshTimer = null
@@ -414,6 +596,7 @@ async function onSetupDone(res) {
     plan.value = res.plan || null
     level.value = res.level || null
     authed.value = true
+    prefetchRouteChunks()
     await refreshProfile()
     showToast('SaaS 平台初始化完成，欢迎进入控制台')
   } else {
@@ -430,6 +613,7 @@ async function onAuthed(res) {
   level.value = res.level || null
   authBooting.value = false
   authed.value = true
+  prefetchRouteChunks()
   await refreshProfile()
 }
 
@@ -477,11 +661,16 @@ onMounted(() => {
     }
   }
   window.addEventListener('saas:unauthorized', onUnauthorized)
+  window.addEventListener('vite:preloadError', handleVitePreloadError)
   boot()
 })
 
 onUnmounted(() => {
   clearBootRefreshTimer()
+  if (prefetchTimer) {
+    clearTimeout(prefetchTimer)
+    prefetchTimer = null
+  }
   if (systemThemeMQ) {
     if (systemThemeMQ.removeEventListener) {
       systemThemeMQ.removeEventListener('change', handleSystemThemeChange)
@@ -490,5 +679,6 @@ onUnmounted(() => {
     }
   }
   window.removeEventListener('saas:unauthorized', onUnauthorized)
+  window.removeEventListener('vite:preloadError', handleVitePreloadError)
 })
 </script>
