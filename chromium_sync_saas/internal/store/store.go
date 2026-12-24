@@ -24,9 +24,18 @@ import (
 
 // Store encapsulates SQLite WAL and MySQL persistence for the multi-tenant SaaS Hub.
 type Store struct {
-	mu     sync.RWMutex
-	db     *sql.DB
-	dbType string
+	mu            sync.RWMutex
+	db            *sql.DB
+	dbType        string
+	dbTarget      string
+	backupDir     string
+	backupRunMu   sync.Mutex
+	backupStateMu sync.Mutex
+	backupRunning bool
+	backupStopCh  chan struct{}
+	lastBackupAt  string
+	lastBackupOk  bool
+	lastBackupErr string
 }
 
 // Open initializes the database connection, applies all 13 tables, and seeds plans/levels/settings.
@@ -59,14 +68,15 @@ func openRawDB(b config.BootstrapConfig) (*sql.DB, error) {
 		if port <= 0 {
 			port = 3306
 		}
-		dsn := fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?charset=utf8mb4&parseTime=false&timeout=5s",
+		dsn := fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?charset=utf8mb4&parseTime=false&timeout=5s&readTimeout=15s&writeTimeout=15s&loc=Local",
 			b.MySQLUser, b.MySQLPassword, b.MySQLHost, port, b.MySQLDatabase)
 		db, err := sql.Open("mysql", dsn)
 		if err != nil {
 			return nil, err
 		}
 		db.SetMaxOpenConns(32)
-		db.SetMaxIdleConns(8)
+		db.SetMaxIdleConns(10)
+		db.SetConnMaxIdleTime(2 * time.Minute)
 		db.SetConnMaxLifetime(5 * time.Minute)
 		return db, nil
 	}
@@ -78,11 +88,12 @@ func openRawDB(b config.BootstrapConfig) (*sql.DB, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(10000)")
+	db, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(15000)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-16000)")
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
+	db.SetConnMaxLifetime(0)
 	return db, nil
 }
 
@@ -99,8 +110,21 @@ func (s *Store) Connect(b config.BootstrapConfig, cfg *config.Config) error {
 		return err
 	}
 	dbType := "sqlite"
+	target := b.SQLitePath
+	if target == "" {
+		target = "/data/saas.db"
+	}
 	if strings.EqualFold(strings.TrimSpace(b.DBType), "mysql") {
 		dbType = "mysql"
+		port := b.MySQLPort
+		if port <= 0 {
+			port = 3306
+		}
+		target = fmt.Sprintf("mysql://%s:%d/%s", b.MySQLHost, port, b.MySQLDatabase)
+	}
+	backupDir := filepath.Join("/data", "backups")
+	if cfg != nil && cfg.DataDir != "" {
+		backupDir = filepath.Join(cfg.DataDir, "backups")
 	}
 
 	s.mu.Lock()
@@ -109,6 +133,8 @@ func (s *Store) Connect(b config.BootstrapConfig, cfg *config.Config) error {
 	}
 	s.db = db
 	s.dbType = dbType
+	s.dbTarget = target
+	s.backupDir = backupDir
 	s.mu.Unlock()
 
 	if err := s.migrate(); err != nil {
@@ -124,6 +150,7 @@ func (s *Store) DBType() string {
 }
 
 func (s *Store) Close() {
+	s.StopBackupLoop()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.db != nil {
@@ -393,6 +420,10 @@ func (s *Store) seedDefaults(cfg *config.Config) error {
 		"router_enable_pre_probe":         "1",
 		"router_enable_circuit":           "1",
 		"router_enable_stickiness":        "1",
+		"db_backup_enabled":               "1",
+		"db_backup_interval_hours":        "6",
+		"db_backup_retain_days":           "7",
+		"db_backup_max_files":             "28",
 	}
 	for k, v := range defaults {
 		if _, ok := s.GetSetting(k); !ok {
@@ -1291,16 +1322,57 @@ func (s *Store) AddNodeOnlineSeconds(id, secs int64) {
 }
 
 func (s *Store) AddNodeTraffic(id, cdpRx, cdpTx, netRx, netTx int64, activeStreams *int) {
+	s.AddNodeTrafficWithSpeed(id, cdpRx, cdpTx, netRx, netTx, activeStreams, -1)
+}
+
+func (s *Store) AddNodeTrafficWithSpeed(id, cdpRx, cdpTx, netRx, netTx int64, activeStreams *int, avgSpeedKbps int) {
 	s.mu.RLock()
 	db := s.db
 	s.mu.RUnlock()
+	if activeStreams != nil && avgSpeedKbps >= 0 {
+		_, _ = db.Exec(`UPDATE nodes SET cdp_rx_bytes=cdp_rx_bytes+?, cdp_tx_bytes=cdp_tx_bytes+?, net_rx_bytes=net_rx_bytes+?, net_tx_bytes=net_tx_bytes+?, active_cdp_streams=?, avg_speed_kbps=?, last_metrics_at=? WHERE id=?`,
+			cdpRx, cdpTx, netRx, netTx, *activeStreams, avgSpeedKbps, nowStr(), id)
+		return
+	}
 	if activeStreams != nil {
 		_, _ = db.Exec(`UPDATE nodes SET cdp_rx_bytes=cdp_rx_bytes+?, cdp_tx_bytes=cdp_tx_bytes+?, net_rx_bytes=net_rx_bytes+?, net_tx_bytes=net_tx_bytes+?, active_cdp_streams=?, last_metrics_at=? WHERE id=?`,
 			cdpRx, cdpTx, netRx, netTx, *activeStreams, nowStr(), id)
 		return
 	}
+	if avgSpeedKbps >= 0 {
+		_, _ = db.Exec(`UPDATE nodes SET cdp_rx_bytes=cdp_rx_bytes+?, cdp_tx_bytes=cdp_tx_bytes+?, net_rx_bytes=net_rx_bytes+?, net_tx_bytes=net_tx_bytes+?, avg_speed_kbps=?, last_metrics_at=? WHERE id=?`,
+			cdpRx, cdpTx, netRx, netTx, avgSpeedKbps, nowStr(), id)
+		return
+	}
 	_, _ = db.Exec(`UPDATE nodes SET cdp_rx_bytes=cdp_rx_bytes+?, cdp_tx_bytes=cdp_tx_bytes+?, net_rx_bytes=net_rx_bytes+?, net_tx_bytes=net_tx_bytes+?, last_metrics_at=? WHERE id=?`,
 		cdpRx, cdpTx, netRx, netTx, nowStr(), id)
+}
+
+func (s *Store) UpdateNodeLatency(id int64, latencyMs int) {
+	if latencyMs <= 0 {
+		return
+	}
+	s.mu.RLock()
+	db := s.db
+	s.mu.RUnlock()
+	_, _ = db.Exec(`UPDATE nodes SET avg_latency_ms=?, last_metrics_at=? WHERE id=?`, latencyMs, nowStr(), id)
+}
+
+func (s *Store) UpdateNodeLatencySpeed(id int64, latencyMs, speedKbps int) {
+	s.mu.RLock()
+	db := s.db
+	s.mu.RUnlock()
+	if latencyMs > 0 && speedKbps >= 0 {
+		_, _ = db.Exec(`UPDATE nodes SET avg_latency_ms=?, avg_speed_kbps=?, last_metrics_at=? WHERE id=?`, latencyMs, speedKbps, nowStr(), id)
+		return
+	}
+	if latencyMs > 0 {
+		_, _ = db.Exec(`UPDATE nodes SET avg_latency_ms=?, last_metrics_at=? WHERE id=?`, latencyMs, nowStr(), id)
+		return
+	}
+	if speedKbps >= 0 {
+		_, _ = db.Exec(`UPDATE nodes SET avg_speed_kbps=?, last_metrics_at=? WHERE id=?`, speedKbps, nowStr(), id)
+	}
 }
 
 func (s *Store) DeleteNode(id int64) error {

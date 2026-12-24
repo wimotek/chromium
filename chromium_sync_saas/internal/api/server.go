@@ -1,10 +1,13 @@
 package api
 
 import (
+	"bufio"
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -189,6 +192,9 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("GET /api/notifications/channels", s.requireAdmin(s.handleListNotifyChannels))
 	m.HandleFunc("POST /api/notifications/channels/{channel_id}", s.requireAdmin(s.handleSaveNotifyChannel))
 	m.HandleFunc("POST /api/notifications/channels/{channel_id}/test", s.requireAdmin(s.handleTestNotifyChannel))
+	m.HandleFunc("GET /api/notifications/routing", s.requireAdmin(s.handleGetNotifyRouting))
+	m.HandleFunc("POST /api/notifications/routing", s.requireAdmin(s.handleSaveNotifyRouting))
+	m.HandleFunc("GET /api/notifications/logs", s.requireAdmin(s.handleListNotifyLogs))
 	m.HandleFunc("GET /api/notifications/settings", s.requireAdmin(s.handleGetNotifySettings))
 	m.HandleFunc("POST /api/notifications/settings", s.requireAdmin(s.handleSaveNotifySettings))
 	m.HandleFunc("POST /api/notifications/test-email", s.requireAdmin(s.handleTestNotifyEmail))
@@ -197,6 +203,11 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("GET /api/admin/settings", s.requireAdmin(s.handleAdminGetSettings))
 	m.HandleFunc("POST /api/admin/settings", s.requireAdmin(s.handleAdminSaveSettings))
 	m.HandleFunc("GET /api/admin/overview", s.requireAdmin(s.handleAdminOverview))
+	m.HandleFunc("GET /api/admin/db/backups", s.requireAdmin(s.handleAdminListBackups))
+	m.HandleFunc("POST /api/admin/db/backup-now", s.requireAdmin(s.handleAdminBackupNow))
+	m.HandleFunc("PUT /api/admin/db/backup-config", s.requireAdmin(s.handleAdminSaveBackupConfig))
+	m.HandleFunc("GET /api/admin/db/backups/{filename}", s.requireAdmin(s.handleAdminDownloadBackup))
+	m.HandleFunc("DELETE /api/admin/db/backups/{filename}", s.requireAdmin(s.handleAdminDeleteBackup))
 	m.HandleFunc("GET /api/admin/users", s.requireAdmin(s.handleAdminListUsers))
 	m.HandleFunc("POST /api/admin/users", s.requireAdmin(s.handleAdminCreateUser))
 	m.HandleFunc("PUT /api/admin/users/{uid}", s.requireAdmin(s.handleAdminUpdateUser))
@@ -336,25 +347,132 @@ func (s *Server) disableSetupRoutes() {
 	s.setupMux.Store(nil)
 }
 
+func addVaryHeader(h http.Header, value string) {
+	for _, existing := range h.Values("Vary") {
+		for _, part := range strings.Split(existing, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), value) {
+				return
+			}
+		}
+	}
+	h.Add("Vary", value)
+}
+
+func isPrecompressedAssetPath(p string) bool {
+	lp := strings.ToLower(p)
+	for _, ext := range []string{".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".woff2", ".woff", ".ico", ".zip", ".gz", ".br", ".mp4", ".webm", ".mp3"} {
+		if strings.HasSuffix(lp, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+func shouldSkipGzipContentType(ct string) bool {
+	lct := strings.ToLower(strings.TrimSpace(ct))
+	if lct == "" {
+		return false
+	}
+	for _, prefix := range []string{"text/event-stream", "image/", "audio/", "video/", "font/", "application/octet-stream", "application/zip", "application/gzip"} {
+		if strings.HasPrefix(lct, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 type gzipResponseWriter struct {
-	io.Writer
 	http.ResponseWriter
+	gz          *gzip.Writer
+	wroteHeader bool
+	useGzip     bool
+	statusCode  int
+}
+
+func (g *gzipResponseWriter) WriteHeader(code int) {
+	if g.wroteHeader {
+		return
+	}
+	g.wroteHeader = true
+	g.statusCode = code
+	h := g.ResponseWriter.Header()
+	if code < 200 ||
+		code == http.StatusNoContent ||
+		code == http.StatusNotModified ||
+		code == http.StatusPartialContent ||
+		h.Get("Content-Encoding") != "" ||
+		shouldSkipGzipContentType(h.Get("Content-Type")) {
+		g.ResponseWriter.WriteHeader(code)
+		return
+	}
+	g.useGzip = true
+	h.Del("Content-Length")
+	h.Set("Content-Encoding", "gzip")
+	addVaryHeader(h, "Accept-Encoding")
+	g.gz = gzip.NewWriter(g.ResponseWriter)
+	g.ResponseWriter.WriteHeader(code)
 }
 
 func (g *gzipResponseWriter) Write(b []byte) (int, error) {
-	return g.Writer.Write(b)
+	if !g.wroteHeader {
+		if g.ResponseWriter.Header().Get("Content-Type") == "" && len(b) > 0 {
+			g.ResponseWriter.Header().Set("Content-Type", http.DetectContentType(b))
+		}
+		g.WriteHeader(http.StatusOK)
+	}
+	if g.useGzip && g.gz != nil {
+		return g.gz.Write(b)
+	}
+	return g.ResponseWriter.Write(b)
+}
+
+func (g *gzipResponseWriter) Flush() {
+	if g.gz != nil {
+		_ = g.gz.Flush()
+	}
+	if f, ok := g.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (g *gzipResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if h, ok := g.ResponseWriter.(http.Hijacker); ok {
+		return h.Hijack()
+	}
+	return nil, nil, errors.New("hijack not supported")
+}
+
+func (g *gzipResponseWriter) Unwrap() http.ResponseWriter {
+	return g.ResponseWriter
+}
+
+func (g *gzipResponseWriter) Close() {
+	if g.gz != nil {
+		_ = g.gz.Close()
+	}
 }
 
 func (s *Server) gzipMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") || !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+		p := r.URL.Path
+		if r.Method == http.MethodHead ||
+			r.Method == http.MethodOptions ||
+			strings.EqualFold(r.Header.Get("Upgrade"), "websocket") ||
+			r.Header.Get("Range") != "" ||
+			strings.HasPrefix(p, "/mcp") ||
+			(strings.HasPrefix(p, "/cdp/") && strings.HasSuffix(p, "/ws")) ||
+			isPrecompressedAssetPath(p) {
 			next.ServeHTTP(w, r)
 			return
 		}
-		w.Header().Set("Content-Encoding", "gzip")
-		gz := gzip.NewWriter(w)
-		defer gz.Close()
-		next.ServeHTTP(&gzipResponseWriter{Writer: gz, ResponseWriter: w}, r)
+		addVaryHeader(w.Header(), "Accept-Encoding")
+		if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		gw := &gzipResponseWriter{ResponseWriter: w}
+		defer gw.Close()
+		next.ServeHTTP(gw, r)
 	})
 }
 

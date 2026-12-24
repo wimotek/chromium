@@ -9,7 +9,28 @@
       </div>
     </div>
 
+    <div v-else-if="bootError" class="auth-wrap">
+      <div class="card auth-card" style="text-align: center; padding: 36px 24px">
+        <h2 style="margin: 0 0 8px">页面加载暂未完成</h2>
+        <div class="muted" style="font-size: 13px; margin-bottom: 18px">{{ bootError }}</div>
+        <div class="row" style="justify-content: center; gap: 10px">
+          <button class="btn btn-primary" @click="boot">重试连接</button>
+          <button class="btn" @click="logout">重新登录</button>
+        </div>
+      </div>
+    </div>
+
     <AuthGate v-else-if="!authed" :status="authStatus" @authenticated="onAuthed" />
+
+    <button
+      v-if="!authed || setupRequired"
+      type="button"
+      class="btn btn-sm theme-fab"
+      :title="`当前主题：${themeLabel}（点击切换）`"
+      @click="cycleTheme"
+    >
+      {{ themeLabel }}
+    </button>
 
     <template v-else>
       <header class="topbar">
@@ -35,6 +56,14 @@
             <span v-if="level" class="tag" :style="{ color: level.badge_color, borderColor: level.badge_color }">{{ level.name }}</span>
             <span class="tag tag-info">{{ user.username }} · {{ plan?.name || 'Starter' }}</span>
           </div>
+          <button
+            type="button"
+            class="btn btn-sm"
+            :title="`主题模式：${themeLabel}（点击切换：跟随系统 / 亮色 / 暗色）`"
+            @click="cycleTheme"
+          >
+            {{ themeLabel }}
+          </button>
           <button
             class="btn btn-sm mobile-menu-btn"
             :aria-expanded="mobileMenuOpen"
@@ -114,13 +143,13 @@
 </template>
 
 <script setup>
-import { defineAsyncComponent, onMounted, onUnmounted, ref } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref } from 'vue'
 import { apiFetch } from './api'
 import AnnouncementBanner from './modules/announcements/AnnouncementBanner.vue'
+import MyNodesView from './modules/nodes/MyNodesView.vue'
 import AuthGate from './modules/users/AuthGate.vue'
 import SetupWizard from './modules/system/SetupWizard.vue'
 
-const MyNodesView = defineAsyncComponent(() => import('./modules/nodes/MyNodesView.vue'))
 const MarketView = defineAsyncComponent(() => import('./modules/market/MarketView.vue'))
 const SyncPolicyView = defineAsyncComponent(() => import('./modules/sync/SyncPolicyView.vue'))
 const BillingView = defineAsyncComponent(() => import('./modules/billing/BillingView.vue'))
@@ -130,7 +159,9 @@ const AdminView = defineAsyncComponent(() => import('./modules/system/AdminView.
 
 const setupRequired = ref(false)
 const authBooting = ref(true)
+const bootError = ref('')
 const authed = ref(false)
+let bootRefreshTimer = null
 const authStatus = ref({})
 const user = ref({})
 const plan = ref(null)
@@ -165,6 +196,40 @@ const _initNav = resolveInitialNavigation()
 const tab = ref(_initNav.initialTab)
 const billingReturnOrderNo = ref(_initNav.returnOrderNo)
 const mobileMenuOpen = ref(false)
+const themeMode = ref('system')
+let systemThemeMQ = null
+const themeLabel = computed(() => {
+  if (themeMode.value === 'light') return '亮色'
+  if (themeMode.value === 'dark') return '暗色'
+  return '跟随系统'
+})
+
+function applyTheme(mode) {
+  if (typeof document === 'undefined') return
+  const valid = mode === 'light' || mode === 'dark' || mode === 'system' ? mode : 'system'
+  themeMode.value = valid
+  const prefersDark =
+    typeof window !== 'undefined' &&
+    window.matchMedia &&
+    window.matchMedia('(prefers-color-scheme: dark)').matches
+  const resolved = valid === 'system' ? (prefersDark ? 'dark' : 'light') : valid
+  document.documentElement.dataset.theme = resolved
+}
+
+function cycleTheme() {
+  const next = themeMode.value === 'system' ? 'light' : themeMode.value === 'light' ? 'dark' : 'system'
+  try {
+    localStorage.setItem('saas_theme', next)
+  } catch {
+    // ignore
+  }
+  applyTheme(next)
+}
+
+function handleSystemThemeChange() {
+  if (themeMode.value === 'system') applyTheme('system')
+}
+
 const toastMsg = ref('')
 const toastType = ref('ok')
 const toastKey = ref(0)
@@ -238,13 +303,34 @@ async function refreshProfile(updatedPayload = null) {
   }
 }
 
+function clearBootRefreshTimer() {
+  if (bootRefreshTimer) {
+    clearTimeout(bootRefreshTimer)
+    bootRefreshTimer = null
+  }
+}
+
+async function retryOnce(fn, delayMs = 350) {
+  try {
+    return await fn()
+  } catch (err) {
+    if (err?.status === 401 || err?.status === 403) {
+      throw err
+    }
+    await new Promise((resolve) => setTimeout(resolve, delayMs))
+    return fn()
+  }
+}
+
 async function boot() {
+  clearBootRefreshTimer()
   authBooting.value = true
+  bootError.value = ''
   try {
     const hasToken = Boolean(localStorage.getItem('saas_token'))
     const [stResult, profResult] = await Promise.allSettled([
-      apiFetch('/api/auth/status'),
-      hasToken ? apiFetch('/api/profile') : Promise.resolve(null),
+      retryOnce(() => apiFetch('/api/auth/status')),
+      hasToken ? retryOnce(() => apiFetch('/api/profile')) : Promise.resolve(null),
     ])
 
     if (stResult.status === 'fulfilled' && stResult.value) {
@@ -258,7 +344,12 @@ async function boot() {
       }
     }
 
-    if (hasToken && profResult.status === 'fulfilled' && profResult.value?.user) {
+    if (!hasToken) {
+      authed.value = false
+      return
+    }
+
+    if (profResult.status === 'fulfilled' && profResult.value?.user) {
       const prof = profResult.value
       user.value = prof.user || {}
       plan.value = prof.plan || null
@@ -268,25 +359,42 @@ async function boot() {
       }
       authed.value = true
       if (tab.value !== 'billing') {
-        refreshProfile()
+        bootRefreshTimer = setTimeout(() => {
+          bootRefreshTimer = null
+          if (authed.value) refreshProfile()
+        }, 150)
       }
+    } else if (profResult.status === 'rejected' && profResult.reason?.status === 401) {
+      authed.value = false
     } else {
       authed.value = false
+      bootError.value =
+        (profResult.status === 'rejected' && profResult.reason?.message) ||
+        '无法连接到后端服务，请检查网络或稍后重试'
     }
-  } catch {
-    authed.value = false
+  } catch (err) {
+    if (err?.status === 401 || !localStorage.getItem('saas_token')) {
+      authed.value = false
+    } else {
+      authed.value = false
+      bootError.value = err?.message || '页面初始化失败，请重试'
+    }
   } finally {
     authBooting.value = false
   }
 }
 
 function onUnauthorized() {
+  clearBootRefreshTimer()
+  bootError.value = ''
   authed.value = false
   mobileMenuOpen.value = false
   user.value = {}
 }
 
 async function onSetupDone(res) {
+  clearBootRefreshTimer()
+  bootError.value = ''
   if (typeof window !== 'undefined' && window.history?.replaceState) {
     window.history.replaceState({}, '', '/')
   }
@@ -315,6 +423,8 @@ async function onSetupDone(res) {
 }
 
 async function onAuthed(res) {
+  clearBootRefreshTimer()
+  bootError.value = ''
   user.value = res.user || {}
   plan.value = res.plan || null
   level.value = res.level || null
@@ -323,14 +433,42 @@ async function onAuthed(res) {
   await refreshProfile()
 }
 
-function logout() {
+async function logout() {
+  clearBootRefreshTimer()
+  bootError.value = ''
   localStorage.removeItem('saas_token')
   authed.value = false
   mobileMenuOpen.value = false
   user.value = {}
+  try {
+    const resp = await fetch('/logout', { method: 'POST', credentials: 'same-origin' })
+    if (resp.ok) {
+      const data = await resp.json().catch(() => null)
+      const url = data && typeof data.logout_url === 'string' ? data.logout_url : ''
+      if (url && url !== '/' && typeof window !== 'undefined') {
+        window.location.href = url
+      }
+    }
+  } catch {
+    // ignore
+  }
 }
 
 onMounted(() => {
+  try {
+    const saved = localStorage.getItem('saas_theme') || 'system'
+    applyTheme(saved)
+  } catch {
+    applyTheme('system')
+  }
+  if (typeof window !== 'undefined' && window.matchMedia) {
+    systemThemeMQ = window.matchMedia('(prefers-color-scheme: dark)')
+    if (systemThemeMQ.addEventListener) {
+      systemThemeMQ.addEventListener('change', handleSystemThemeChange)
+    } else if (systemThemeMQ.addListener) {
+      systemThemeMQ.addListener(handleSystemThemeChange)
+    }
+  }
   if (_initNav.cleanUrl && typeof window !== 'undefined' && window.history?.replaceState) {
     try {
       window.history.replaceState({}, '', `${window.location.pathname}?tab=billing`)
@@ -343,6 +481,14 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  clearBootRefreshTimer()
+  if (systemThemeMQ) {
+    if (systemThemeMQ.removeEventListener) {
+      systemThemeMQ.removeEventListener('change', handleSystemThemeChange)
+    } else if (systemThemeMQ.removeListener) {
+      systemThemeMQ.removeListener(handleSystemThemeChange)
+    }
+  }
   window.removeEventListener('saas:unauthorized', onUnauthorized)
 })
 </script>

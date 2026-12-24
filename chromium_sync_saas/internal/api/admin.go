@@ -1,10 +1,13 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/wimotek/chromium-sync-saas/internal/store"
 	"github.com/wimotek/hubcore/pkg/hubnet"
@@ -76,19 +79,156 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"total_users":         len(users),
-		"total_nodes":         len(nodes),
-		"online_nodes":        onlineNodes,
-		"shared_nodes":        sharedNodes,
-		"active_leases":       len(leases),
-		"pending_recharges":   pendingRecharges,
-		"total_wallet_yuan":   store.UnitsToYuanStr(totalWallet),
+	plans, _ := s.store.ListPlans()
+	levels, _ := s.store.ListUserLevels()
+	settings := s.store.GetAllSettings()
+	if settings["oauth_client_secret"] != "" {
+		settings["has_oauth_client_secret"] = "1"
+	}
+	delete(settings, "oauth_client_secret")
+
+	cacheStatus := s.cache.Status()
+	geoipStatus := s.geoip.Status()
+	dbRuntime := s.store.DBRuntimeInfo()
+	metrics := map[string]any{
+		"total_users":          len(users),
+		"total_nodes":          len(nodes),
+		"online_nodes":         onlineNodes,
+		"shared_nodes":         sharedNodes,
+		"active_leases":        len(leases),
+		"pending_recharges":    pendingRecharges,
+		"total_wallet_yuan":    store.UnitsToYuanStr(totalWallet),
 		"total_recharged_yuan": store.UnitsToYuanStr(totalRecharged),
-		"db_type":             s.store.DBType(),
-		"cache_status":        s.cache.Status(),
-		"geoip_status":        s.geoip.Status(),
-		"version":             s.cfg.Version,
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"total_users":          len(users),
+		"total_nodes":          len(nodes),
+		"online_nodes":         onlineNodes,
+		"shared_nodes":         sharedNodes,
+		"active_leases":        len(leases),
+		"pending_recharges":    pendingRecharges,
+		"total_wallet_yuan":    store.UnitsToYuanStr(totalWallet),
+		"total_recharged_yuan": store.UnitsToYuanStr(totalRecharged),
+		"db_type":              s.store.DBType(),
+		"cache_status":         cacheStatus,
+		"geoip_status":         geoipStatus,
+		"version":              s.cfg.Version,
+		"metrics":              metrics,
+		"plans":                plans,
+		"levels":               levels,
+		"settings":             settings,
+		"recent_leases":        leases,
+		"runtime": map[string]any{
+			"db":    dbRuntime,
+			"cache": cacheStatus,
+			"geoip": geoipStatus,
+		},
+	})
+}
+
+// --- Admin Database Backups ---
+
+func (s *Server) handleAdminListBackups(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"backup": s.store.BackupStatus()})
+}
+
+func (s *Server) handleAdminBackupNow(w http.ResponseWriter, r *http.Request) {
+	admin := currentUser(r)
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
+	defer cancel()
+	bf, err := s.store.BackupNow(ctx)
+	if err != nil {
+		s.notify.DispatchAlert("backup_failed", "数据库备份失败", fmt.Sprintf("手动触发 %s 备份失败：%s", s.store.DBType(), err.Error()), "high")
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.store.RecordAudit(admin.ID, admin.Username, "admin.db_backup", "system", bf.Name, hubnet.GetClientIP(r), "ok", map[string]any{
+		"db_type":    bf.DBType,
+		"size_bytes": bf.SizeBytes,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"file":    bf,
+		"message": fmt.Sprintf("备份完成：%s", bf.Name),
+		"backup":  s.store.BackupStatus(),
+	})
+}
+
+func (s *Server) handleAdminSaveBackupConfig(w http.ResponseWriter, r *http.Request) {
+	admin := currentUser(r)
+	var body struct {
+		Enabled       *bool `json:"enabled"`
+		IntervalHours int   `json:"interval_hours"`
+		RetainDays    int   `json:"retain_days"`
+		MaxFiles      int   `json:"max_files"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	if body.Enabled != nil {
+		val := "0"
+		if *body.Enabled {
+			val = "1"
+		}
+		_ = s.store.SetSetting("db_backup_enabled", val)
+	}
+	if body.IntervalHours >= 1 && body.IntervalHours <= 168 {
+		_ = s.store.SetSetting("db_backup_interval_hours", strconv.Itoa(body.IntervalHours))
+	}
+	if body.RetainDays >= 1 && body.RetainDays <= 365 {
+		_ = s.store.SetSetting("db_backup_retain_days", strconv.Itoa(body.RetainDays))
+	}
+	if body.MaxFiles >= 1 && body.MaxFiles <= 500 {
+		_ = s.store.SetSetting("db_backup_max_files", strconv.Itoa(body.MaxFiles))
+	}
+	cfg := s.store.GetBackupConfig()
+	removed := s.store.PruneBackups(cfg)
+	s.store.RecordAudit(admin.ID, admin.Username, "admin.db_backup_config", "system", "backup", hubnet.GetClientIP(r), "ok", map[string]any{
+		"enabled":        cfg.Enabled,
+		"interval_hours": cfg.IntervalHours,
+		"retain_days":    cfg.RetainDays,
+		"max_files":      cfg.MaxFiles,
+		"pruned":         removed,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"pruned":  removed,
+		"message": "备份策略已保存并生效",
+		"backup":  s.store.BackupStatus(),
+	})
+}
+
+func (s *Server) handleAdminDownloadBackup(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimSpace(r.PathValue("filename"))
+	full, err := s.store.ResolveBackupPath(name)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	safeName := filepath.Base(full)
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, safeName))
+	if strings.HasSuffix(safeName, ".gz") {
+		w.Header().Set("Content-Type", "application/gzip")
+	} else {
+		w.Header().Set("Content-Type", "application/octet-stream")
+	}
+	http.ServeFile(w, r, full)
+}
+
+func (s *Server) handleAdminDeleteBackup(w http.ResponseWriter, r *http.Request) {
+	admin := currentUser(r)
+	name := strings.TrimSpace(r.PathValue("filename"))
+	if err := s.store.DeleteBackup(name); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.store.RecordAudit(admin.ID, admin.Username, "admin.db_backup_delete", "system", name, hubnet.GetClientIP(r), "ok", nil)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"message": "备份文件已删除",
+		"backup":  s.store.BackupStatus(),
 	})
 }
 

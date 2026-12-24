@@ -30,7 +30,9 @@ export async function apiFetch(path, options = {}) {
     text = await res.text()
   } catch (err) {
     if (err?.name === 'AbortError') {
-      throw new Error('请求超时，请检查网络连接或服务端状态后重试')
+      const timeoutErr = new Error('请求超时，请检查网络连接或服务端状态后重试')
+      timeoutErr.isTimeout = true
+      throw timeoutErr
     }
     throw err
   } finally {
@@ -82,7 +84,9 @@ export async function apiFetch(path, options = {}) {
     } else if (data?.detail && typeof data.detail === 'object') {
       detailMsg = data.detail.message || JSON.stringify(data.detail)
     }
-    throw new Error(detailMsg || data?.message || `请求失败 (HTTP ${res.status})`)
+    const httpErr = new Error(detailMsg || data?.message || `请求失败 (HTTP ${res.status})`)
+    httpErr.status = res.status
+    throw httpErr
   }
   return data
 }

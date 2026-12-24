@@ -214,6 +214,7 @@ type Node struct {
 	TotalLeasedBytes       int64  `json:"total_leased_bytes"`
 	CreatedAt              string `json:"created_at"`
 	TunnelActive           bool   `json:"tunnel_active"`
+	QualityGrade           string `json:"quality_grade,omitempty"`
 }
 
 func (n *Node) ToDescriptor() chromiumsync.NodeDescriptor {

@@ -351,8 +351,8 @@ func (s *Server) handleOIDCRegister(w http.ResponseWriter, r *http.Request) {
 		username = p.Profile.Username
 	}
 	// Consume pending token strictly after duplicate-email preflight
-	if _, err := s.cache.GetAndDeleteJSON(r.Context(), "oidc_pending:"+strings.TrimSpace(req.PendingToken), &p); err != nil {
-		writeError(w, http.StatusGone, "OIDC 登录凭证已过期")
+	if ok, err := s.cache.GetAndDeleteJSON(r.Context(), "oidc_pending:"+strings.TrimSpace(req.PendingToken), &p); err != nil || !ok {
+		writeError(w, http.StatusGone, "OIDC 登录凭证已过期或已使用")
 		return
 	}
 	welcome := s.store.GetSettingInt64("welcome_bonus_units", 50000)
@@ -652,15 +652,19 @@ func (s *Server) handleAdminUnlinkUserOAuth(w http.ResponseWriter, r *http.Reque
 // --- Upgraded Redis Cache Admin API ---
 
 type saasRedisPayload struct {
-	RedisURL     string `json:"redis_url"`
-	Host         string `json:"redis_host"`
-	Port         int    `json:"redis_port"`
-	DB           int    `json:"redis_db"`
-	Username     string `json:"redis_username"`
-	Password     string `json:"redis_password"`
-	KeepPassword bool   `json:"keep_password"`
-	TLS          bool   `json:"redis_tls"`
-	KeyPrefix    string `json:"key_prefix"`
+	Mode          string `json:"mode"`
+	ReconnectOnly bool   `json:"reconnect_only"`
+	UseCurrent    bool   `json:"use_current"`
+	RedisURL      string `json:"redis_url"`
+	Host          string `json:"redis_host"`
+	Port          int    `json:"redis_port"`
+	DB            int    `json:"redis_db"`
+	Username      string `json:"redis_username"`
+	Password      string `json:"redis_password"`
+	KeepPassword  bool   `json:"keep_password"`
+	ClearPassword bool   `json:"clear_password"`
+	TLS           bool   `json:"redis_tls"`
+	KeyPrefix     string `json:"key_prefix"`
 }
 
 func (s *Server) resolveSaaSRedisPayload(req saasRedisPayload) (string, string) {
@@ -668,12 +672,17 @@ func (s *Server) resolveSaaSRedisPayload(req saasRedisPayload) (string, string) 
 	if prefix == "" {
 		prefix = s.cache.CurrentKeyPrefix()
 	}
+	if strings.EqualFold(req.Mode, "sqlite_cache") || strings.EqualFold(req.Mode, "sqlite") {
+		return "", prefix
+	}
 	if raw := strings.TrimSpace(req.RedisURL); raw != "" {
 		return raw, prefix
 	}
 	if strings.TrimSpace(req.Host) != "" {
 		pw := req.Password
-		if req.KeepPassword && pw == "" {
+		if req.ClearPassword {
+			pw = ""
+		} else if req.KeepPassword && pw == "" {
 			pw = s.cache.CurrentPassword()
 		}
 		return cache.BuildRedisURL(cache.RedisParams{
@@ -686,6 +695,9 @@ func (s *Server) resolveSaaSRedisPayload(req saasRedisPayload) (string, string) 
 			KeyPrefix: prefix,
 		}), prefix
 	}
+	if req.UseCurrent {
+		return s.cache.CurrentRedisURL(), prefix
+	}
 	return "", prefix
 }
 
@@ -697,7 +709,13 @@ func (s *Server) handleCacheTest(w http.ResponseWriter, r *http.Request) {
 	var body saasRedisPayload
 	_ = decodeJSON(r, &body)
 	targetURL, _ := s.resolveSaaSRedisPayload(body)
+	if targetURL == "" && body.UseCurrent {
+		targetURL = s.cache.CurrentRedisURL()
+	}
 	ok, msg, latency, info := s.cache.TestTargetDetailed(targetURL)
+	if ok && targetURL != "" {
+		msg = fmt.Sprintf("PONG · Redis 连通正常（%dms）", latency)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":         ok,
 		"message":    msg,
@@ -709,16 +727,65 @@ func (s *Server) handleCacheTest(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCacheReload(w http.ResponseWriter, r *http.Request) {
 	var body saasRedisPayload
 	_ = decodeJSON(r, &body)
+	if body.ReconnectOnly {
+		st := s.cache.Reconnect()
+		msg := "已完成 Redis 重连探测"
+		if st.RedisHealthy {
+			msg = "Redis 已恢复连接"
+		} else if st.LastError != "" {
+			msg = "Redis 重连失败（仍使用 SQLite WAL 兜底）：" + st.LastError
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":       st.RedisHealthy,
+			"success":  true,
+			"degraded": st.Degraded,
+			"message":  msg,
+			"cache":    st,
+			"status":   st,
+		})
+		return
+	}
 	targetURL, prefix := s.resolveSaaSRedisPayload(body)
 	s.cfg.Bootstrap.RedisURL = targetURL
 	s.cfg.Bootstrap.RedisKeyPrefix = prefix
 	_ = s.cfg.SaveBootstrap()
 	st := s.cache.ReloadConfig(targetURL, prefix, "bootstrap")
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "status": st})
+	ok := true
+	msg := "缓存后端已热切换并保存"
+	if targetURL == "" {
+		msg = "已切换为内置 SQLite WAL Cache 并保存"
+	} else if st.RedisHealthy {
+		msg = "已切换至 Redis 高速缓存并保存"
+	} else {
+		ok = false
+		msg = "Redis 连接异常，已自动回退 SQLite WAL Cache：" + st.LastError
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       ok,
+		"success":  true,
+		"degraded": st.Degraded,
+		"message":  msg,
+		"cache":    st,
+		"status":   st,
+	})
 }
 
 func (s *Server) handleCacheReconnect(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "status": s.cache.Reconnect()})
+	st := s.cache.Reconnect()
+	msg := "已完成 Redis 重连探测"
+	if st.RedisHealthy {
+		msg = "Redis 已恢复连接"
+	} else if st.LastError != "" {
+		msg = "Redis 重连失败：" + st.LastError
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       st.RedisHealthy,
+		"success":  true,
+		"degraded": st.Degraded,
+		"message":  msg,
+		"cache":    st,
+		"status":   st,
+	})
 }
 
 func (s *Server) handleCacheFlush(w http.ResponseWriter, r *http.Request) {
@@ -733,7 +800,8 @@ func (s *Server) handleCacheFlush(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "removed_keys": removed, "status": s.cache.Status()})
+	st := s.cache.Status()
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "removed_keys": removed, "cache": st, "status": st})
 }
 
 // --- Dual-Mode CDP Routing & Unified Gateway (Tenant-Scoped) ---
@@ -782,6 +850,12 @@ func (s *Server) tenantCandidates(u *store.User, scopeFilter, groupFilter string
 
 	if scopeFilter == "all" || scopeFilter == "leased" {
 		leases, _ := s.store.ListLeases(u.ID, true)
+		allNodes, _ := s.store.ListNodes(0)
+		byID := make(map[int64]*store.Node, len(allNodes))
+		for i := range allNodes {
+			nc := allNodes[i]
+			byID[nc.ID] = &nc
+		}
 		for i := range leases {
 			l := leases[i]
 			if l.BuyerID != u.ID {
@@ -790,7 +864,7 @@ func (s *Server) tenantCandidates(u *store.User, scopeFilter, groupFilter string
 			if _, exists := nodeMap[l.NodeID]; exists {
 				continue
 			}
-			n, _ := s.store.GetNode(l.NodeID)
+			n := byID[l.NodeID]
 			if n == nil || n.Enabled != 1 || n.APIEnabled != 1 || strings.EqualFold(n.ClientType, "android") {
 				continue
 			}
@@ -814,7 +888,7 @@ func (s *Server) tenantCandidates(u *store.User, scopeFilter, groupFilter string
 func (s *Server) probeTenantNode() cdprouter.ProbeFunc {
 	return func(ctx context.Context, cand cdprouter.Candidate) (int64, error) {
 		start := time.Now()
-		if _, err := s.tunnel.SendCommand(ctx, cand.ID, "cdp_http", map[string]any{"path": "/json/version"}, 3*time.Second); err != nil {
+		if _, err := s.tunnel.SendCommand(ctx, cand.ID, "get_version", nil, 3*time.Second); err != nil {
 			return 0, err
 		}
 		return time.Since(start).Milliseconds(), nil
@@ -981,7 +1055,7 @@ func (s *Server) handleCDPGatewayVersion(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
-	resp, err := s.tunnel.SendCommand(ctx, node.ID, "cdp_http", map[string]any{"path": "/json/version"}, 10*time.Second)
+	resp, err := s.tunnel.SendCommand(ctx, node.ID, "get_version", nil, 10*time.Second)
 	if err != nil {
 		s.router.RecordFailure(node.ID, err.Error())
 		writeError(w, http.StatusBadGateway, err.Error())
@@ -1008,7 +1082,13 @@ func (s *Server) handleCDPGatewayVersion(w http.ResponseWriter, r *http.Request)
 		"webSocketDebuggerUrl": wsURL,
 		"wimotek_routing":      res,
 	}
-	if data, ok := resp["data"].(map[string]any); ok {
+	if data, ok := resp["version"].(map[string]any); ok {
+		for k, v := range data {
+			if k != "webSocketDebuggerUrl" {
+				out[k] = v
+			}
+		}
+	} else if data, ok := resp["data"].(map[string]any); ok {
 		for k, v := range data {
 			if k != "webSocketDebuggerUrl" {
 				out[k] = v
@@ -1029,13 +1109,17 @@ func (s *Server) handleCDPGatewayList(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
-	resp, err := s.tunnel.SendCommand(ctx, node.ID, "cdp_http", map[string]any{"path": "/json/list"}, 10*time.Second)
+	resp, err := s.tunnel.SendCommand(ctx, node.ID, "get_list", nil, 10*time.Second)
 	if err != nil {
 		s.router.RecordFailure(node.ID, err.Error())
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
 	s.setRoutingHeaders(w, res)
+	if list, ok := resp["targets"]; ok {
+		writeJSON(w, http.StatusOK, list)
+		return
+	}
 	if list, ok := resp["data"]; ok {
 		writeJSON(w, http.StatusOK, list)
 		return

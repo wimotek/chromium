@@ -413,10 +413,18 @@ func (s *Server) handleListMyLeases(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	activeOnly := r.URL.Query().Get("active_only") == "1" || r.URL.Query().Get("active_only") == "true"
 	leases, _ := s.store.ListLeases(u.ID, activeOnly)
+	nodeMap := make(map[int64]store.Node)
+	if len(leases) > 0 {
+		if allNodes, err := s.store.ListNodes(0); err == nil {
+			for _, n := range allNodes {
+				nodeMap[n.ID] = n
+			}
+		}
+	}
 	buyerLeases := make([]store.NodeLease, 0)
 	sellerLeases := make([]store.NodeLease, 0)
 	for i := range leases {
-		if n, _ := s.store.GetNode(leases[i].NodeID); n != nil {
+		if n, ok := nodeMap[leases[i].NodeID]; ok {
 			leases[i].NodeName = n.Name
 			leases[i].NodeRegion = n.ShareRegion
 		}

@@ -231,7 +231,7 @@ func (s *Server) handleCDPVersion(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	resp, err := s.tunnel.SendCommand(ctx, node.ID, "cdp_http", map[string]any{"path": "/json/version"}, 10*time.Second)
+	resp, err := s.tunnel.SendCommand(ctx, node.ID, "get_version", map[string]any{"path": "/json/version"}, 10*time.Second)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "节点隧道离线或 CDP 无响应: "+err.Error())
 		return
@@ -242,8 +242,14 @@ func (s *Server) handleCDPVersion(w http.ResponseWriter, r *http.Request) {
 		"Protocol-Version":     "1.3",
 		"webSocketDebuggerUrl": fmt.Sprintf("%s/cdp/%d/ws", access.WSBaseURL, node.ID),
 	}
-	if data, ok := resp["data"].(map[string]any); ok {
-		for k, v := range data {
+	var versionData map[string]any
+	if data, ok := resp["version"].(map[string]any); ok {
+		versionData = data
+	} else if data, ok := resp["data"].(map[string]any); ok {
+		versionData = data
+	}
+	if versionData != nil {
+		for k, v := range versionData {
 			if k != "webSocketDebuggerUrl" {
 				out[k] = v
 			}
@@ -266,9 +272,13 @@ func (s *Server) handleCDPList(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	resp, err := s.tunnel.SendCommand(ctx, node.ID, "cdp_http", map[string]any{"path": "/json/list"}, 10*time.Second)
+	resp, err := s.tunnel.SendCommand(ctx, node.ID, "get_list", map[string]any{"path": "/json/list"}, 10*time.Second)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	if list, ok := resp["targets"]; ok {
+		writeJSON(w, http.StatusOK, list)
 		return
 	}
 	if list, ok := resp["data"]; ok {

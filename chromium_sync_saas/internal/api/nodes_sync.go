@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wimotek/chromium-sync-saas/internal/notify"
 	"github.com/wimotek/chromium-sync-saas/internal/store"
 	"github.com/wimotek/hubcore/pkg/chromiumsync"
 	"github.com/wimotek/hubcore/pkg/edgeagent"
@@ -24,6 +25,19 @@ func (s *Server) handleNodeGroups(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"groups": s.store.ListNodeGroups(u.ID)})
 }
 
+func calcQualityGrade(latencyMs, speedKbps int) string {
+	if latencyMs > 0 && latencyMs <= 120 && speedKbps >= 300 {
+		return "S"
+	}
+	if (latencyMs > 0 && latencyMs <= 250 && speedKbps >= 100) || (latencyMs > 0 && latencyMs <= 120) {
+		return "A"
+	}
+	if (latencyMs > 0 && latencyMs <= 500) || speedKbps >= 40 {
+		return "B"
+	}
+	return "C"
+}
+
 func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	nodes, _ := s.store.ListNodes(u.ID)
@@ -31,7 +45,16 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 		nodes[i].TunnelActive = s.tunnel.IsConnected(nodes[i].ID)
 		if nodes[i].TunnelActive {
 			nodes[i].Status = "online"
+			if lat, spd := s.tunnel.GetMetrics(nodes[i].ID); lat > 0 || spd > 0 {
+				if lat > 0 {
+					nodes[i].AvgLatencyMs = lat
+				}
+				if spd > 0 {
+					nodes[i].AvgSpeedKbps = spd
+				}
+			}
 		}
+		nodes[i].QualityGrade = calcQualityGrade(nodes[i].AvgLatencyMs, nodes[i].AvgSpeedKbps)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"nodes": nodes})
 }
@@ -571,22 +594,89 @@ func (s *Server) handleNodeProbe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.tunnel.IsConnected(node.ID) {
-		writeJSON(w, http.StatusOK, map[string]any{"online": false, "status": "offline"})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"online":  false,
+			"status":  "offline",
+			"message": "节点当前未连接隧道",
+		})
 		return
 	}
 	if node.ActiveLeaseCount > 0 {
-		writeJSON(w, http.StatusOK, map[string]any{"online": true, "status": "leased", "cookie_count": node.CookieCount})
+		lat, spd := s.tunnel.GetMetrics(node.ID)
+		if lat <= 0 {
+			lat = node.AvgLatencyMs
+		}
+		if spd <= 0 {
+			spd = node.AvgSpeedKbps
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"online":         true,
+			"status":         "leased",
+			"cookie_count":   node.CookieCount,
+			"avg_latency_ms": lat,
+			"avg_speed_kbps": spd,
+			"message":        "节点出租中（已跳过 Cookie 读取）",
+		})
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	// Keep backend probe timeout under frontend's 15s default so clients always get a real status.
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
+
+	start := time.Now()
 	cnt, err := chromiumsync.ProbeNodeCookies(ctx, node.ToDescriptor(), s.tunnel)
+	latencyMs := int(time.Since(start).Milliseconds())
+	if latencyMs <= 0 {
+		latencyMs = 1
+	}
 	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"online": true, "status": "degraded", "error": err.Error()})
+		// Fallback to lightweight CDP version check to distinguish busy/empty browser vs dead tunnel.
+		vCtx, vCancel := context.WithTimeout(r.Context(), 4*time.Second)
+		defer vCancel()
+		vStart := time.Now()
+		_, vErr := s.tunnel.SendCommand(vCtx, node.ID, "get_version", map[string]any{}, 4*time.Second)
+		if vErr == nil {
+			vLat := int(time.Since(vStart).Milliseconds())
+			if vLat <= 0 {
+				vLat = 1
+			}
+			s.store.UpdateNodeLatency(node.ID, vLat)
+			_, spd := s.tunnel.GetMetrics(node.ID)
+			if spd <= 0 {
+				spd = node.AvgSpeedKbps
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"online":         true,
+				"status":         "online",
+				"avg_latency_ms": vLat,
+				"avg_speed_kbps": spd,
+				"warning":        err.Error(),
+				"message":        fmt.Sprintf("节点隧道在线，延迟 %dms（Cookie 探活暂不可用：%s）", vLat, err.Error()),
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"online":  true,
+			"status":  "degraded",
+			"error":   err.Error(),
+			"message": fmt.Sprintf("探活失败：%s", err.Error()),
+		})
 		return
 	}
 	s.store.UpdateNodeStatus(node.ID, "online", &cnt, false)
-	writeJSON(w, http.StatusOK, map[string]any{"online": true, "status": "online", "cookie_count": cnt})
+	s.store.UpdateNodeLatency(node.ID, latencyMs)
+	_, spd := s.tunnel.GetMetrics(node.ID)
+	if spd <= 0 {
+		spd = node.AvgSpeedKbps
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"online":         true,
+		"status":         "online",
+		"cookie_count":   cnt,
+		"avg_latency_ms": latencyMs,
+		"avg_speed_kbps": spd,
+		"message":        fmt.Sprintf("探活成功：延迟 %dms · Cookie %d 条", latencyMs, cnt),
+	})
 }
 
 func (s *Server) handleNodeToggleTunnel(w http.ResponseWriter, r *http.Request) {
@@ -803,24 +893,36 @@ func (s *Server) handleClearSyncLogs(w http.ResponseWriter, r *http.Request) {
 // --- Notifications & Audit ---
 
 func (s *Server) handleListNotifyChannels(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"channels": s.notify.ListChannels()})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"channels": s.notify.ListChannels(),
+		"routing":  s.notify.GetRoutingRules(),
+		"logs":     s.notify.ListLogs(),
+	})
 }
 
 func (s *Server) handleSaveNotifyChannel(w http.ResponseWriter, r *http.Request) {
 	chID := strings.TrimSpace(r.PathValue("channel_id"))
-	var body struct {
-		Enabled bool           `json:"enabled"`
-		Config  map[string]any `json:"config"`
-	}
-	if err := decodeJSON(r, &body); err != nil {
+	var raw map[string]any
+	if err := decodeJSON(r, &raw); err != nil {
 		writeError(w, http.StatusBadRequest, "参数错误")
 		return
 	}
-	if err := s.notify.SaveChannel(chID, body.Enabled, body.Config); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+	enabled, _ := raw["enabled"].(bool)
+	var cfg map[string]any
+	if nested, ok := raw["config"].(map[string]any); ok {
+		cfg = nested
+	} else {
+		cfg = raw
+	}
+	if err := s.notify.SaveChannel(chID, enabled, cfg); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "saved"})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":   "saved",
+		"message":  "通知渠道配置已保存",
+		"channels": s.notify.ListChannels(),
+	})
 }
 
 func (s *Server) handleTestNotifyChannel(w http.ResponseWriter, r *http.Request) {
@@ -833,13 +935,49 @@ func (s *Server) handleTestNotifyChannel(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "message": "测试通知发送成功"})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":   "ok",
+		"message":  "测试通知发送成功",
+		"channels": s.notify.ListChannels(),
+		"logs":     s.notify.ListLogs(),
+	})
+}
+
+func (s *Server) handleGetNotifyRouting(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"routing": s.notify.GetRoutingRules()})
+}
+
+func (s *Server) handleSaveNotifyRouting(w http.ResponseWriter, r *http.Request) {
+	var rules notify.RoutingRules
+	if err := decodeJSON(r, &rules); err != nil {
+		writeError(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	if err := s.notify.SaveRoutingRules(rules); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":  "saved",
+		"message": "通知路由规则已保存",
+		"routing": s.notify.GetRoutingRules(),
+	})
+}
+
+func (s *Server) handleListNotifyLogs(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"logs": s.notify.ListLogs()})
 }
 
 func (s *Server) handleGetNotifySettings(w http.ResponseWriter, r *http.Request) {
 	channels := s.notify.ListChannels()
 	if len(channels) > 0 {
-		writeJSON(w, http.StatusOK, map[string]any{"enabled": channels[0].Enabled, "config": channels[0].Config, "channels": channels})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"enabled":  channels[0].Enabled,
+			"config":   channels[0].Config,
+			"channels": channels,
+			"routing":  s.notify.GetRoutingRules(),
+			"logs":     s.notify.ListLogs(),
+		})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"channels": channels})

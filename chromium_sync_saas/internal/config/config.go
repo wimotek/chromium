@@ -58,6 +58,8 @@ type Config struct {
 	RouterCooldownSec   int
 	RouterProbeTimeout  int
 	RouterStickyTTLMin  int
+	NotifyBaseURL       string
+	NotifySendKey       string
 	Version             string
 	Bootstrap           BootstrapConfig
 }
@@ -174,6 +176,8 @@ func Load() *Config {
 		RouterCooldownSec:   envInt("ROUTER_OPEN_COOLDOWN_SEC", 30),
 		RouterProbeTimeout:  envInt("ROUTER_PROBE_TIMEOUT_SEC", 3),
 		RouterStickyTTLMin:  envInt("ROUTER_STICKY_TTL_MIN", 30),
+		NotifyBaseURL:       strings.TrimRight(envStr("NOTIFY_BASE_URL", "https://ntfy.wimotek.com"), "/"),
+		NotifySendKey:       envStr("NOTIFY_SENDKEY", ""),
 		Version:             "2.1.0-saas-go",
 		Bootstrap: BootstrapConfig{
 			DBType:         envStr("DB_TYPE", "sqlite"),

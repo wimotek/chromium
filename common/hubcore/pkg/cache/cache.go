@@ -553,6 +553,15 @@ func (m *Manager) Status() Status {
 		ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
 		if err := rdb.Ping(ctx).Err(); err == nil {
 			redisInfo = collectRedisInfo(ctx, rdb, time.Since(start).Milliseconds())
+		} else {
+			m.tripCircuit(err)
+			redisHealthy = false
+			backend = "sqlite"
+			activeBackend = "sqlite_cache"
+			degraded = true
+			engineState = "degraded"
+			engineLabel = "Redis Degraded (SQLite WAL Fallback)"
+			lastErr = err.Error()
 		}
 		cancel()
 	}
@@ -735,12 +744,72 @@ func (m *Manager) GetJSON(ctx context.Context, k string, dst any) (bool, error) 
 
 // GetAndDeleteJSON atomically reads and removes a single-use JSON entry (used for OIDC pending state/profile).
 func (m *Manager) GetAndDeleteJSON(ctx context.Context, k string, dst any) (bool, error) {
-	ok, err := m.GetJSON(ctx, k, dst)
-	if err != nil || !ok {
+	fk := m.key(k)
+	if rdb := m.activeRedis(); rdb != nil {
+		s, err := rdb.GetDel(ctx, fk).Result()
+		if err == nil {
+			m.hits.Add(1)
+			return true, json.Unmarshal([]byte(s), dst)
+		}
+		if err == redis.Nil {
+			m.misses.Add(1)
+			return false, nil
+		}
+		// Fallback for older Redis (< 6.2) without GETDEL using a TxPipeline.
+		if strings.Contains(strings.ToLower(err.Error()), "unknown command") {
+			pipe := rdb.TxPipeline()
+			getCmd := pipe.Get(ctx, fk)
+			pipe.Del(ctx, fk)
+			_, perr := pipe.Exec(ctx)
+			if perr == redis.Nil {
+				m.misses.Add(1)
+				return false, nil
+			}
+			if perr == nil {
+				val, gerr := getCmd.Result()
+				if gerr == nil {
+					m.hits.Add(1)
+					return true, json.Unmarshal([]byte(val), dst)
+				}
+				if gerr == redis.Nil {
+					m.misses.Add(1)
+					return false, nil
+				}
+			}
+		} else {
+			m.tripCircuit(err)
+		}
+	}
+
+	now := time.Now().Unix()
+	m.sqliteMu.Lock()
+	defer m.sqliteMu.Unlock()
+	tx, err := m.sdb.Begin()
+	if err != nil {
 		return false, err
 	}
-	_ = m.Delete(ctx, k)
-	return true, nil
+	var raw string
+	var exp int64
+	err = tx.QueryRow(`SELECT v, expires_at FROM kv_cache WHERE k = ?`, fk).Scan(&raw, &exp)
+	if err == sql.ErrNoRows {
+		_ = tx.Rollback()
+		m.misses.Add(1)
+		return false, nil
+	}
+	if err != nil {
+		_ = tx.Rollback()
+		return false, err
+	}
+	_, _ = tx.Exec(`DELETE FROM kv_cache WHERE k = ?`, fk)
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	if exp > 0 && exp < now {
+		m.misses.Add(1)
+		return false, nil
+	}
+	m.hits.Add(1)
+	return true, json.Unmarshal([]byte(raw), dst)
 }
 
 // Delete removes a key from the active cache backend.

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,8 +25,13 @@ type Session struct {
 	OwnerID     int64
 	Conn        *websocket.Conn
 	Mode        string
-	ConnectedAt time.Time
-	LastSeen    atomic.Int64
+	ConnectedAt   time.Time
+	LastSeen      atomic.Int64
+	lastPingNs    atomic.Int64
+	latencyMs     atomic.Int64
+	lastMetricsNs atomic.Int64
+	speedKbps     atomic.Int64
+	intervalBytes atomic.Int64
 
 	writeMu  sync.Mutex
 	pendMu   sync.Mutex
@@ -88,6 +94,7 @@ func (s *Session) SendCommand(ctx context.Context, action string, payload map[st
 	msg["type"] = action
 	msg["req_id"] = reqID
 
+	sentAt := time.Now()
 	if err := s.WriteJSON(msg); err != nil {
 		return nil, err
 	}
@@ -98,6 +105,12 @@ func (s *Session) SendCommand(ctx context.Context, action string, payload map[st
 	case resp, ok := <-ch:
 		if !ok {
 			return nil, errors.New("tunnel closed")
+		}
+		if rtt := time.Since(sentAt).Milliseconds(); rtt >= 0 {
+			if rtt == 0 {
+				rtt = 1
+			}
+			s.RecordLatency(rtt)
 		}
 		if e, ok := resp["error"].(string); ok && e != "" {
 			return resp, errors.New(e)
@@ -158,6 +171,43 @@ func (s *Session) Done() <-chan struct{} {
 	return s.doneCh
 }
 
+func (s *Session) RecordLatency(rttMs int64) int {
+	if rttMs <= 0 {
+		return int(s.latencyMs.Load())
+	}
+	prev := s.latencyMs.Load()
+	next := rttMs
+	if prev > 0 {
+		next = (prev*6 + rttMs*4 + 5) / 10
+		if next <= 0 {
+			next = 1
+		}
+	}
+	s.latencyMs.Store(next)
+	return int(next)
+}
+
+func (s *Session) RecordSpeedKbps(instantKbps int64) int {
+	if instantKbps < 0 {
+		instantKbps = 0
+	}
+	prev := s.speedKbps.Load()
+	next := instantKbps
+	if prev > 0 && instantKbps > 0 {
+		next = (prev*5 + instantKbps*5 + 5) / 10
+	}
+	s.speedKbps.Store(next)
+	return int(next)
+}
+
+func (s *Session) LatencyMs() int {
+	return int(s.latencyMs.Load())
+}
+
+func (s *Session) SpeedKbps() int {
+	return int(s.speedKbps.Load())
+}
+
 // Manager coordinates all tenant pure-WSS sessions (reverse + public_wss).
 type Manager struct {
 	store         *store.Store
@@ -207,7 +257,38 @@ func (m *Manager) RegisterSession(nodeID, ownerID int64, conn *websocket.Conn, m
 }
 
 func (m *Manager) pingLoop(sess *Session) {
-	ticker := time.NewTicker(25 * time.Second)
+	sendPing := func() bool {
+		if sess.closed.Load() {
+			return false
+		}
+		nowNs := time.Now().UnixNano()
+		sess.lastPingNs.Store(nowNs)
+		payload := []byte("hb:" + strconv.FormatInt(nowNs, 10))
+		err := sess.Conn.WriteControl(websocket.PingMessage, payload, time.Now().Add(10*time.Second))
+		if err != nil {
+			log.Printf("[SaaS Tunnel] Node #%d ping failed: %v", sess.NodeID, err)
+			sess.Close()
+			return false
+		}
+		return true
+	}
+
+	// Send an initial ping shortly after connect so latency populates right away.
+	initTimer := time.NewTimer(2 * time.Second)
+	select {
+	case <-sess.Done():
+		initTimer.Stop()
+		return
+	case <-m.stopCh:
+		initTimer.Stop()
+		return
+	case <-initTimer.C:
+		if !sendPing() {
+			return
+		}
+	}
+
+	ticker := time.NewTicker(20 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
@@ -216,13 +297,7 @@ func (m *Manager) pingLoop(sess *Session) {
 		case <-m.stopCh:
 			return
 		case <-ticker.C:
-			if sess.closed.Load() {
-				return
-			}
-			err := sess.Conn.WriteControl(websocket.PingMessage, []byte("hb"), time.Now().Add(10*time.Second))
-			if err != nil {
-				log.Printf("[SaaS Tunnel] Node #%d ping failed: %v", sess.NodeID, err)
-				sess.Close()
+			if !sendPing() {
 				return
 			}
 		}
@@ -232,20 +307,42 @@ func (m *Manager) pingLoop(sess *Session) {
 func (m *Manager) readLoop(sess *Session) {
 	defer func() {
 		sess.Close()
+		markOffline := false
 		m.mu.Lock()
 		if cur, ok := m.sessions[sess.NodeID]; ok && cur == sess {
 			delete(m.sessions, sess.NodeID)
-			m.store.UpdateNodeStatus(sess.NodeID, "offline", nil, false)
+			markOffline = true
 		}
 		m.mu.Unlock()
+		if markOffline {
+			m.store.UpdateNodeStatus(sess.NodeID, "offline", nil, false)
+		}
 	}()
 
 	const readWait = 75 * time.Second
 	sess.Conn.SetReadLimit(16 * 1024 * 1024)
 	_ = sess.Conn.SetReadDeadline(time.Now().Add(readWait))
-	sess.Conn.SetPongHandler(func(string) error {
-		sess.LastSeen.Store(time.Now().Unix())
-		return sess.Conn.SetReadDeadline(time.Now().Add(readWait))
+	sess.Conn.SetPongHandler(func(appData string) error {
+		now := time.Now()
+		sess.LastSeen.Store(now.Unix())
+		var sentNs int64
+		if strings.HasPrefix(appData, "hb:") {
+			sentNs, _ = strconv.ParseInt(strings.TrimPrefix(appData, "hb:"), 10, 64)
+		}
+		if sentNs <= 0 {
+			sentNs = sess.lastPingNs.Load()
+		}
+		if sentNs > 0 {
+			rttMs := (now.UnixNano() - sentNs) / int64(time.Millisecond)
+			if rttMs >= 0 && rttMs < 60000 {
+				if rttMs == 0 {
+					rttMs = 1
+				}
+				smoothed := sess.RecordLatency(rttMs)
+				go m.store.UpdateNodeLatency(sess.NodeID, smoothed)
+			}
+		}
+		return sess.Conn.SetReadDeadline(now.Add(readWait))
 	})
 	sess.Conn.SetPingHandler(func(appData string) error {
 		sess.LastSeen.Store(time.Now().Unix())
@@ -258,6 +355,7 @@ func (m *Manager) readLoop(sess *Session) {
 			return
 		}
 		sess.LastSeen.Store(time.Now().Unix())
+		sess.intervalBytes.Add(int64(len(raw)))
 		_ = sess.Conn.SetReadDeadline(time.Now().Add(readWait))
 
 		var msg map[string]any
@@ -289,11 +387,37 @@ func (m *Manager) readLoop(sess *Session) {
 			cdpTx := numInt64(msg["cdp_tx_delta"])
 			netRx := numInt64(msg["net_rx_delta"])
 			netTx := numInt64(msg["net_tx_delta"])
-			streams := int(numInt64(msg["active_cdp_streams"]))
-			m.store.AddNodeTraffic(sess.NodeID, cdpRx, cdpTx, netRx, netTx, &streams)
+			streamsVal := msg["active_streams"]
+			if streamsVal == nil {
+				streamsVal = msg["active_cdp_streams"]
+			}
+			streams := int(numInt64(streamsVal))
+
+			nowNs := time.Now().UnixNano()
+			prevNs := sess.lastMetricsNs.Swap(nowNs)
+			elapsedSec := float64(nowNs-prevNs) / float64(time.Second)
+			if prevNs <= 0 || elapsedSec < 1 {
+				elapsedSec = 10
+			} else if elapsedSec > 120 {
+				elapsedSec = 120
+			}
+			wireBytes := sess.intervalBytes.Swap(0)
+			sampleBytes := cdpRx + cdpTx
+			if sampleBytes <= 0 {
+				sampleBytes = netRx + netTx
+			}
+			if sampleBytes <= 0 {
+				sampleBytes = wireBytes
+			}
+			instantKbps := int64((float64(sampleBytes) / 1024.0) / elapsedSec)
+			if sampleBytes > 0 && instantKbps == 0 {
+				instantKbps = 1
+			}
+			speedKbps := sess.RecordSpeedKbps(instantKbps)
+			m.store.AddNodeTrafficWithSpeed(sess.NodeID, cdpRx, cdpTx, netRx, netTx, &streams, speedKbps)
 			hour := time.Now().Format("2006-01-02 15:00")
 			if cdpRx+cdpTx > 0 {
-				m.store.UpsertTrafficStat(sess.OwnerID, sess.NodeID, 0, hour, sess.Mode, cdpRx, cdpTx, 0, 10)
+				m.store.UpsertTrafficStat(sess.OwnerID, sess.NodeID, 0, hour, sess.Mode, cdpRx, cdpTx, 0, int64(elapsedSec))
 			}
 		case "cdp_ws_frame":
 			sid, _ := msg["stream_id"].(string)
@@ -348,12 +472,26 @@ func (m *Manager) IsConnected(nodeID int64) bool {
 	return m.GetSession(nodeID) != nil
 }
 
+func (m *Manager) GetMetrics(nodeID int64) (int, int) {
+	sess := m.GetSession(nodeID)
+	if sess == nil {
+		return 0, 0
+	}
+	return sess.LatencyMs(), sess.SpeedKbps()
+}
+
 func (m *Manager) SendCommand(ctx context.Context, nodeID int64, action string, payload map[string]any, timeout time.Duration) (map[string]any, error) {
 	sess := m.GetSession(nodeID)
 	if sess == nil {
 		return nil, fmt.Errorf("node %d offline", nodeID)
 	}
-	return sess.SendCommand(ctx, action, payload, timeout)
+	res, err := sess.SendCommand(ctx, action, payload, timeout)
+	if err == nil {
+		if lat := sess.LatencyMs(); lat > 0 {
+			m.store.UpdateNodeLatency(nodeID, lat)
+		}
+	}
+	return res, err
 }
 
 // EnsurePublicDialer starts a public_wss dialer only if none is running or if endpoint/secret changed.

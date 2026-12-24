@@ -174,6 +174,7 @@ func main() {
 		log.Fatalf("[SaaS Hub] failed to open database: %v", err)
 	}
 	defer st.Close()
+	st.StartBackupLoop()
 
 	cfgSrc := "default"
 	if os.Getenv("REDIS_URL") != "" {
@@ -204,6 +205,7 @@ func main() {
 	ss.RescheduleAll()
 
 	ns := notify.NewService(st)
+	ns.SetEnvDefaults(cfg.NotifyBaseURL, cfg.NotifySendKey, "Chromium Sync SaaS")
 	gs := geoip.NewService(cfg.GeoIPDatPath)
 
 	srv := api.NewServer(cfg, st, cm, bs, tm, ss, ns, gs)

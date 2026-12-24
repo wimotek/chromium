@@ -1117,7 +1117,7 @@
               >
                 {{
                   cacheState === 'redis'
-                    ? `Redis v${runtimeInfo.cache?.redis_info?.version || '?'}`
+                    ? `Redis v${runtimeInfo.cache?.redis_info?.redis_version || runtimeInfo.cache?.redis_info?.version || '?'}`
                     : cacheState === 'degraded'
                       ? 'SQLite WAL Cache (降级兜底)'
                       : 'SQLite WAL Cache (内置)'
@@ -1137,7 +1137,7 @@
               <div class="kpi-label">实时连通与存储指标</div>
               <div class="mono" style="margin-top: 5px; font-weight: 600; font-size: 13px; color: var(--text-strong)">
                 <template v-if="cacheState === 'redis'">
-                  PING {{ runtimeInfo.cache?.redis_info?.ping_ms ?? '-' }} ms · 内存 {{ runtimeInfo.cache?.redis_info?.used_memory_human || '-' }}
+                  PING {{ runtimeInfo.cache?.redis_info?.latency_ms ?? runtimeInfo.cache?.redis_info?.ping_ms ?? '-' }} ms · 内存 {{ runtimeInfo.cache?.redis_info?.used_memory_human || '-' }}
                 </template>
                 <template v-else>
                   KV {{ runtimeInfo.cache?.sqlite_cache?.entries ?? 0 }} 条 · 缓冲哈希 {{ runtimeInfo.cache?.sqlite_cache?.buffered_hashes ?? 0 }}
@@ -1378,12 +1378,20 @@
 
         <div class="grid-3">
           <div class="subcard">
-            <div class="kpi-label">关系数据库引擎 (SQLAlchemy ORM)</div>
+            <div class="kpi-label">关系数据库引擎 (Go database/sql)</div>
             <div class="mono" style="margin-top: 6px; font-weight: 600">
               {{ (runtimeInfo.db?.db_type || runtimeInfo.db?.dialect || 'sqlite').toUpperCase() }} · {{ runtimeInfo.db?.status || 'active' }}
             </div>
             <div class="muted mono" style="font-size: 11px; margin-top: 4px; word-break: break-all">
               {{ runtimeInfo.db?.target || '/data/app.db' }}
+            </div>
+            <div class="muted mono" style="font-size: 11px; margin-top: 4px">
+              <template v-if="(runtimeInfo.db?.db_type || runtimeInfo.db?.dialect) === 'mysql'">
+                连接池上限 {{ runtimeInfo.db?.max_open_conns ?? 32 }} · 防死锁超时 15s
+              </template>
+              <template v-else>
+                {{ runtimeInfo.db?.journal_mode || 'WAL' }} · busy_timeout {{ runtimeInfo.db?.busy_timeout_ms ?? 15000 }}ms · 单写防锁
+              </template>
             </div>
           </div>
           <div class="subcard">
@@ -1418,6 +1426,93 @@
                 {{ geoipUpdating ? '下载更新中...' : '在线下载/更新' }}
               </button>
             </div>
+          </div>
+        </div>
+
+        <!-- 数据库定期备份与保留策略 -->
+        <div class="subcard" style="margin-top: 14px">
+          <div class="card-title" style="font-size: 14px; margin-bottom: 10px">
+            <div class="row" style="gap: 8px">
+              <span>数据库定期备份与保留策略（SQLite WAL 在线快照 / MySQL 纯 Go 导出）</span>
+              <span class="tag" :class="backupStatus.enabled ? 'tag-ok' : 'tag-warn'">
+                {{ backupStatus.enabled ? '自动备份开启' : '自动备份暂停' }}
+              </span>
+            </div>
+            <div class="row" style="gap: 8px">
+              <button class="btn btn-sm" :disabled="loadingBackups" @click="loadBackups(true)">
+                {{ loadingBackups ? '刷新中...' : '刷新列表' }}
+              </button>
+              <button class="btn btn-sm btn-emerald" :disabled="runningBackup" @click="triggerBackupNow">
+                {{ runningBackup ? '备份中...' : '立即备份' }}
+              </button>
+              <button class="btn btn-sm btn-primary" :disabled="savingBackupConfig" @click="saveBackupConfig">
+                {{ savingBackupConfig ? '保存中...' : '保存策略' }}
+              </button>
+            </div>
+          </div>
+
+          <div class="grid-4" style="margin-bottom: 12px">
+            <label class="switch-row" :class="{ active: backupForm.enabled }">
+              <span>
+                <span class="switch-row-title" style="font-size: 12.5px">定时自动备份</span>
+                <span class="switch-row-desc">{{ backupForm.enabled ? '后台按周期执行' : '仅允许手动触发' }}</span>
+              </span>
+              <span class="switch switch-sm">
+                <input type="checkbox" v-model="backupForm.enabled" />
+                <span class="switch-track"></span>
+              </span>
+            </label>
+            <div class="field" style="margin-bottom: 0">
+              <label>备份周期（小时，1~168）</label>
+              <input class="input mono" type="number" min="1" max="168" v-model.number="backupForm.interval_hours" />
+            </div>
+            <div class="field" style="margin-bottom: 0">
+              <label>保留天数（1~365）</label>
+              <input class="input mono" type="number" min="1" max="365" v-model.number="backupForm.retain_days" />
+            </div>
+            <div class="field" style="margin-bottom: 0">
+              <label>最多保留份数（1~500）</label>
+              <input class="input mono" type="number" min="1" max="500" v-model.number="backupForm.max_files" />
+            </div>
+          </div>
+
+          <div class="muted mono" style="font-size: 11.5px; margin-bottom: 10px">
+            目录: {{ backupStatus.dir || '/data/backups' }} · 现有 {{ backupStatus.count ?? 0 }} 份（合计 {{ formatBytes(backupStatus.total_bytes || 0) }}）
+            <template v-if="backupStatus.last_backup_at"> · 最近成功: {{ backupStatus.last_backup_at }}</template>
+            <span v-if="backupStatus.last_error" style="color: var(--danger)"> · 最近错误: {{ backupStatus.last_error }}</span>
+          </div>
+
+          <div v-if="(backupStatus.files || []).length === 0" class="muted" style="font-size: 12px">
+            暂无备份文件，点击右上角「立即备份」生成首份压缩快照。
+          </div>
+          <div v-else class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>文件名</th>
+                  <th>类型</th>
+                  <th>大小</th>
+                  <th>创建时间</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="bf in backupStatus.files" :key="bf.name">
+                  <td class="mono">{{ bf.name }}</td>
+                  <td><span class="tag tag-info">{{ bf.db_type }}</span></td>
+                  <td class="mono">{{ formatBytes(bf.size_bytes) }}</td>
+                  <td class="mono muted">{{ bf.created_at }}</td>
+                  <td>
+                    <div class="row" style="gap: 6px">
+                      <button class="btn btn-sm" @click="downloadBackup(bf.name)">下载</button>
+                      <button class="btn btn-sm btn-danger" :disabled="deletingBackup === bf.name" @click="deleteBackup(bf.name)">
+                        {{ deletingBackup === bf.name ? '删除中...' : '删除' }}
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
           </div>
         </div>
 
@@ -1742,6 +1837,28 @@ const flushingCache = ref(false)
 const testingRedis = ref(false)
 const reconnectingRedis = ref(false)
 const redisPingResult = ref(null)
+const backupStatus = ref({
+  enabled: true,
+  dir: '/data/backups',
+  interval_hours: 6,
+  retain_days: 7,
+  max_files: 28,
+  last_backup_at: '',
+  last_error: '',
+  count: 0,
+  total_bytes: 0,
+  files: [],
+})
+const backupForm = reactive({
+  enabled: true,
+  interval_hours: 6,
+  retain_days: 7,
+  max_files: 28,
+})
+const loadingBackups = ref(false)
+const runningBackup = ref(false)
+const savingBackupConfig = ref(false)
+const deletingBackup = ref('')
 const savingOAuth = ref(false)
 const testingOAuth = ref(false)
 const oauthTestResult = ref(null)
@@ -2044,6 +2161,7 @@ async function load(showFeedback = false) {
       }))
       runtimeInfo.value = ov.runtime || {}
       syncRedisFormFromCache(runtimeInfo.value?.cache)
+      if (runtimeInfo.value?.db?.backup) syncBackupFromStatus(runtimeInfo.value.db.backup)
       recentLeases.value = ov.recent_leases || []
     })
     .catch((e) => {
@@ -2597,9 +2715,10 @@ async function reloadRedis(forceSqlite = false) {
       method: 'POST',
       body: JSON.stringify(bodyPayload),
     })
-    if (res.cache) {
-      runtimeInfo.value = { ...runtimeInfo.value, cache: res.cache }
-      syncRedisFormFromCache(res.cache)
+    if (res.cache || res.status) {
+      const nextCache = res.cache || res.status
+      runtimeInfo.value = { ...runtimeInfo.value, cache: nextCache }
+      syncRedisFormFromCache(nextCache)
     }
     if (targetMode === 'sqlite_cache' || res.ok) {
       redisUrlInput.value = ''
@@ -2621,13 +2740,13 @@ async function reconnectRedisNow() {
   if (reconnectingRedis.value) return
   reconnectingRedis.value = true
   try {
-    const res = await apiFetch('/api/system/cache/reload', {
+    const res = await apiFetch('/api/system/cache/reconnect', {
       method: 'POST',
-      body: JSON.stringify({ reconnect_only: true }),
     })
-    if (res.cache) {
-      runtimeInfo.value = { ...runtimeInfo.value, cache: res.cache }
-      syncRedisFormFromCache(res.cache)
+    if (res.cache || res.status) {
+      const nextCache = res.cache || res.status
+      runtimeInfo.value = { ...runtimeInfo.value, cache: nextCache }
+      syncRedisFormFromCache(nextCache)
     }
     emit('notify', {
       message: res.message || res.detail || '已完成重连探测',
@@ -2637,6 +2756,108 @@ async function reconnectRedisNow() {
     emit('notify', { message: e.message || '重连探测失败', type: 'error' })
   } finally {
     reconnectingRedis.value = false
+  }
+}
+
+function formatBytes(bytes) {
+  const n = Number(bytes || 0)
+  if (!Number.isFinite(n) || n <= 0) return '0 B'
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`
+}
+
+function syncBackupFromStatus(st) {
+  if (!st || typeof st !== 'object') return
+  backupStatus.value = st
+  backupForm.enabled = Boolean(st.enabled)
+  backupForm.interval_hours = Number(st.interval_hours || 6)
+  backupForm.retain_days = Number(st.retain_days || 7)
+  backupForm.max_files = Number(st.max_files || 28)
+}
+
+async function loadBackups(showNotice = false) {
+  if (loadingBackups.value) return
+  loadingBackups.value = true
+  try {
+    const res = await apiFetch('/api/admin/db/backups')
+    if (res.backup) syncBackupFromStatus(res.backup)
+    if (showNotice) emit('notify', { message: '数据库备份列表已刷新', type: 'info' })
+  } catch (e) {
+    emit('notify', { message: e.message || '加载备份列表失败', type: 'error' })
+  } finally {
+    loadingBackups.value = false
+  }
+}
+
+async function triggerBackupNow() {
+  if (runningBackup.value) return
+  runningBackup.value = true
+  try {
+    const res = await apiFetch('/api/admin/db/backup-now', { method: 'POST' })
+    if (res.backup) syncBackupFromStatus(res.backup)
+    emit('notify', { message: res.message || '数据库备份已完成', type: 'ok' })
+  } catch (e) {
+    emit('notify', { message: e.message || '执行备份失败', type: 'error' })
+  } finally {
+    runningBackup.value = false
+  }
+}
+
+async function saveBackupConfig() {
+  if (savingBackupConfig.value) return
+  savingBackupConfig.value = true
+  try {
+    const res = await apiFetch('/api/admin/db/backup-config', {
+      method: 'PUT',
+      body: JSON.stringify({
+        enabled: Boolean(backupForm.enabled),
+        interval_hours: Number(backupForm.interval_hours || 6),
+        retain_days: Number(backupForm.retain_days || 7),
+        max_files: Number(backupForm.max_files || 28),
+      }),
+    })
+    if (res.backup) syncBackupFromStatus(res.backup)
+    emit('notify', { message: res.message || '备份策略已保存', type: 'ok' })
+  } catch (e) {
+    emit('notify', { message: e.message || '保存备份策略失败', type: 'error' })
+  } finally {
+    savingBackupConfig.value = false
+  }
+}
+
+async function downloadBackup(filename) {
+  try {
+    const token = localStorage.getItem('saas_token') || ''
+    const resp = await fetch(`/api/admin/db/backups/${encodeURIComponent(filename)}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    })
+    if (!resp.ok) throw new Error(`下载失败 (HTTP ${resp.status})`)
+    const blob = await resp.blob()
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = filename
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    URL.revokeObjectURL(url)
+  } catch (e) {
+    emit('notify', { message: e.message || '下载备份失败', type: 'error' })
+  }
+}
+
+async function deleteBackup(filename) {
+  if (deletingBackup.value) return
+  deletingBackup.value = filename
+  try {
+    const res = await apiFetch(`/api/admin/db/backups/${encodeURIComponent(filename)}`, { method: 'DELETE' })
+    if (res.backup) syncBackupFromStatus(res.backup)
+    emit('notify', { message: res.message || '备份文件已删除', type: 'ok' })
+  } catch (e) {
+    emit('notify', { message: e.message || '删除备份失败', type: 'error' })
+  } finally {
+    deletingBackup.value = ''
   }
 }
 

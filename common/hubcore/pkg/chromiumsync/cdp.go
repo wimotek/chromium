@@ -152,7 +152,7 @@ func FetchCookiesNative(ctx context.Context, node NodeDescriptor, commander Tunn
 		if commander == nil || !commander.IsConnected(node.ID) {
 			return nil, fmt.Errorf("node %d edge tunnel offline", node.ID)
 		}
-		res, err := commander.SendCommand(ctx, node.ID, "get_cookies", map[string]any{}, 25*time.Second)
+		res, err := commander.SendCommand(ctx, node.ID, "fetch_cookies", map[string]any{}, 25*time.Second)
 		if err != nil {
 			return nil, err
 		}
@@ -196,11 +196,17 @@ func InjectCookiesNative(ctx context.Context, node NodeDescriptor, cookies []Coo
 		if commander == nil || !commander.IsConnected(node.ID) {
 			return 0, fmt.Errorf("node %d edge tunnel offline", node.ID)
 		}
-		res, err := commander.SendCommand(ctx, node.ID, "set_cookies", map[string]any{
+		res, err := commander.SendCommand(ctx, node.ID, "inject_cookies", map[string]any{
+			"payload": map[string]any{
+				"cookies": normalized,
+			},
 			"cookies": normalized,
 		}, 30*time.Second)
 		if err != nil {
 			return 0, err
+		}
+		if cnt, ok := res["injected_count"].(float64); ok {
+			return int(cnt), nil
 		}
 		if cnt, ok := res["injected"].(float64); ok {
 			return int(cnt), nil
@@ -231,16 +237,25 @@ func PurgeStaleCookies(ctx context.Context, node NodeDescriptor, policy CookiePo
 		if commander == nil || !commander.IsConnected(node.ID) {
 			return 0, fmt.Errorf("node %d edge tunnel offline", node.ID)
 		}
+		cleanupRules := map[string]any{
+			"max_age_days": policy.CleanupMaxAgeDays,
+			"domains":      policy.CleanupDomains,
+			"keywords":     policy.CleanupKeywords,
+			"session_only": policy.CleanupSession,
+		}
 		res, err := commander.SendCommand(ctx, node.ID, "purge_cookies", map[string]any{
-			"rules": map[string]any{
-				"max_age_days": policy.CleanupMaxAgeDays,
-				"domains":      policy.CleanupDomains,
-				"keywords":     policy.CleanupKeywords,
-				"session_only": policy.CleanupSession,
+			"payload": map[string]any{
+				"exclude_domains": []string{},
+				"cleanup_rules":   cleanupRules,
+				"targets":         []map[string]any{},
 			},
+			"rules": cleanupRules,
 		}, 30*time.Second)
 		if err != nil {
 			return 0, err
+		}
+		if cnt, ok := res["purged_count"].(float64); ok {
+			return int(cnt), nil
 		}
 		if cnt, ok := res["deleted"].(float64); ok {
 			return int(cnt), nil

@@ -99,7 +99,7 @@
                     <span class="tag tag-info">{{ channelLabel(n.channel_type || n.conn_type) }}</span>
                     <span
                       class="tag"
-                      :class="n.enabled === 0 ? 'tag-danger' : n.status === 'connected' ? 'tag-ok' : 'tag-warn'"
+                      :class="n.enabled === 0 ? 'tag-danger' : (n.status === 'connected' || n.status === 'online') ? 'tag-ok' : 'tag-warn'"
                       style="margin-left: 4px"
                     >
                       {{ n.enabled === 0 ? '已禁用 (disabled)' : n.status }}
@@ -1070,17 +1070,27 @@ async function load(showFeedback = false) {
   if (refreshing.value) return
   refreshing.value = true
   try {
-    const [nodesRes, leasesRes] = await Promise.all([apiFetch('/api/nodes'), apiFetch('/api/leases')])
-    const rawNodes = Array.isArray(nodesRes) ? nodesRes : Array.isArray(nodesRes?.nodes) ? nodesRes.nodes : []
-    nodes.value = rawNodes.filter((item) => item && Number(item.id) > 0)
-    if (Array.isArray(leasesRes?.buyer_leases)) {
-      buyerLeases.value = leasesRes.buyer_leases
-    } else if (Array.isArray(leasesRes?.leases)) {
-      buyerLeases.value = leasesRes.leases.filter((l) => !props.user?.id || l.buyer_id === props.user.id)
-    } else {
-      buyerLeases.value = []
+    const [nodesResult, leasesResult] = await Promise.allSettled([apiFetch('/api/nodes'), apiFetch('/api/leases')])
+    if (nodesResult.status === 'fulfilled') {
+      const nodesRes = nodesResult.value
+      const rawNodes = Array.isArray(nodesRes) ? nodesRes : Array.isArray(nodesRes?.nodes) ? nodesRes.nodes : []
+      nodes.value = rawNodes.filter((item) => item && Number(item.id) > 0)
     }
-    if (showFeedback) {
+    if (leasesResult.status === 'fulfilled') {
+      const leasesRes = leasesResult.value
+      if (Array.isArray(leasesRes?.buyer_leases)) {
+        buyerLeases.value = leasesRes.buyer_leases
+      } else if (Array.isArray(leasesRes?.leases)) {
+        buyerLeases.value = leasesRes.leases.filter((l) => !props.user?.id || l.buyer_id === props.user.id)
+      } else {
+        buyerLeases.value = []
+      }
+    }
+    if (nodesResult.status === 'rejected') {
+      emit('notify', { message: nodesResult.reason?.message || '节点列表加载失败', type: 'error' })
+    } else if (leasesResult.status === 'rejected' && showFeedback) {
+      emit('notify', { message: `节点已刷新，但租约列表加载失败：${leasesResult.reason?.message || '请稍后重试'}`, type: 'info' })
+    } else if (showFeedback) {
       emit('notify', { message: '节点与租约状态已刷新', type: 'info' })
     }
   } catch (e) {
@@ -1177,7 +1187,13 @@ async function probeNode(id) {
   probingNodeId.value = id
   try {
     const res = await apiFetch(`/api/nodes/${id}/probe`, { method: 'POST' })
-    emit('notify', { message: res.message || '节点探活完成', type: 'ok' })
+    let toastType = 'ok'
+    if (res?.online === false || res?.status === 'offline') {
+      toastType = 'error'
+    } else if (res?.status === 'degraded' || res?.status === 'leased' || res?.warning) {
+      toastType = 'info'
+    }
+    emit('notify', { message: res?.message || '节点探活完成', type: toastType })
     await load(false)
   } catch (e) {
     emit('notify', { message: e.message, type: 'error' })

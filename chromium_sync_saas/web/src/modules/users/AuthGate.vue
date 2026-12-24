@@ -7,7 +7,7 @@
             <span class="tag tag-info">COMMERCIAL SAAS HUB</span>
             <span class="tag tag-ok">WSS 双通道隔离集群</span>
           </div>
-          <h1 style="margin: 0 0 10px; font-size: 26px; font-weight: 700; color: #f8fafc; line-height: 1.3">
+          <h1 style="margin: 0 0 10px; font-size: 26px; font-weight: 700; color: var(--text-strong); line-height: 1.3">
             Chromium Sync SaaS<br />多租户分布式浏览器云控平台
           </h1>
           <p class="muted" style="margin: 0 0 18px; font-size: 13.5px">
@@ -15,12 +15,12 @@
           </p>
 
           <div class="grid-2" style="gap: 10px; margin-bottom: 18px">
-            <div style="background: rgba(11, 17, 32, 0.7); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px">
-              <div style="font-weight: 600; color: #38bdf8; font-size: 13px">强身份入网隔离</div>
+            <div class="subcard" style="padding: 10px 12px">
+              <div style="font-weight: 600; color: var(--primary); font-size: 13px">强身份入网隔离</div>
               <div class="muted" style="font-size: 12px; margin-top: 2px">租户专属凭据接入，独占会话与临时 Profile 防串扰</div>
             </div>
-            <div style="background: rgba(11, 17, 32, 0.7); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px">
-              <div style="font-weight: 600; color: #34d399; font-size: 13px">算力共享与邀请返利</div>
+            <div class="subcard" style="padding: 10px 12px">
+              <div style="font-weight: 600; color: var(--emerald); font-size: 13px">算力共享与邀请返利</div>
               <div class="muted" style="font-size: 12px; margin-top: 2px">闲置节点挂机分润，推荐好友注册双方得钱包赠金</div>
             </div>
           </div>
@@ -32,7 +32,7 @@
 
         <div>
           <div class="row" style="justify-content: space-between; margin-bottom: 8px">
-            <strong style="font-size: 13px; color: #f8fafc">平台系统公告</strong>
+            <strong style="font-size: 13px; color: var(--text-strong)">平台系统公告</strong>
             <span class="muted" style="font-size: 11px">{{ announcements.length }} 条生效公告</span>
           </div>
           <div v-if="announcements.length === 0" class="announcement-item muted" style="font-size: 12px">
@@ -44,7 +44,7 @@
                 <div class="row" style="gap: 6px">
                   <span v-if="a.is_pinned" class="tag tag-warn">置顶</span>
                   <span class="tag" :class="levelTagClass(a.level)">{{ levelLabel(a.level) }}</span>
-                  <strong style="font-size: 13px; color: #f8fafc">{{ a.title }}</strong>
+                  <strong style="font-size: 13px; color: var(--text-strong)">{{ a.title }}</strong>
                 </div>
                 <span class="muted mono" style="font-size: 11px">{{ (a.created_at || '').slice(0, 10) }}</span>
               </div>
@@ -60,11 +60,11 @@
             <button class="auth-tab-btn" :class="{ active: mode === 'login' }" @click="switchMode('login')">账号密码登录</button>
             <button class="auth-tab-btn" :class="{ active: mode === 'register' }" @click="switchMode('register')">注册新租户</button>
           </div>
-          <h2 v-else style="margin: 0 0 16px; font-size: 18px; color: #f8fafc">账号密码登录</h2>
+          <h2 v-else style="margin: 0 0 16px; font-size: 18px; color: var(--text-strong)">账号密码登录</h2>
         </template>
         <template v-else>
           <div class="row" style="justify-content: space-between; margin-bottom: 12px">
-            <h2 style="margin: 0; font-size: 18px; color: #f8fafc">首次统一身份登录 · 账号关联</h2>
+            <h2 style="margin: 0; font-size: 18px; color: var(--text-strong)">首次统一身份登录 · 账号关联</h2>
             <button class="btn btn-sm" @click="cancelPendingOAuth">返回</button>
           </div>
           <div class="banner banner-info" style="font-size: 12px; margin-bottom: 14px">
