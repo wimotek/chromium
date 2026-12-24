@@ -285,10 +285,12 @@ pub async fn start_public_wss_servers(
                             let Ok(ws_stream) = ws_res else { return; };
 
                             last_in.store(now_secs(), Ordering::Relaxed);
+                            let connected_at = std::time::Instant::now();
                             println!("🔐 [Edge WSS Server] Hub 鉴权直连已建立！正在桥接本地 127.0.0.1:{} ...", cdp_port);
 
                             let (mut ws_write, mut ws_read) = ws_stream.split();
                             let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+                            let (write_err_tx, mut write_err_rx) = tokio::sync::oneshot::channel::<String>();
                             let ws_streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
 
                             let writer_task = tokio::spawn(async move {
@@ -300,7 +302,14 @@ pub async fn start_public_wss_servers(
                                     .await
                                     {
                                         Ok(Ok(())) => {}
-                                        _ => break,
+                                        Ok(Err(e)) => {
+                                            let _ = write_err_tx.send(format!("写入失败: {}", e));
+                                            break;
+                                        }
+                                        Err(_) => {
+                                            let _ = write_err_tx.send("写入超时 (15s)".to_string());
+                                            break;
+                                        }
                                     }
                                 }
                             });
@@ -320,17 +329,46 @@ pub async fn start_public_wss_servers(
                                 }
                             });
 
+                            let mut disconnect_reason = "未知原因".to_string();
                             loop {
-                                let item = match tokio::time::timeout(Duration::from_secs(90), ws_read.next()).await {
-                                    Ok(Some(it)) => it,
-                                    Ok(None) | Err(_) => break,
+                                let item = tokio::select! {
+                                    w_err = &mut write_err_rx => {
+                                        disconnect_reason = w_err.unwrap_or_else(|_| "写入任务异常退出".to_string());
+                                        break;
+                                    }
+                                    res = tokio::time::timeout(Duration::from_secs(90), ws_read.next()) => {
+                                        match res {
+                                            Ok(Some(it)) => it,
+                                            Ok(None) => {
+                                                disconnect_reason = "对端关闭连接 (EOF / TCP 断开)".to_string();
+                                                break;
+                                            }
+                                            Err(_) => {
+                                                disconnect_reason = "90s 未收到 Hub 数据或心跳".to_string();
+                                                break;
+                                            }
+                                        }
+                                    }
                                 };
                                 match item {
                                     Ok(Message::Text(txt)) => {
                                         last_in.store(now_secs(), Ordering::Relaxed);
                                         let s = txt.to_string();
-                                        if s == "pong" || s.contains("\"type\":\"pong\"") {
+                                        if s == "pong" || s.contains("\"type\":\"pong\"") || s.contains("\"type\": \"pong\"") {
                                             continue;
+                                        }
+                                        if s.contains("\"type\":\"ping\"") || s.contains("\"type\": \"ping\"") {
+                                            if let Ok(ping_msg) = serde_json::from_str::<serde_json::Value>(&s) {
+                                                let mut pong = serde_json::json!({
+                                                    "type": "pong",
+                                                    "ts": now_secs(),
+                                                });
+                                                if let Some(ts_ms) = ping_msg.get("client_ts_ms") {
+                                                    pong["client_ts_ms"] = ts_ms.clone();
+                                                }
+                                                let _ = out_tx.send(pong.to_string());
+                                                continue;
+                                            }
                                         }
                                         tokio::spawn(handle_cdp_command(
                                             out_tx.clone(),
@@ -344,12 +382,26 @@ pub async fn start_public_wss_servers(
                                     Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => {
                                         last_in.store(now_secs(), Ordering::Relaxed);
                                     }
-                                    Ok(Message::Close(_)) | Err(_) => break,
+                                    Ok(Message::Close(frame)) => {
+                                        disconnect_reason = match frame {
+                                            Some(cf) => format!("收到关闭帧 (code={:?}, reason={})", cf.code, cf.reason),
+                                            None => "收到关闭帧 (无状态码/原因)".to_string(),
+                                        };
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        disconnect_reason = format!("读取异常: {}", e);
+                                        break;
+                                    }
                                     _ => {}
                                 }
                             }
 
-                            println!("ℹ️ [Edge WSS Server] Hub 直连会话断开");
+                            println!(
+                                "ℹ️ [Edge WSS Server] Hub 直连会话断开: {} (持续 {}s)",
+                                disconnect_reason,
+                                connected_at.elapsed().as_secs()
+                            );
                             reporter_task.abort();
                             writer_task.abort();
                             let mut guard = ws_streams.lock().await;

@@ -66,11 +66,18 @@
           • <strong>自用 WSS 反向穿透</strong>：节点自身 ¥0，但经过 Hub 中继转发会产生平台流量成本，按每 GB 基准费率扣减余额（余额不足自动阻断）。
         </div>
 
-        <div v-if="nodes.length === 0" class="muted" style="padding: 14px 0">
+        <div v-if="loadError" class="banner banner-danger" style="margin-bottom: 12px; display: flex; align-items: center; justify-content: space-between; gap: 12px">
+          <span>节点列表加载失败：{{ loadError }}</span>
+          <button class="btn btn-sm" :disabled="refreshing" @click="load(true)">
+            {{ refreshing ? '重试中...' : '重试加载' }}
+          </button>
+        </div>
+
+        <div v-if="nodes.length === 0 && !loadError" class="muted" style="padding: 14px 0">
           暂无已接入的自有节点。请按上方「第 1 步」在节点客户端配置您的 <span class="mono">JOIN_TOKEN</span> 上线，节点上线后点击「上架到市场」即可对外出租。
         </div>
 
-        <div v-else class="table-wrap">
+        <div v-else-if="nodes.length > 0" class="table-wrap">
           <table>
             <thead>
               <tr>
@@ -92,6 +99,29 @@
                   <div class="row" style="gap: 6px; margin-top: 4px">
                     <span class="muted mono">{{ n.group_name }} · {{ n.client_type || 'desktop' }}</span>
                     <span class="tag" :title="`记录 IP: ${n.last_ip || '未记录'}`">地区: {{ n.share_region || 'Global' }}</span>
+                  </div>
+                  <div v-if="n.enabled !== 0 && n.api_enabled !== 0 && n.client_type !== 'android'" class="row" style="gap: 4px; margin-top: 6px">
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      style="font-size: 11px; padding: 2px 7px"
+                      :title="nodeCdpWsUrl(n.id)"
+                      @click="copy(nodeCdpWsUrl(n.id))"
+                    >
+                      复制 WS
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      style="font-size: 11px; padding: 2px 7px"
+                      :title="nodeCdpHttpUrl(n.id)"
+                      @click="copy(nodeCdpHttpUrl(n.id))"
+                    >
+                      复制 HTTP
+                    </button>
+                  </div>
+                  <div v-else class="muted" style="font-size: 11px; margin-top: 4px">
+                    {{ n.enabled === 0 ? '节点已禁用' : 'API 未开放' }}
                   </div>
                 </td>
                 <td>
@@ -255,7 +285,8 @@
                 </td>
                 <td>
                   <div class="row" v-if="l.status === 'active'">
-                    <button class="btn btn-sm" @click="copy(l.cdp_ws_url)">复制 CDP WS</button>
+                    <button class="btn btn-sm" @click="copy(l.cdp_ws_url || nodeCdpWsUrl(l.node_id))">复制 WS</button>
+                    <button class="btn btn-sm" @click="copy(nodeCdpHttpUrl(l.node_id))">复制 HTTP</button>
                     <button
                       class="btn btn-sm btn-danger"
                       :disabled="stoppingLeaseId === l.id"
@@ -303,6 +334,44 @@
         </div>
       </div>
 
+      <!-- 统一智能网关与接口发现地址 -->
+      <div class="card">
+        <div class="card-title">
+          <span>统一智能网关与接口发现地址（支持随机 / 轮询 / 加权 / 最少连接 / 健康度优先）</span>
+          <span class="tag tag-ok">一键复制</span>
+        </div>
+        <div class="grid-2">
+          <div class="subcard">
+            <div class="kpi-label">统一 CDP HTTP 网关 (支持 /json/version · /json/list)</div>
+            <div class="row" style="margin-top: 6px">
+              <input class="input mono" :value="gatewayUrls.cdp_http" readonly style="flex: 1; min-width: 180px" />
+              <button class="btn btn-sm btn-primary" @click="copy(gatewayUrls.cdp_http)">复制</button>
+            </div>
+            <div class="kpi-label" style="margin-top: 10px">统一 CDP WebSocket 网关 (自动选节点 / 故障转移)</div>
+            <div class="row" style="margin-top: 6px">
+              <input class="input mono" :value="gatewayUrls.cdp_ws" readonly style="flex: 1; min-width: 180px" />
+              <button class="btn btn-sm btn-primary" @click="copy(gatewayUrls.cdp_ws)">复制</button>
+            </div>
+          </div>
+          <div class="subcard">
+            <div class="kpi-label">内置 MCP Streamable HTTP 端点</div>
+            <div class="row" style="margin-top: 6px">
+              <input class="input mono" :value="gatewayUrls.mcp" readonly style="flex: 1; min-width: 180px" />
+              <button class="btn btn-sm" @click="copy(gatewayUrls.mcp)">复制</button>
+            </div>
+            <div class="kpi-label" style="margin-top: 10px">接口文档与 Agent 发现地址</div>
+            <div class="row" style="margin-top: 6px; gap: 6px">
+              <button class="btn btn-sm" @click="copy(gatewayUrls.docs_html)">复制 Docs ({{ gatewayUrls.docs_html }})</button>
+              <button class="btn btn-sm" @click="copy(gatewayUrls.openapi)">复制 OpenAPI</button>
+              <button class="btn btn-sm" @click="copy(gatewayUrls.llms_txt)">复制 llms.txt</button>
+            </div>
+          </div>
+        </div>
+        <div class="muted mono" style="font-size: 12px; margin-top: 10px">
+          统一网关可选查询参数：<code>?strategy=health_first|random|round_robin|weighted_round_robin|least_connections&amp;scope=owned|leased|all&amp;group=&lt;分组&gt;&amp;session_id=&lt;粘滞会话ID&gt;&amp;api_key=&lt;API_KEY&gt;</code>
+        </div>
+      </div>
+
       <!-- 个人 CDP 网关 API-Key 第三方接入说明 -->
       <div class="card">
         <div class="card-title">
@@ -338,7 +407,7 @@
               仅拉取您名下<strong>自有节点</strong> (<span class="mono">scope=owned</span>)，返回的节点 <span class="mono">access_role="owner"</span>，适合调用个人浏览器集群及读写自有空闲节点 Cookie。
             </span>
             <span v-else>
-              同时拉取您名下<strong>自有节点 + 当前在租节点</strong> (<span class="mono">scope=all</span>)，您也可传 <span class="mono">scope=leased</span> 仅获取租用的市场节点。支持通过 <span class="mono">access_role</span> 区分来源（<span class="mono">owner</span> vs <span class="mono">leased_buyer</span>）。
+              同时拉取您名下<strong>自有节点 + 当前在租节点</strong> (<span class="mono">scope=all</span>)，您也可传 <span class="mono">scope=leased</span> 仅获取租用的市场节点。支持通过 <span class="mono">access_role</span> 区分来源（<span class="mono">owner</span> vs <span class="mono">leased</span>）。
             </span>
           </div>
 
@@ -358,9 +427,10 @@
               <button class="btn btn-sm btn-primary" @click="copy(curlSnippet)">复制 cURL 命令</button>
             </div>
             <pre class="code-block">{{ curlSnippet }}</pre>
-            <div class="muted" style="font-size: 12px; margin-top: 8px">
-              返回 JSON 包含 <span class="mono">total / owned_count / leased_count / online_count</span> 以及 <span class="mono">nodes[]</span>。每个节点条目均提供：
-              <span class="mono">preferred_cdp_url</span>（WSS 网关）、<span class="mono">cdp_http_base</span>（支持 <span class="mono">/json/version</span> 与 <span class="mono">/json/list</span> 探测的 HTTPS 入口）、<span class="mono">connection_views.same_host_automation.gateway_url</span> 以及 <span class="mono">access_role</span>（<span class="mono">owner</span> 或 <span class="mono">leased_buyer</span>）。
+            <div class="muted" style="font-size: 12px; margin-top: 8px; line-height: 1.7">
+              返回 JSON 包含 <span class="mono">count / total / owned_count / leased_count / online_count</span>、<span class="mono">gateway</span>（统一网关与文档入口）、<span class="mono">strategies</span>（5 种路由策略）以及 <span class="mono">nodes[]</span>。每个节点条目均提供：
+              <span class="mono">preferred_cdp_url</span>（带鉴权的 WSS 入口）、<span class="mono">cdp_ws</span>、<span class="mono">cdp_http</span>、<span class="mono">cdp_http_base</span>（支持 <span class="mono">/json/version</span> 与 <span class="mono">/json/list</span>）、<span class="mono">health_score</span>、<span class="mono">avg_latency_ms</span> 以及 <span class="mono">access_role</span>（<span class="mono">owner</span> 或 <span class="mono">leased</span>）。<br />
+              注：<code>python3 -m json.tool</code> 默认会把中文转义成 <code>\uXXXX</code>，属于正常 JSON 编码并非乱码；加 <code>ensure_ascii=False</code> 或改用 <code>jq .</code> 即可直接显示中文。
             </div>
           </div>
 
@@ -400,7 +470,7 @@
               </div>
               <div class="muted" style="font-size: 13px; line-height: 1.7">
                 • 请求：<span class="mono">GET /api/v1/nodes?online_only=true&amp;scope=all</span>（或仅看租用节点传 <span class="mono">scope=leased</span>）<br />
-                • 节点角色：租用节点标记为 <span class="mono">access_role === "leased_buyer"</span> 并附带 <span class="mono">lease_id</span><br />
+                • 节点角色：租用节点标记为 <span class="mono">access_role === "leased"</span> 并附带 <span class="mono">lease_id</span><br />
                 • 隐私与安全边界：租用节点严格禁止调用 <span class="mono">/cookies</span> 接口，仅开放 Playwright/Puppeteer CDP 协议控制<br />
                 • 生命周期：市场租约一经停止或余额耗尽，接口自动将其移出池子并实时切断其 CDP WebSocket 通道
               </div>
@@ -736,6 +806,7 @@ const geoDetectBusy = ref(false)
 const showPricingHelp = ref(false)
 const confirmAction = ref(null)
 const refreshing = ref(false)
+const loadError = ref('')
 const savingShare = ref(false)
 const savingEdit = ref(false)
 const probingNodeId = ref(null)
@@ -765,14 +836,39 @@ const reverseWssUrl = computed(() => {
 
 const displayApiKey = computed(() => props.user?.api_key || 'YOUR_API_KEY')
 
+const wsOrigin = computed(() => {
+  const wsProto = baseOrigin.value.startsWith('https://') ? 'wss://' : 'ws://'
+  const hostPart = baseOrigin.value.replace(/^https?:\/\//, '')
+  return `${wsProto}${hostPart}`
+})
+
+const gatewayUrls = computed(() => ({
+  cdp_http: `${baseOrigin.value}/cdp/gateway`,
+  cdp_ws: `${wsOrigin.value}/cdp/gateway/ws`,
+  mcp: `${baseOrigin.value}/mcp`,
+  docs_html: `${baseOrigin.value}/docs`,
+  openapi: `${baseOrigin.value}/openapi.json`,
+  llms_txt: `${baseOrigin.value}/llms.txt`,
+}))
+
+function nodeCdpWsUrl(nodeId) {
+  const key = props.user?.api_key ? `?api_key=${props.user.api_key}` : ''
+  return `${wsOrigin.value}/cdp/${nodeId}/ws${key}`
+}
+
+function nodeCdpHttpUrl(nodeId) {
+  const key = props.user?.api_key ? `?api_key=${props.user.api_key}` : ''
+  return `${baseOrigin.value}/cdp/${nodeId}${key}`
+}
+
 const curlSnippet = computed(() => {
   const scopeDesc =
     apiScope.value === 'owned'
-      ? '# 仅获取个人自有在线节点 (scope=owned)'
+      ? '# 仅获取个人自有在线节点 (scope=owned，兼容 scope=own)'
       : '# 同时获取自有节点 + 市场已租用在线节点 (scope=all，也可传 scope=leased 仅取租用节点)'
   return `${scopeDesc}
-curl -sS "${baseOrigin.value}/api/v1/nodes?online_only=true&scope=${apiScope.value}" \\
-  -H "Authorization: Bearer ${displayApiKey.value}" | python3 -m json.tool`
+curl -sSk "${baseOrigin.value}/api/v1/nodes?online_only=true&scope=${apiScope.value}" \\
+  -H "Authorization: Bearer ${displayApiKey.value}" | python3 -c "import sys,json; print(json.dumps(json.load(sys.stdin), ensure_ascii=False, indent=2))"`
 })
 
 const pythonRandomSnippet = computed(() => {
@@ -1072,9 +1168,12 @@ async function load(showFeedback = false) {
   try {
     const [nodesResult, leasesResult] = await Promise.allSettled([apiFetch('/api/nodes'), apiFetch('/api/leases')])
     if (nodesResult.status === 'fulfilled') {
+      loadError.value = ''
       const nodesRes = nodesResult.value
       const rawNodes = Array.isArray(nodesRes) ? nodesRes : Array.isArray(nodesRes?.nodes) ? nodesRes.nodes : []
       nodes.value = rawNodes.filter((item) => item && Number(item.id) > 0)
+    } else {
+      loadError.value = nodesResult.reason?.message || '节点列表加载失败'
     }
     if (leasesResult.status === 'fulfilled') {
       const leasesRes = leasesResult.value
@@ -1087,14 +1186,15 @@ async function load(showFeedback = false) {
       }
     }
     if (nodesResult.status === 'rejected') {
-      emit('notify', { message: nodesResult.reason?.message || '节点列表加载失败', type: 'error' })
+      emit('notify', { message: loadError.value, type: 'error' })
     } else if (leasesResult.status === 'rejected' && showFeedback) {
       emit('notify', { message: `节点已刷新，但租约列表加载失败：${leasesResult.reason?.message || '请稍后重试'}`, type: 'info' })
     } else if (showFeedback) {
       emit('notify', { message: '节点与租约状态已刷新', type: 'info' })
     }
   } catch (e) {
-    emit('notify', { message: e.message, type: 'error' })
+    loadError.value = e.message || '节点列表加载失败'
+    emit('notify', { message: loadError.value, type: 'error' })
   } finally {
     refreshing.value = false
   }
@@ -1245,11 +1345,12 @@ async function detectNodeRegion(nodeId, targetForm) {
   geoDetectBusy.value = true
   try {
     const res = await apiFetch(`/api/nodes/${nodeId}/detect-region`, { method: 'POST' })
-    if (res.share_region) {
-      if (targetForm === 'edit') editForm.share_region = res.share_region
-      if (targetForm === 'share') shareForm.share_region = res.share_region
+    const detected = res.share_region || res.region || ''
+    if (detected) {
+      if (targetForm === 'edit') editForm.share_region = detected
+      if (targetForm === 'share') shareForm.share_region = detected
     }
-    emit('notify', { message: res.message || `已识别地区: ${res.share_region}`, type: 'ok' })
+    emit('notify', { message: res.message || `已识别地区: ${detected || '未知'}`, type: 'ok' })
     await load(false)
   } catch (e) {
     emit('notify', { message: e.message, type: 'error' })

@@ -566,10 +566,17 @@ func (s *Server) handleGeoIPStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGeoIPUpdate(w http.ResponseWriter, r *http.Request) {
-	st, err := s.geoip.Update()
+	var body struct {
+		URL string `json:"url"`
+	}
+	if r.Body != nil {
+		_ = decodeJSON(r, &body)
+	}
+	st, err := s.geoip.Update(body.URL)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error(), "status": st})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": st})
+	msg := fmt.Sprintf("geoip.dat 已更新加载（国家/地区 %v，IPv4 %v，IPv6 %v）", st["country_count"], st["ipv4_cidr_count"], st["ipv6_cidr_count"])
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": st, "message": msg})
 }

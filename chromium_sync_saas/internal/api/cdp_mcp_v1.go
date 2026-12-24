@@ -38,12 +38,32 @@ func (s *Server) resolveAuthorizedNode(u *store.User, nodeID int64) (*store.Node
 
 // --- Open API v1 ---
 
+func normalizeNodeScope(scope string) string {
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "", "all":
+		return "all"
+	case "own", "owned":
+		return "owned"
+	case "leased", "rented":
+		return "leased"
+	default:
+		return strings.ToLower(strings.TrimSpace(scope))
+	}
+}
+
+func isTruthyQuery(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Server) handleV1Nodes(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
-	scope := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("scope")))
-	if scope == "" {
-		scope = "all"
-	}
+	scope := normalizeNodeScope(r.URL.Query().Get("scope"))
+	onlineOnly := isTruthyQuery(r.URL.Query().Get("online_only"))
 	access := hubnet.ResolveHubAccessInfo(r, s.cfg.PublicURL, s.cfg.SSLEnabled, s.cfg.Port)
 	cands, _, _ := s.tenantCandidates(u, scope, strings.TrimSpace(r.URL.Query().Get("group")))
 	snaps := s.router.Snapshot(cands)
@@ -52,20 +72,43 @@ func (s *Server) handleV1Nodes(w http.ResponseWriter, r *http.Request) {
 		snapMap[sn.NodeID] = sn
 	}
 	out := make([]map[string]any, 0)
+	ownedCount, leasedCount, onlineCount := 0, 0, 0
+	apiKeyQuery := ""
+	if u.APIKey != "" {
+		apiKeyQuery = "?api_key=" + u.APIKey
+	}
 
-	if scope == "all" || scope == "own" {
+	buildNodeEndpoints := func(nodeID int64) (cdpHTTP, cdpWS, preferredWS, httpWithKey string) {
+		cdpHTTP = fmt.Sprintf("%s/cdp/%d", access.BaseURL, nodeID)
+		cdpWS = fmt.Sprintf("%s/cdp/%d/ws", access.WSBaseURL, nodeID)
+		preferredWS = cdpWS + apiKeyQuery
+		httpWithKey = cdpHTTP + apiKeyQuery
+		return
+	}
+
+	if scope == "all" || scope == "owned" {
 		ownNodes, _ := s.store.ListNodes(u.ID)
 		for _, n := range ownNodes {
-			if n.APIEnabled != 1 || strings.EqualFold(n.ClientType, "android") {
+			if n.Enabled != 1 || n.APIEnabled != 1 || strings.EqualFold(n.ClientType, "android") {
 				continue
 			}
+			online := s.tunnel.IsConnected(n.ID)
+			if onlineOnly && !online {
+				continue
+			}
+			ownedCount++
+			if online {
+				onlineCount++
+			}
 			sn := snapMap[n.ID]
+			cdpHTTP, cdpWS, preferredWS, httpWithKey := buildNodeEndpoints(n.ID)
 			out = append(out, map[string]any{
 				"id":                 n.ID,
 				"name":               n.Name,
 				"group_name":         n.GroupName,
 				"access_role":        "owner",
-				"online":             s.tunnel.IsConnected(n.ID),
+				"lease_id":           nil,
+				"online":             online,
 				"active_lease_count": n.ActiveLeaseCount,
 				"cookie_locked":      n.ActiveLeaseCount > 0,
 				"region":             n.ShareRegion,
@@ -74,8 +117,15 @@ func (s *Server) handleV1Nodes(w http.ResponseWriter, r *http.Request) {
 				"avg_latency_ms":     sn.AvgLatencyMs,
 				"active_conns":       sn.ActiveConns,
 				"weight":             sn.Weight,
-				"cdp_http":           fmt.Sprintf("%s/cdp/%d", access.BaseURL, n.ID),
-				"cdp_ws":             fmt.Sprintf("%s/cdp/%d/ws", access.WSBaseURL, n.ID),
+				"cdp_http":           cdpHTTP,
+				"cdp_ws":             cdpWS,
+				"cdp_http_base":      httpWithKey,
+				"preferred_cdp_url":  preferredWS,
+				"connection_views": map[string]any{
+					"same_host_automation": map[string]any{
+						"gateway_url": preferredWS,
+					},
+				},
 			})
 		}
 	}
@@ -87,17 +137,30 @@ func (s *Server) handleV1Nodes(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			n, _ := s.store.GetNode(l.NodeID)
-			if n == nil || n.Enabled != 1 {
+			if n == nil || n.Enabled != 1 || n.APIEnabled != 1 || strings.EqualFold(n.ClientType, "android") {
 				continue
 			}
+			online := s.tunnel.IsConnected(n.ID)
+			if onlineOnly && !online {
+				continue
+			}
+			leasedCount++
+			if online {
+				onlineCount++
+			}
+			name := n.ShareTitle
+			if strings.TrimSpace(name) == "" {
+				name = n.Name
+			}
 			sn := snapMap[n.ID]
+			cdpHTTP, cdpWS, preferredWS, httpWithKey := buildNodeEndpoints(n.ID)
 			out = append(out, map[string]any{
 				"id":                   n.ID,
-				"name":                 n.ShareTitle,
+				"name":                 name,
 				"access_role":          "leased",
 				"lease_id":             l.ID,
 				"isolation_profile_id": l.IsolationProfileID,
-				"online":               s.tunnel.IsConnected(n.ID),
+				"online":               online,
 				"cookie_locked":        true,
 				"region":               n.ShareRegion,
 				"health_score":         sn.HealthScore,
@@ -105,16 +168,28 @@ func (s *Server) handleV1Nodes(w http.ResponseWriter, r *http.Request) {
 				"avg_latency_ms":       sn.AvgLatencyMs,
 				"active_conns":         sn.ActiveConns,
 				"weight":               sn.Weight,
-				"cdp_http":             fmt.Sprintf("%s/cdp/%d", access.BaseURL, n.ID),
-				"cdp_ws":               fmt.Sprintf("%s/cdp/%d/ws", access.WSBaseURL, n.ID),
+				"cdp_http":             cdpHTTP,
+				"cdp_ws":               cdpWS,
+				"cdp_http_base":        httpWithKey,
+				"preferred_cdp_url":    preferredWS,
+				"connection_views": map[string]any{
+					"same_host_automation": map[string]any{
+						"gateway_url": preferredWS,
+					},
+				},
 			})
 		}
 	}
 
 	resp := map[string]any{
-		"nodes":      out,
-		"count":      len(out),
-		"strategies": cdprouter.AllStrategies,
+		"nodes":        out,
+		"count":        len(out),
+		"total":        len(out),
+		"owned_count":  ownedCount,
+		"leased_count": leasedCount,
+		"online_count": onlineCount,
+		"scope":        scope,
+		"strategies":   cdprouter.AllStrategies,
 		"gateway": map[string]any{
 			"cdp_http":  access.BaseURL + "/cdp/gateway",
 			"cdp_ws":    access.WSBaseURL + "/cdp/gateway/ws",

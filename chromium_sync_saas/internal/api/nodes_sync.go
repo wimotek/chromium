@@ -327,7 +327,7 @@ func (s *Server) handleAutoRegister(w http.ResponseWriter, r *http.Request) {
 		if probe.IPv6Reachable {
 			existing.IPv6Reachable = 1
 		}
-		if existing.ShareRegion == "" || existing.ShareRegion == "Global" {
+		if isPlaceholderRegion(existing.ShareRegion) {
 			existing.ShareRegion = s.geoip.LookupRegion(clientIP)
 		}
 		_ = s.store.UpdateNode(*existing)
@@ -536,7 +536,7 @@ func (s *Server) handleReverseTunnelWS(w http.ResponseWriter, r *http.Request) {
 		if fingerprint != "" {
 			node.Fingerprint = fingerprint
 		}
-		if node.ShareRegion == "" || node.ShareRegion == "Global" {
+		if isPlaceholderRegion(node.ShareRegion) {
 			node.ShareRegion = s.geoip.LookupRegion(ip)
 		}
 		_ = s.store.UpdateNode(*node)
@@ -724,14 +724,32 @@ func (s *Server) handleNodeToggleEnabled(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{"enabled": node.Enabled})
 }
 
+func isPlaceholderRegion(r string) bool {
+	switch strings.TrimSpace(r) {
+	case "", "Global", "US/Global", "APAC", "EU", "Global-IPv6":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Server) handleNodeDetectRegion(w http.ResponseWriter, r *http.Request) {
 	_, node, ok := s.requireOwnedNode(w, r)
 	if !ok {
 		return
 	}
+	if strings.TrimSpace(node.LastIP) == "" {
+		writeError(w, http.StatusBadRequest, "该节点暂未记录公网 IP，请先上线一次后再识别")
+		return
+	}
 	region := s.geoip.LookupRegion(node.LastIP)
 	_ = s.store.UpdateNodeRegion(node.ID, region)
-	writeJSON(w, http.StatusOK, map[string]any{"region": region, "ip": node.LastIP})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"region":       region,
+		"share_region": region,
+		"ip":           node.LastIP,
+		"message":      fmt.Sprintf("已识别地区: %s (IP: %s)", region, node.LastIP),
+	})
 }
 
 func (s *Server) handleNodeToggleAPI(w http.ResponseWriter, r *http.Request) {

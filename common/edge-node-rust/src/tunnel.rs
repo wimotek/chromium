@@ -9,9 +9,10 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::env;
 use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::{mpsc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue};
@@ -133,9 +134,10 @@ pub async fn run_tunnel_client(
             None
         };
 
+        let dial_start = Instant::now();
         let connect_res = timeout(
             Duration::from_secs(10),
-            tokio_tungstenite::connect_async_tls_with_config(req, Some(ws_cfg), false, connector),
+            tokio_tungstenite::connect_async_tls_with_config(req, Some(ws_cfg), true, connector),
         )
         .await;
 
@@ -161,7 +163,11 @@ pub async fn run_tunnel_client(
             }
         };
 
-        println!("✅ [Tunnel] 底层隧道建立成功！正在上传节点身份与网络信息...");
+        let connected_at = Instant::now();
+        println!(
+            "✅ [Tunnel] 底层隧道建立成功 (握手耗时 {}ms)！正在上传节点身份与网络信息...",
+            dial_start.elapsed().as_millis()
+        );
         let (mut ws_write, mut ws_read) = ws_stream.split();
 
         if let Err(e) = ws_write
@@ -238,7 +244,10 @@ pub async fn run_tunnel_client(
         }
 
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+        let (write_err_tx, mut write_err_rx) = oneshot::channel::<String>();
         let ws_streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let last_rtt_ms = Arc::new(AtomicI64::new(0));
+        let logged_first_rtt = Arc::new(AtomicI64::new(0));
 
         let writer_task = tokio::spawn(async move {
             while let Some(msg) = out_rx.recv().await {
@@ -249,18 +258,38 @@ pub async fn run_tunnel_client(
                 .await
                 {
                     Ok(Ok(())) => {}
-                    _ => break,
+                    Ok(Err(e)) => {
+                        let _ = write_err_tx.send(format!("写入失败: {}", e));
+                        break;
+                    }
+                    Err(_) => {
+                        let _ = write_err_tx.send("写入超时 (15s)".to_string());
+                        break;
+                    }
                 }
             }
         });
 
         let hb_tx = out_tx.clone();
+        let hb_rtt = last_rtt_ms.clone();
         let heartbeat_task = tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(5));
             interval.tick().await;
             loop {
                 interval.tick().await;
-                if hb_tx.send(json!({"action": "ping"}).to_string()).is_err() {
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let mut ping_msg = json!({
+                    "action": "ping",
+                    "client_ts_ms": now_ms,
+                });
+                let rtt = hb_rtt.load(Ordering::Relaxed);
+                if rtt > 0 {
+                    ping_msg["latency_ms"] = json!(rtt);
+                }
+                if hb_tx.send(ping_msg.to_string()).is_err() {
                     break;
                 }
             }
@@ -268,12 +297,19 @@ pub async fn run_tunnel_client(
 
         let rep_tx = out_tx.clone();
         let rep_metrics = metrics.clone();
+        let rep_rtt = last_rtt_ms.clone();
         let reporter_task = tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(metrics_interval));
             interval.tick().await;
             loop {
                 interval.tick().await;
-                let (payload, snap) = rep_metrics.sample_report();
+                let (mut payload, snap) = rep_metrics.sample_report();
+                let rtt = rep_rtt.load(Ordering::Relaxed);
+                if rtt > 0 {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("latency_ms".to_string(), json!(rtt));
+                    }
+                }
                 if rep_tx.send(payload.to_string()).is_err() {
                     break;
                 }
@@ -281,16 +317,28 @@ pub async fn run_tunnel_client(
             }
         });
 
+        let mut disconnect_reason = "未知原因".to_string();
         loop {
-            let item = match tokio::time::timeout(Duration::from_secs(60), ws_read.next()).await {
-                Ok(Some(it)) => it,
-                Ok(None) => break,
-                Err(_) => {
-                    println!("⚠️ [Tunnel] 60s 未收到 Hub 数据或心跳，判定为半开连接并重连...");
+            let next_item = tokio::select! {
+                w_err = &mut write_err_rx => {
+                    disconnect_reason = w_err.unwrap_or_else(|_| "写入任务异常退出".to_string());
                     break;
                 }
+                res = tokio::time::timeout(Duration::from_secs(60), ws_read.next()) => {
+                    match res {
+                        Ok(Some(it)) => it,
+                        Ok(None) => {
+                            disconnect_reason = "对端关闭连接 (EOF / TCP 断开)".to_string();
+                            break;
+                        }
+                        Err(_) => {
+                            disconnect_reason = "60s 未收到 Hub 数据或心跳应答 (半开连接超时)".to_string();
+                            break;
+                        }
+                    }
+                }
             };
-            match item {
+            match next_item {
                 Ok(Message::Text(txt)) => {
                     let s = txt.to_string();
                     if s.contains("\"status\":\"approved\"") || s.contains("\"status\": \"approved\"")
@@ -307,8 +355,51 @@ pub async fn run_tunnel_client(
                         );
                         continue;
                     }
-                    if s == "pong" || s.contains("\"type\":\"pong\"") {
+                    if s == "pong" || s.contains("\"type\":\"pong\"") || s.contains("\"type\": \"pong\"") {
+                        if let Ok(pong_msg) = serde_json::from_str::<Value>(&s) {
+                            if let Some(sent_ms) = pong_msg.get("client_ts_ms").and_then(Value::as_u64) {
+                                let now_ms = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as u64)
+                                    .unwrap_or(0);
+                                if now_ms >= sent_ms {
+                                    let raw_rtt = (now_ms - sent_ms) as i64;
+                                    if raw_rtt < 60_000 {
+                                        let rtt = raw_rtt.max(1);
+                                        let prev = last_rtt_ms.load(Ordering::Relaxed);
+                                        let smoothed = if prev > 0 {
+                                            (prev * 6 + rtt * 4 + 5) / 10
+                                        } else {
+                                            rtt
+                                        };
+                                        last_rtt_ms.store(smoothed, Ordering::Relaxed);
+                                        if logged_first_rtt.swap(1, Ordering::Relaxed) == 0 {
+                                            println!("📶 [Tunnel] 首次心跳 RTT 测得: {}ms", rtt);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         continue;
+                    }
+                    if s.contains("\"type\":\"ping\"") || s.contains("\"type\": \"ping\"") {
+                        if let Ok(ping_msg) = serde_json::from_str::<Value>(&s) {
+                            let mut pong = json!({
+                                "type": "pong",
+                                "ts": SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_secs())
+                                    .unwrap_or(0),
+                            });
+                            if let Some(ts_ns) = ping_msg.get("server_ts_ns") {
+                                pong["server_ts_ns"] = ts_ns.clone();
+                            }
+                            if let Some(ts_ms) = ping_msg.get("client_ts_ms") {
+                                pong["client_ts_ms"] = ts_ms.clone();
+                            }
+                            let _ = out_tx.send(pong.to_string());
+                            continue;
+                        }
                     }
                     tokio::spawn(handle_cdp_command(
                         out_tx.clone(),
@@ -320,7 +411,17 @@ pub async fn run_tunnel_client(
                     ));
                 }
                 Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => continue,
-                Ok(Message::Close(_)) | Err(_) => break,
+                Ok(Message::Close(frame)) => {
+                    disconnect_reason = match frame {
+                        Some(cf) => format!("收到关闭帧 (code={:?}, reason={})", cf.code, cf.reason),
+                        None => "收到关闭帧 (无状态码/原因)".to_string(),
+                    };
+                    break;
+                }
+                Err(e) => {
+                    disconnect_reason = format!("读取异常: {}", e);
+                    break;
+                }
                 _ => {}
             }
         }
@@ -333,7 +434,12 @@ pub async fn run_tunnel_client(
             let _ = tx.send(None);
         }
 
-        println!("⚠️ [Tunnel 断开] 将在 {} 秒后自动重连...", backoff_sec);
+        println!(
+            "⚠️ [Tunnel 断开] 原因: {} (本次持续 {}s)，将在 {} 秒后自动重连...",
+            disconnect_reason,
+            connected_at.elapsed().as_secs(),
+            backoff_sec
+        );
         tokio::time::sleep(Duration::from_secs(backoff_sec)).await;
         backoff_sec = (backoff_sec * 2).min(30);
     }

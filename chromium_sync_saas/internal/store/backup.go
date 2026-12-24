@@ -245,7 +245,9 @@ func backupSQLiteGzip(ctx context.Context, db *sql.DB, dstGz string) error {
 	defer os.Remove(rawTmp)
 
 	escaped := strings.ReplaceAll(rawTmp, "'", "''")
-	if _, err := db.ExecContext(ctx, fmt.Sprintf("VACUUM INTO '%s'", escaped)); err != nil {
+	vacuumCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	if _, err := db.ExecContext(vacuumCtx, fmt.Sprintf("VACUUM INTO '%s'", escaped)); err != nil {
 		_ = os.Remove(gzTmp)
 		return fmt.Errorf("SQLite VACUUM INTO failed: %w", err)
 	}

@@ -244,12 +244,19 @@ func (m *Manager) StartAutoPublicTunnels() {
 
 func (m *Manager) RegisterSession(nodeID, ownerID int64, conn *websocket.Conn, mode string) *Session {
 	sess := NewSession(nodeID, ownerID, conn, mode)
+	var prev *Session
 	m.mu.Lock()
-	if prev, ok := m.sessions[nodeID]; ok {
-		prev.Close()
+	if cur, ok := m.sessions[nodeID]; ok {
+		prev = cur
 	}
 	m.sessions[nodeID] = sess
 	m.mu.Unlock()
+	if prev != nil {
+		log.Printf("[SaaS Tunnel] Node #%d (%s) replacing previous %s session (alive=%s)", nodeID, mode, prev.Mode, time.Since(prev.ConnectedAt).Round(time.Second))
+		prev.Close()
+	} else {
+		log.Printf("[SaaS Tunnel] Node #%d (%s) connected", nodeID, mode)
+	}
 	m.store.UpdateNodeStatus(nodeID, "online", nil, false)
 	go m.pingLoop(sess)
 	go m.readLoop(sess)
@@ -274,7 +281,7 @@ func (m *Manager) pingLoop(sess *Session) {
 	}
 
 	// Send an initial ping shortly after connect so latency populates right away.
-	initTimer := time.NewTimer(2 * time.Second)
+	initTimer := time.NewTimer(500 * time.Millisecond)
 	select {
 	case <-sess.Done():
 		initTimer.Stop()
@@ -352,6 +359,7 @@ func (m *Manager) readLoop(sess *Session) {
 	for {
 		_, raw, err := sess.Conn.ReadMessage()
 		if err != nil {
+			log.Printf("[SaaS Tunnel] Node #%d (%s) disconnected after %s: %v", sess.NodeID, sess.Mode, time.Since(sess.ConnectedAt).Round(time.Second), err)
 			return
 		}
 		sess.LastSeen.Store(time.Now().Unix())
@@ -381,8 +389,20 @@ func (m *Manager) readLoop(sess *Session) {
 		}
 		switch msgType {
 		case "ping", "heartbeat":
-			_ = sess.WriteJSON(map[string]any{"type": "pong", "ts": time.Now().Unix()})
+			pong := map[string]any{"type": "pong", "ts": time.Now().Unix()}
+			if tsMs, ok := msg["client_ts_ms"]; ok && tsMs != nil {
+				pong["client_ts_ms"] = tsMs
+			}
+			if latMs := numInt64(msg["latency_ms"]); latMs > 0 && latMs < 60000 {
+				smoothed := sess.RecordLatency(latMs)
+				go m.store.UpdateNodeLatency(sess.NodeID, smoothed)
+			}
+			_ = sess.WriteJSON(pong)
 		case "metrics_report":
+			if latMs := numInt64(msg["latency_ms"]); latMs > 0 && latMs < 60000 {
+				smoothed := sess.RecordLatency(latMs)
+				go m.store.UpdateNodeLatency(sess.NodeID, smoothed)
+			}
 			cdpRx := numInt64(msg["cdp_rx_delta"])
 			cdpTx := numInt64(msg["cdp_tx_delta"])
 			netRx := numInt64(msg["net_rx_delta"])
@@ -561,6 +581,7 @@ func (m *Manager) StartPublicDialer(nodeID int64) {
 			}
 			conn, _, err := dialer.DialContext(ctx, wsURL, headers)
 			if err != nil {
+				log.Printf("[SaaS Tunnel] Outbound public_wss dial failed node #%d (%s): %v (retry in %s)", node.ID, wsURL, err, backoff)
 				select {
 				case <-time.After(backoff):
 				case <-ctx.Done():
@@ -599,12 +620,16 @@ func (m *Manager) StopPublicDialer(nodeID int64) {
 
 func (m *Manager) StopTunnel(nodeID int64) {
 	m.StopPublicDialer(nodeID)
+	var closed *Session
 	m.mu.Lock()
 	if s, ok := m.sessions[nodeID]; ok {
-		s.Close()
+		closed = s
 		delete(m.sessions, nodeID)
 	}
 	m.mu.Unlock()
+	if closed != nil {
+		closed.Close()
+	}
 	m.store.UpdateNodeStatus(nodeID, "offline", nil, false)
 }
 
@@ -624,7 +649,8 @@ func (m *Manager) watchdogLoop() {
 			}
 			m.mu.RUnlock()
 			for _, s := range list {
-				if now-s.LastSeen.Load() > 90 {
+				if idle := now - s.LastSeen.Load(); idle > 90 {
+					log.Printf("[SaaS Tunnel] Watchdog closing stale node #%d (%s) session (idle=%ds)", s.NodeID, s.Mode, idle)
 					s.Close()
 				} else {
 					m.store.AddNodeOnlineSeconds(s.NodeID, 30)
@@ -648,11 +674,15 @@ func (m *Manager) Stop() {
 	for id := range m.publicTargets {
 		delete(m.publicTargets, id)
 	}
+	toClose := make([]*Session, 0, len(m.sessions))
 	for id, s := range m.sessions {
-		s.Close()
+		toClose = append(toClose, s)
 		delete(m.sessions, id)
 	}
 	m.mu.Unlock()
+	for _, s := range toClose {
+		s.Close()
+	}
 }
 
 func numInt64(v any) int64 {

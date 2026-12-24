@@ -25,6 +25,7 @@ import (
 // Store encapsulates SQLite WAL and MySQL persistence for the multi-tenant SaaS Hub.
 type Store struct {
 	mu            sync.RWMutex
+	txMu          sync.Mutex
 	db            *sql.DB
 	dbType        string
 	dbTarget      string
@@ -334,6 +335,22 @@ func (s *Store) migrate() error {
 	return nil
 }
 
+func (s *Store) highestLevelID(db *sql.DB) int64 {
+	var id int64
+	if err := db.QueryRow(`SELECT id FROM user_levels ORDER BY rank_order DESC, id DESC LIMIT 1`).Scan(&id); err == nil && id > 0 {
+		return id
+	}
+	return 1
+}
+
+func (s *Store) lowestLevelID(db *sql.DB) int64 {
+	var id int64
+	if err := db.QueryRow(`SELECT id FROM user_levels ORDER BY rank_order ASC, id ASC LIMIT 1`).Scan(&id); err == nil && id > 0 {
+		return id
+	}
+	return 1
+}
+
 func (s *Store) seedDefaults(cfg *config.Config) error {
 	// Seed Plans
 	if plans, err := s.ListPlans(); err == nil && len(plans) == 0 {
@@ -428,6 +445,18 @@ func (s *Store) seedDefaults(cfg *config.Config) error {
 	for k, v := range defaults {
 		if _, ok := s.GetSetting(k); !ok {
 			_ = s.SetSetting(k, v)
+		}
+	}
+	// Ensure existing admin accounts stuck at the default lowest unlocked level are promoted to the highest level.
+	s.mu.RLock()
+	db := s.db
+	s.mu.RUnlock()
+	if db != nil {
+		highID := s.highestLevelID(db)
+		lowID := s.lowestLevelID(db)
+		if highID > lowID {
+			_, _ = db.Exec(`UPDATE users SET level_id = ?, level_locked = 1, last_level_change_reason = ? WHERE role = 'admin' AND level_locked = 0 AND level_id = ?`,
+				highID, "平台管理员默认最高等级", lowID)
 		}
 	}
 	return nil
@@ -766,11 +795,21 @@ func (s *Store) CreateUser(username, email, plainPassword, role string, planID i
 	db := s.db
 	s.mu.RUnlock()
 
+	levelID := s.lowestLevelID(db)
+	levelLocked := 0
+	levelReason := ""
+	if strings.EqualFold(role, "admin") {
+		levelID = s.highestLevelID(db)
+		levelLocked = 1
+		levelReason = "平台管理员默认最高等级"
+	}
+
 	res, err := db.Exec(`INSERT INTO users (
 		username, email, email_verified, password_hash, role, status, plan_id,
-		invite_code, invited_by_id, level_id, balance_units, api_key, cluster_join_token, created_at
-	) VALUES (?, ?, 0, ?, ?, 'active', ?, ?, ?, 1, ?, ?, ?, ?)`,
-		username, emailArg, string(hash), role, planID, inviteCode, invitedByID, initialBalance, apiKey, joinToken, nowStr())
+		invite_code, invited_by_id, level_id, level_locked, last_level_change_reason,
+		balance_units, api_key, cluster_join_token, created_at
+	) VALUES (?, ?, 0, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		username, emailArg, string(hash), role, planID, inviteCode, invitedByID, levelID, levelLocked, levelReason, initialBalance, apiKey, joinToken, nowStr())
 	if err != nil {
 		return nil, err
 	}
@@ -847,15 +886,27 @@ func (s *Store) DeleteUser(id int64) error {
 
 // AdjustUserBalance atomically credits (delta>0) or debits (delta<0) a user wallet and writes a BillingLedger row.
 func (s *Store) AdjustUserBalance(userID, deltaUnits int64, txType string, leaseID, nodeID, spreadUnits int64, remark string, allowNegative bool) (int64, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.txMu.Lock()
+	defer s.txMu.Unlock()
 
-	tx, err := s.db.Begin()
+	s.mu.RLock()
+	db := s.db
+	isMySQL := s.dbType == "mysql"
+	s.mu.RUnlock()
+	if db == nil {
+		return 0, errors.New("database is not open")
+	}
+
+	tx, err := db.Begin()
 	if err != nil {
 		return 0, err
 	}
 	var cur int64
-	if err := tx.QueryRow(`SELECT balance_units FROM users WHERE id = ?`, userID).Scan(&cur); err != nil {
+	balQuery := `SELECT balance_units FROM users WHERE id = ?`
+	if isMySQL {
+		balQuery += ` FOR UPDATE`
+	}
+	if err := tx.QueryRow(balQuery, userID).Scan(&cur); err != nil {
 		_ = tx.Rollback()
 		return 0, err
 	}
@@ -1432,8 +1483,6 @@ func scanLease(sc interface{ Scan(dest ...any) error }) (*NodeLease, error) {
 }
 
 func (s *Store) CreateLease(l NodeLease) (*NodeLease, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	ts := nowStr()
 	if l.StartedAt == "" {
 		l.StartedAt = ts
@@ -1448,23 +1497,39 @@ func (s *Store) CreateLease(l NodeLease) (*NodeLease, error) {
 		l.IsolationProfileID = edgeagent.GeneratePrefixedToken("iso_", 8)
 	}
 
-	tx, err := s.db.Begin()
+	id, err := func() (int64, error) {
+		s.txMu.Lock()
+		defer s.txMu.Unlock()
+
+		s.mu.RLock()
+		db := s.db
+		s.mu.RUnlock()
+		if db == nil {
+			return 0, errors.New("database is not open")
+		}
+
+		tx, err := db.Begin()
+		if err != nil {
+			return 0, err
+		}
+		res, err := tx.Exec(`INSERT INTO node_leases (
+			node_id, seller_id, buyer_id, status, lease_token, isolation_profile_id, channel_type, seller_level_code,
+			seller_hour_units, buyer_hour_units, seller_gb_units, buyer_gb_units, platform_fee_bps, started_at, last_billed_at
+		) VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			l.NodeID, l.SellerID, l.BuyerID, l.LeaseToken, l.IsolationProfileID, l.ChannelType, l.SellerLevelCode,
+			l.SellerHourUnits, l.BuyerHourUnits, l.SellerGBUnits, l.BuyerGBUnits, l.PlatformFeeBps, l.StartedAt, l.LastBilledAt)
+		if err != nil {
+			_ = tx.Rollback()
+			return 0, err
+		}
+		newID, _ := res.LastInsertId()
+		_, _ = tx.Exec(`UPDATE nodes SET active_lease_count = active_lease_count + 1 WHERE id = ?`, l.NodeID)
+		if err := tx.Commit(); err != nil {
+			return 0, err
+		}
+		return newID, nil
+	}()
 	if err != nil {
-		return nil, err
-	}
-	res, err := tx.Exec(`INSERT INTO node_leases (
-		node_id, seller_id, buyer_id, status, lease_token, isolation_profile_id, channel_type, seller_level_code,
-		seller_hour_units, buyer_hour_units, seller_gb_units, buyer_gb_units, platform_fee_bps, started_at, last_billed_at
-	) VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		l.NodeID, l.SellerID, l.BuyerID, l.LeaseToken, l.IsolationProfileID, l.ChannelType, l.SellerLevelCode,
-		l.SellerHourUnits, l.BuyerHourUnits, l.SellerGBUnits, l.BuyerGBUnits, l.PlatformFeeBps, l.StartedAt, l.LastBilledAt)
-	if err != nil {
-		_ = tx.Rollback()
-		return nil, err
-	}
-	id, _ := res.LastInsertId()
-	_, _ = tx.Exec(`UPDATE nodes SET active_lease_count = active_lease_count + 1 WHERE id = ?`, l.NodeID)
-	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return s.GetLease(id)
@@ -1561,9 +1626,16 @@ func (s *Store) StopLease(leaseID int64, status, reason string) error {
 	if status == "" {
 		status = "ended"
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	tx, err := s.db.Begin()
+	s.txMu.Lock()
+	defer s.txMu.Unlock()
+
+	s.mu.RLock()
+	db := s.db
+	s.mu.RUnlock()
+	if db == nil {
+		return errors.New("database is not open")
+	}
+	tx, err := db.Begin()
 	if err != nil {
 		return err
 	}

@@ -241,9 +241,13 @@ func (s *Service) EvaluateAllUserLevels() int {
 		hours := u.TotalOnlineSeconds / 3600
 		gb := u.ContributedTraffic / (1024 * 1024 * 1024)
 		target := levels[0]
-		for _, lv := range levels {
-			if hours >= int64(lv.MinOnlineHours) && gb >= int64(lv.MinContributedGB) {
-				target = lv
+		if strings.EqualFold(u.Role, "admin") {
+			target = levels[len(levels)-1]
+		} else {
+			for _, lv := range levels {
+				if hours >= int64(lv.MinOnlineHours) && gb >= int64(lv.MinContributedGB) {
+					target = lv
+				}
 			}
 		}
 		score := int(hours*2 + gb*5)

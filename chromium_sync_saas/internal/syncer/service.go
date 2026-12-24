@@ -32,12 +32,12 @@ func NewService(st *store.Store, tm *tunnel.Manager) *Service {
 }
 
 func (s *Service) RescheduleAll() {
+	policies, err := s.store.ListSyncPolicies(0)
 	s.mu.Lock()
 	for id, c := range s.cancels {
 		c()
 		delete(s.cancels, id)
 	}
-	policies, err := s.store.ListSyncPolicies(0)
 	if err != nil {
 		s.mu.Unlock()
 		return

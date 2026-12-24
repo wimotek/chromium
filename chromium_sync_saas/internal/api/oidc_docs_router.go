@@ -821,11 +821,9 @@ func (s *Server) tenantCandidates(u *store.User, scopeFilter, groupFilter string
 	nodeMap := make(map[int64]*store.Node)
 	leaseMap := make(map[int64]*store.NodeLease)
 
-	if scopeFilter == "" {
-		scopeFilter = "all"
-	}
+	scopeFilter = normalizeNodeScope(scopeFilter)
 
-	if scopeFilter == "all" || scopeFilter == "own" {
+	if scopeFilter == "all" || scopeFilter == "owned" {
 		own, _ := s.store.ListNodes(u.ID)
 		for i := range own {
 			n := own[i]
