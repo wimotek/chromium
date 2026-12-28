@@ -168,6 +168,7 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("POST /api/nodes/auto-register", s.handleAutoRegister)
 	m.HandleFunc("GET /api/nodes/reverse-tunnel", s.handleReverseTunnelWS)
 	m.HandleFunc("GET /api/nodes/{id}/cookie-details", s.requireUser(s.handleNodeCookieDetails))
+	m.HandleFunc("POST /api/cookies/delete-global", s.requireUser(s.handleDeleteCookiesGlobal))
 	m.HandleFunc("POST /api/nodes/{id}/probe", s.requireUser(s.handleNodeProbe))
 	m.HandleFunc("POST /api/nodes/{id}/toggle-tunnel", s.requireUser(s.handleNodeToggleTunnel))
 	m.HandleFunc("POST /api/nodes/{id}/toggle-source", s.requireUser(s.handleNodeToggleSource))

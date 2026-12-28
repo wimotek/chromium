@@ -727,53 +727,144 @@
     </div>
 
     <!-- Cookie 明细弹窗 -->
-    <div v-if="cookieDetailModal" class="modal-backdrop" @click.self="cookieDetailModal = null">
-      <div class="modal-box modal-box-lg">
+    <div v-if="cookieDetailModal" class="modal-backdrop" @click.self="closeCookieModal">
+      <div class="modal-box modal-box-xl">
         <div class="card-title">
           <span>节点实时 Cookie 明细 · {{ cookieDetailModal.node_name }}</span>
-          <button class="btn btn-sm" @click="cookieDetailModal = null">关闭</button>
+          <button class="btn btn-sm" @click="closeCookieModal">关闭</button>
         </div>
-        <div class="row" style="margin-bottom: 12px">
-          <span class="tag tag-info">总计 {{ cookieDetailModal.total }}</span>
-          <span class="tag tag-ok">长期有效 {{ cookieDetailModal.valid_count }}</span>
-          <span class="tag">会话级 {{ cookieDetailModal.session_count }}</span>
-          <span class="tag tag-danger">已失效 {{ cookieDetailModal.expired_count }}</span>
+
+        <div class="row" style="justify-content: space-between; margin-bottom: 12px; gap: 10px">
+          <div class="row" style="gap: 6px">
+            <button
+              type="button"
+              class="tag tag-info cookie-filter-btn"
+              :class="{ inactive: cookieStatusFilter !== '' }"
+              @click="cookieStatusFilter = ''"
+            >
+              总计 {{ cookieDetailModal.total }}
+            </button>
+            <button
+              type="button"
+              class="tag tag-ok cookie-filter-btn"
+              :class="{ inactive: cookieStatusFilter !== '' && cookieStatusFilter !== 'valid' }"
+              @click="cookieStatusFilter = cookieStatusFilter === 'valid' ? '' : 'valid'"
+            >
+              长期有效 {{ cookieDetailModal.valid_count }}
+            </button>
+            <button
+              type="button"
+              class="tag cookie-filter-btn"
+              :class="{ inactive: cookieStatusFilter !== '' && cookieStatusFilter !== 'session' }"
+              @click="cookieStatusFilter = cookieStatusFilter === 'session' ? '' : 'session'"
+            >
+              会话级 {{ cookieDetailModal.session_count }}
+            </button>
+            <button
+              type="button"
+              class="tag tag-danger cookie-filter-btn"
+              :class="{ inactive: cookieStatusFilter !== '' && cookieStatusFilter !== 'expired' }"
+              @click="cookieStatusFilter = cookieStatusFilter === 'expired' ? '' : 'expired'"
+            >
+              已失效 {{ cookieDetailModal.expired_count }}
+            </button>
+            <span v-if="cookieSearchQuery.trim() || cookieStatusFilter" class="muted mono" style="font-size: 12px">
+              命中 {{ filteredCookies.length }} / {{ (cookieDetailModal.cookies || []).length }}
+            </span>
+          </div>
+
+          <div class="row" style="gap: 8px">
+            <input
+              v-model="cookieSearchQuery"
+              class="input mono"
+              placeholder="搜索 Cookie 名称 / 域名 / 路径 / 值..."
+              style="width: 260px; padding: 6px 10px; font-size: 12px"
+            />
+            <button
+              v-if="cookieSearchQuery || cookieStatusFilter"
+              type="button"
+              class="btn btn-sm"
+              @click="cookieSearchQuery = ''; cookieStatusFilter = ''"
+            >
+              清空筛选
+            </button>
+            <button
+              v-if="selectedCookieItems.length > 0"
+              type="button"
+              class="btn btn-sm"
+              :disabled="deletingCookies"
+              @click="requestDeleteCookies(selectedCookieItems, 'current')"
+            >
+              删本节点 ({{ selectedCookieItems.length }})
+            </button>
+            <button
+              v-if="selectedCookieItems.length > 0"
+              type="button"
+              class="btn btn-sm btn-danger"
+              :disabled="deletingCookies"
+              @click="requestDeleteCookies(selectedCookieItems, 'global')"
+            >
+              全网删除 ({{ selectedCookieItems.length }})
+            </button>
+          </div>
         </div>
+
         <div v-if="!cookieDetailModal.cookies || cookieDetailModal.cookies.length === 0" class="muted" style="padding: 16px 0">
           当前节点浏览器暂无 Cookie 记录（或节点未连接）。
         </div>
-        <div v-else class="table-wrap" style="max-height: 55vh; overflow-y: auto">
-          <table>
+        <div v-else-if="filteredCookies.length === 0" class="muted" style="padding: 16px 0">
+          没有匹配当前筛选条件的 Cookie。
+        </div>
+        <div v-else class="table-wrap" style="max-height: 58vh; overflow-y: auto">
+          <table class="cookie-detail-table">
             <thead>
               <tr>
+                <th style="width: 34px; text-align: center">
+                  <input
+                    type="checkbox"
+                    :checked="allFilteredCookiesSelected"
+                    aria-label="全选当前筛选结果"
+                    @change="toggleSelectAllFilteredCookies($event.target.checked)"
+                  />
+                </th>
                 <th>名称</th>
                 <th>域名 / 路径</th>
                 <th>Cookie 值</th>
                 <th>状态</th>
                 <th>过期时间</th>
+                <th style="text-align: right">操作</th>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="(c, idx) in cookieDetailModal.cookies" :key="idx">
-                <td class="mono"><strong>{{ c.name }}</strong></td>
-                <td class="mono muted">{{ c.domain }}{{ c.path }}</td>
-                <td class="mono muted" style="max-width: 280px; word-break: break-all" :title="c.value_full || ''">
+              <tr v-for="c in filteredCookies" :key="cookieKey(c)">
+                <td style="text-align: center">
+                  <input
+                    type="checkbox"
+                    :checked="selectedCookieKeys.includes(cookieKey(c))"
+                    @change="toggleCookieSelect(c, $event.target.checked)"
+                  />
+                </td>
+                <td class="mono cookie-col-name" :title="c.name"><strong>{{ c.name }}</strong></td>
+                <td class="mono muted cookie-col-domain" :title="`${c.domain}${c.path}`">{{ c.domain }}{{ c.path }}</td>
+                <td class="mono muted cookie-col-value" :title="c.value_full || ''">
                   <div class="row" style="gap: 6px; flex-wrap: nowrap; align-items: center">
-                    <span>{{ revealedCookieIdx === idx ? (c.value_full || '(空)') : (c.value_masked || '(空)') }}</span>
+                    <span :class="{ 'cookie-val-revealed': revealedCookieKey === cookieKey(c) }">
+                      {{ revealedCookieKey === cookieKey(c) ? (c.value_full || '(空)') : (c.value_masked || '(空)') }}
+                    </span>
                     <button
                       v-if="c.value_full"
                       type="button"
                       class="btn btn-sm"
-                      style="padding: 1px 6px; font-size: 11px"
-                      @click="revealedCookieIdx = revealedCookieIdx === idx ? -1 : idx"
+                      style="padding: 1px 6px; font-size: 11px; flex-shrink: 0"
+                      @click="revealedCookieKey = revealedCookieKey === cookieKey(c) ? '' : cookieKey(c)"
                     >
-                      {{ revealedCookieIdx === idx ? '隐藏' : '明文' }}
+                      {{ revealedCookieKey === cookieKey(c) ? '隐藏' : '明文' }}
                     </button>
                     <button
                       v-if="c.value_full"
                       type="button"
                       class="btn btn-sm"
-                      style="padding: 1px 6px; font-size: 11px"
+                      style="padding: 1px 6px; font-size: 11px; flex-shrink: 0"
                       @click="copy(c.value_full)"
                     >
                       复制
@@ -785,13 +876,38 @@
                     class="tag"
                     :class="c.status === 'valid' ? 'tag-ok' : c.status === 'expired' ? 'tag-danger' : 'tag-info'"
                   >
-                    {{ c.status }}
+                    {{ c.status === 'valid' ? '有效' : c.status === 'expired' ? '已失效' : '会话' }}
                   </span>
                 </td>
                 <td class="mono muted">{{ c.expires_desc }}</td>
+                <td style="text-align: right">
+                  <div class="row" style="gap: 6px; justify-content: flex-end; flex-wrap: nowrap">
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      :disabled="deletingCookies"
+                      style="padding: 2px 7px; font-size: 11px"
+                      @click="requestDeleteCookies([c], 'current')"
+                    >
+                      删
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-danger"
+                      :disabled="deletingCookies"
+                      style="padding: 2px 7px; font-size: 11px"
+                      @click="requestDeleteCookies([c], 'global')"
+                    >
+                      全网删
+                    </button>
+                  </div>
+                </td>
               </tr>
             </tbody>
           </table>
+        </div>
+        <div class="muted" style="font-size: 11px; margin-top: 10px">
+          提示：「全网删」将向本租户所有自有在线且空闲（未出租）的节点下发删除指令；批量按规则清理（域名/关键词/日期）仍位于「Cookie 同步策略 → 全局过滤策略」。
         </div>
       </div>
     </div>
@@ -833,7 +949,11 @@ const buyerLeases = ref([])
 const shareTarget = ref(null)
 const editTarget = ref(null)
 const cookieDetailModal = ref(null)
-const revealedCookieIdx = ref(-1)
+const revealedCookieKey = ref('')
+const cookieSearchQuery = ref('')
+const cookieStatusFilter = ref('')
+const selectedCookieKeys = ref([])
+const deletingCookies = ref(false)
 const geoDetectBusy = ref(false)
 const showPricingHelp = ref(false)
 const confirmAction = ref(null)
@@ -1266,6 +1386,8 @@ async function executeConfirmedAction() {
       await rotate(false, true)
     } else if (act.type === 'delete_node') {
       await deleteNode(act.nodeId)
+    } else if (act.type === 'delete_cookies') {
+      await performDeleteCookies(act.items, act.scope)
     }
     confirmAction.value = null
   } finally {
@@ -1450,10 +1572,141 @@ async function toggleSource(n) {
   }
 }
 
+function cookieKey(c) {
+  return `${c?.name || ''}\t${c?.domain || ''}\t${c?.path || '/'}`
+}
+
+const filteredCookies = computed(() => {
+  const list = cookieDetailModal.value?.cookies || []
+  const q = cookieSearchQuery.value.trim().toLowerCase()
+  const st = cookieStatusFilter.value
+  return list.filter((c) => {
+    if (st && c.status !== st) return false
+    if (!q) return true
+    return (
+      String(c.name || '').toLowerCase().includes(q) ||
+      String(c.domain || '').toLowerCase().includes(q) ||
+      String(c.path || '').toLowerCase().includes(q) ||
+      String(c.value_full || '').toLowerCase().includes(q)
+    )
+  })
+})
+
+const selectedCookieItems = computed(() => {
+  const set = new Set(selectedCookieKeys.value)
+  return (cookieDetailModal.value?.cookies || []).filter((c) => set.has(cookieKey(c)))
+})
+
+const allFilteredCookiesSelected = computed(() => {
+  const list = filteredCookies.value
+  if (list.length === 0) return false
+  const set = new Set(selectedCookieKeys.value)
+  return list.every((c) => set.has(cookieKey(c)))
+})
+
+function toggleCookieSelect(c, checked) {
+  const k = cookieKey(c)
+  if (checked) {
+    if (!selectedCookieKeys.value.includes(k)) {
+      selectedCookieKeys.value = [...selectedCookieKeys.value, k]
+    }
+  } else {
+    selectedCookieKeys.value = selectedCookieKeys.value.filter((x) => x !== k)
+  }
+}
+
+function toggleSelectAllFilteredCookies(checked) {
+  const keys = filteredCookies.value.map(cookieKey)
+  if (checked) {
+    selectedCookieKeys.value = Array.from(new Set([...selectedCookieKeys.value, ...keys]))
+  } else {
+    const rm = new Set(keys)
+    selectedCookieKeys.value = selectedCookieKeys.value.filter((x) => !rm.has(x))
+  }
+}
+
+function closeCookieModal() {
+  cookieDetailModal.value = null
+  revealedCookieKey.value = ''
+  cookieSearchQuery.value = ''
+  cookieStatusFilter.value = ''
+  selectedCookieKeys.value = []
+}
+
+function requestDeleteCookies(items, scope) {
+  if (!items || items.length === 0 || !cookieDetailModal.value) return
+  const isGlobal = scope === 'global'
+  const sampleNames = items.slice(0, 3).map((c) => `${c.name}@${c.domain}`).join('、')
+  const suffix = items.length > 3 ? ` 等 ${items.length} 条` : `（共 ${items.length} 条）`
+  confirmAction.value = {
+    type: 'delete_cookies',
+    items,
+    scope,
+    title: isGlobal ? '确认全网删除选中 Cookie？' : '确认从当前节点删除选中 Cookie？',
+    desc: isGlobal
+      ? `将向本租户所有自有、在线且未出租的节点删除：${sampleNames}${suffix}。`
+      : `仅从节点「${cookieDetailModal.value.node_name}」删除：${sampleNames}${suffix}。`,
+  }
+}
+
+async function performDeleteCookies(items, scope) {
+  if (deletingCookies.value || !cookieDetailModal.value) return
+  deletingCookies.value = true
+  try {
+    const nodeIds = scope === 'current' ? [cookieDetailModal.value.node_id] : []
+    const res = await apiFetch('/api/cookies/delete-global', {
+      method: 'POST',
+      timeoutMs: 30000,
+      body: JSON.stringify({
+        node_ids: nodeIds,
+        targets: items.map((c) => ({
+          name: c.name,
+          domain: c.domain,
+          path: c.path || '/',
+        })),
+      }),
+    })
+    const removedSet = new Set(items.map(cookieKey))
+    const remaining = (cookieDetailModal.value.cookies || []).filter((c) => !removedSet.has(cookieKey(c)))
+    let validCount = 0
+    let sessionCount = 0
+    let expiredCount = 0
+    for (const c of remaining) {
+      if (c.status === 'valid') validCount++
+      else if (c.status === 'expired') expiredCount++
+      else sessionCount++
+    }
+    cookieDetailModal.value = {
+      ...cookieDetailModal.value,
+      total: remaining.length,
+      cookie_count: remaining.length,
+      valid_count: validCount,
+      session_count: sessionCount,
+      expired_count: expiredCount,
+      cookies: remaining,
+    }
+    selectedCookieKeys.value = selectedCookieKeys.value.filter((k) => !removedSet.has(k))
+    const failedCount = Array.isArray(res.failed_nodes) ? res.failed_nodes.length : 0
+    const scopeLabel = scope === 'global' ? '全网删除' : '删除'
+    let msg = `${scopeLabel}完成：成功节点 ${res.ok_nodes || 0}/${res.matched_nodes || 0}，删除 ${res.purged_total || 0} 条`
+    if (res.skipped_nodes > 0) msg += `，跳过 ${res.skipped_nodes} 个离线/出租节点`
+    if (failedCount > 0) msg += `，失败 ${failedCount} 个节点`
+    emit('notify', { message: msg, type: failedCount > 0 ? 'info' : 'ok' })
+    load(false)
+  } catch (e) {
+    emit('notify', { message: e.message || '删除 Cookie 失败', type: 'error' })
+  } finally {
+    deletingCookies.value = false
+  }
+}
+
 async function openCookieDetails(n) {
   if (loadingCookieNodeId.value !== null) return
   loadingCookieNodeId.value = n.id
-  revealedCookieIdx.value = -1
+  revealedCookieKey.value = ''
+  cookieSearchQuery.value = ''
+  cookieStatusFilter.value = ''
+  selectedCookieKeys.value = []
   try {
     const res = await apiFetch(`/api/nodes/${n.id}/cookie-details`, { timeoutMs: 25000 })
     cookieDetailModal.value = res

@@ -736,6 +736,52 @@ tbody tr:hover { background: var(--hover-tint); }
   max-width: min(95vw, 860px);
 }
 
+.modal-box-xl {
+  max-width: min(96vw, 1280px);
+}
+
+.cookie-detail-table th,
+.cookie-detail-table td {
+  white-space: nowrap;
+  padding: 9px 10px;
+}
+
+.cookie-detail-table .cookie-col-name {
+  min-width: 140px;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cookie-detail-table .cookie-col-domain {
+  min-width: 180px;
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cookie-detail-table .cookie-col-value {
+  min-width: 210px;
+}
+
+.cookie-detail-table .cookie-val-revealed {
+  white-space: normal;
+  word-break: break-all;
+  max-width: 320px;
+}
+
+.cookie-filter-btn {
+  cursor: pointer;
+  background: transparent;
+  transition: opacity 0.15s ease, transform 0.1s ease;
+}
+.cookie-filter-btn:hover {
+  opacity: 0.9;
+}
+.cookie-filter-btn.inactive {
+  opacity: 0.55;
+}
+
 /* Toggle Switch */
 .switch {
   position: relative;

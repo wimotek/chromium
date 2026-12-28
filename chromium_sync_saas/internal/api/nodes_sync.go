@@ -733,6 +733,141 @@ func (s *Server) handleNodeCookieDetails(w http.ResponseWriter, r *http.Request)
 	})
 }
 
+func (s *Server) handleDeleteCookiesGlobal(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	var body struct {
+		Targets []struct {
+			Name   string `json:"name"`
+			Domain string `json:"domain"`
+			Path   string `json:"path"`
+		} `json:"targets"`
+		NodeIDs []int64 `json:"node_ids"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "请求参数无效")
+		return
+	}
+	targets := make([]map[string]any, 0, len(body.Targets))
+	for _, t := range body.Targets {
+		name := strings.TrimSpace(t.Name)
+		dom := strings.TrimSpace(t.Domain)
+		path := strings.TrimSpace(t.Path)
+		if path == "" {
+			path = "/"
+		}
+		if name == "" || dom == "" {
+			continue
+		}
+		targets = append(targets, map[string]any{
+			"name":   name,
+			"domain": dom,
+			"path":   path,
+		})
+	}
+	if len(targets) == 0 {
+		writeError(w, http.StatusBadRequest, "请至少选择一条有效的 Cookie")
+		return
+	}
+
+	nodes, err := s.store.ListNodes(u.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取节点列表失败："+err.Error())
+		return
+	}
+
+	filterSet := make(map[int64]struct{}, len(body.NodeIDs))
+	for _, id := range body.NodeIDs {
+		if id > 0 {
+			filterSet[id] = struct{}{}
+		}
+	}
+
+	var (
+		matchedNodes int
+		okNodes      int
+		skippedNodes int
+		purgedTotal  int
+		failedNodes  = make([]map[string]any, 0)
+	)
+	for _, n := range nodes {
+		if len(filterSet) > 0 {
+			if _, ok := filterSet[n.ID]; !ok {
+				continue
+			}
+		}
+		matchedNodes++
+		if n.Enabled != 1 || n.ActiveLeaseCount > 0 || !s.tunnel.IsConnected(n.ID) {
+			skippedNodes++
+			continue
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		res, sendErr := s.tunnel.SendCommand(ctx, n.ID, "purge_cookies", map[string]any{
+			"payload": map[string]any{
+				"exclude_domains": []string{},
+				"cleanup_rules": map[string]any{
+					"enabled":      false,
+					"expired":      false,
+					"session_only": false,
+				},
+				"targets": targets,
+			},
+			"rules": map[string]any{
+				"enabled":      false,
+				"expired":      false,
+				"session_only": false,
+			},
+		}, 20*time.Second)
+		cancel()
+		if sendErr != nil {
+			failedNodes = append(failedNodes, map[string]any{
+				"node_id":   n.ID,
+				"node_name": n.Name,
+				"error":     sendErr.Error(),
+			})
+			continue
+		}
+		if st, _ := res["status"].(string); st == "error" {
+			msg, _ := res["message"].(string)
+			if msg == "" {
+				msg = "节点返回错误"
+			}
+			failedNodes = append(failedNodes, map[string]any{
+				"node_id":   n.ID,
+				"node_name": n.Name,
+				"error":     msg,
+			})
+			continue
+		}
+		deleted := 0
+		if cnt, ok := res["purged_count"].(float64); ok {
+			deleted = int(cnt)
+		} else if cnt, ok := res["deleted"].(float64); ok {
+			deleted = int(cnt)
+		}
+		purgedTotal += deleted
+		okNodes++
+	}
+
+	s.store.RecordAudit(u.ID, u.Username, "cookie.delete_global", "cookie", strconv.Itoa(len(targets)), hubnet.GetClientIP(r), "ok", map[string]any{
+		"target_count":  len(targets),
+		"scoped_nodes":  len(filterSet),
+		"matched_nodes": matchedNodes,
+		"ok_nodes":      okNodes,
+		"skipped_nodes": skippedNodes,
+		"failed_count":  len(failedNodes),
+		"purged_total":  purgedTotal,
+	})
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"target_count":  len(targets),
+		"matched_nodes": matchedNodes,
+		"ok_nodes":      okNodes,
+		"skipped_nodes": skippedNodes,
+		"purged_total":  purgedTotal,
+		"failed_nodes":  failedNodes,
+	})
+}
+
 func (s *Server) handleNodeProbe(w http.ResponseWriter, r *http.Request) {
 	_, node, ok := s.requireOwnedNode(w, r)
 	if !ok {
