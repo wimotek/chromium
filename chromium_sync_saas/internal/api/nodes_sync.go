@@ -40,7 +40,11 @@ func calcQualityGrade(latencyMs, speedKbps int) string {
 
 func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
-	nodes, _ := s.store.ListNodes(u.ID)
+	nodes, err := s.store.ListNodes(u.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "获取节点列表失败："+err.Error())
+		return
+	}
 	for i := range nodes {
 		nodes[i].TunnelActive = s.tunnel.IsConnected(nodes[i].ID)
 		if nodes[i].TunnelActive {
@@ -53,6 +57,8 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 					nodes[i].AvgSpeedKbps = spd
 				}
 			}
+		} else if nodes[i].ConnType == "reverse" || nodes[i].ConnType == "edge_agent" || nodes[i].ConnType == "public_wss" {
+			nodes[i].Status = "offline"
 		}
 		nodes[i].QualityGrade = calcQualityGrade(nodes[i].AvgLatencyMs, nodes[i].AvgSpeedKbps)
 	}
@@ -562,6 +568,138 @@ func (s *Server) handleReverseTunnelWS(w http.ResponseWriter, r *http.Request) {
 	<-sess.Done()
 }
 
+func cookieStr(c chromiumsync.Cookie, key string) string {
+	v, ok := c[key]
+	if !ok || v == nil {
+		return ""
+	}
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return fmt.Sprintf("%v", v)
+}
+
+func cookieBool(c chromiumsync.Cookie, key string) bool {
+	v, ok := c[key]
+	if !ok || v == nil {
+		return false
+	}
+	b, _ := v.(bool)
+	return b
+}
+
+func cookieFloat(c chromiumsync.Cookie, key string) (float64, bool) {
+	v, ok := c[key]
+	if !ok || v == nil {
+		return 0, false
+	}
+	switch t := v.(type) {
+	case float64:
+		return t, true
+	case float32:
+		return float64(t), true
+	case int:
+		return float64(t), true
+	case int64:
+		return float64(t), true
+	case json.Number:
+		f, err := t.Float64()
+		return f, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func maskCookieValue(val string) string {
+	if val == "" {
+		return "(空)"
+	}
+	r := []rune(val)
+	n := len(r)
+	if n <= 4 {
+		return "****"
+	}
+	if n <= 10 {
+		return string(r[:2]) + "***" + string(r[n-1:])
+	}
+	return string(r[:4]) + "****" + string(r[n-4:])
+}
+
+type cookieDetailItem struct {
+	Name        string  `json:"name"`
+	Domain      string  `json:"domain"`
+	Path        string  `json:"path"`
+	ValueMasked string  `json:"value_masked"`
+	ValueFull   string  `json:"value_full"`
+	Secure      bool    `json:"secure"`
+	HTTPOnly    bool    `json:"httpOnly"`
+	SameSite    string  `json:"sameSite"`
+	Session     bool    `json:"session"`
+	Expires     float64 `json:"expires"`
+	ExpiresDesc string  `json:"expires_desc"`
+	Status      string  `json:"status"`
+}
+
+func buildCookieDetails(cookies []chromiumsync.Cookie) ([]cookieDetailItem, int, int, int) {
+	now := time.Now()
+	nowSec := float64(now.Unix())
+	details := make([]cookieDetailItem, 0, len(cookies))
+	var validCount, sessionCount, expiredCount int
+
+	for _, c := range cookies {
+		path := cookieStr(c, "path")
+		if path == "" {
+			path = "/"
+		}
+		val := cookieStr(c, "value")
+		exp, hasExp := cookieFloat(c, "expires")
+		isSession := cookieBool(c, "session") || !hasExp || exp <= 0
+
+		status := "valid"
+		expiresDesc := ""
+		if isSession {
+			status = "session"
+			expiresDesc = "会话级（关闭浏览器失效）"
+			sessionCount++
+		} else {
+			expTime := time.Unix(int64(exp), 0)
+			if exp < nowSec {
+				status = "expired"
+				expiresDesc = expTime.Format("2006-01-02 15:04") + " (已过期)"
+				expiredCount++
+			} else {
+				daysLeft := int((exp - nowSec) / 86400)
+				if daysLeft > 0 {
+					expiresDesc = fmt.Sprintf("%s (剩余 %d 天)", expTime.Format("2006-01-02 15:04"), daysLeft)
+				} else {
+					hoursLeft := int((exp - nowSec) / 3600)
+					if hoursLeft < 1 {
+						hoursLeft = 1
+					}
+					expiresDesc = fmt.Sprintf("%s (剩余 %d 小时)", expTime.Format("2006-01-02 15:04"), hoursLeft)
+				}
+				validCount++
+			}
+		}
+
+		details = append(details, cookieDetailItem{
+			Name:        cookieStr(c, "name"),
+			Domain:      cookieStr(c, "domain"),
+			Path:        path,
+			ValueMasked: maskCookieValue(val),
+			ValueFull:   val,
+			Secure:      cookieBool(c, "secure"),
+			HTTPOnly:    cookieBool(c, "httpOnly"),
+			SameSite:    cookieStr(c, "sameSite"),
+			Session:     isSession,
+			Expires:     exp,
+			ExpiresDesc: expiresDesc,
+			Status:      status,
+		})
+	}
+	return details, validCount, sessionCount, expiredCount
+}
+
 func (s *Server) handleNodeCookieDetails(w http.ResponseWriter, r *http.Request) {
 	_, node, ok := s.requireOwnedNode(w, r)
 	if !ok {
@@ -579,12 +717,19 @@ func (s *Server) handleNodeCookieDetails(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	summary := chromiumsync.SummarizeCookiesByDomain(cookies)
+	details, validCount, sessionCount, expiredCount := buildCookieDetails(cookies)
 	cnt := len(cookies)
 	s.store.UpdateNodeStatus(node.ID, "online", &cnt, false)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"node_id":      node.ID,
-		"cookie_count": cnt,
-		"domains":      summary,
+		"node_id":       node.ID,
+		"node_name":     node.Name,
+		"total":         cnt,
+		"cookie_count":  cnt,
+		"valid_count":   validCount,
+		"session_count": sessionCount,
+		"expired_count": expiredCount,
+		"domains":       summary,
+		"cookies":       details,
 	})
 }
 
@@ -1027,14 +1172,24 @@ func (s *Server) handleTestNotifyEmail(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAuditLogs(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	var actorFilter int64
-	if u.Role != "admin" {
+	scope := "tenant"
+	if u.Role == "admin" {
+		scope = "global"
+	} else {
 		actorFilter = u.ID
 	}
 	action := strings.TrimSpace(r.URL.Query().Get("action"))
 	status := strings.TrimSpace(r.URL.Query().Get("status"))
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	logs, _ := s.store.QueryAuditLogs(actorFilter, action, status, limit)
-	writeJSON(w, http.StatusOK, map[string]any{"logs": logs})
+	logs, err := s.store.QueryAuditLogs(actorFilter, action, status, limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询审计流水失败："+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"scope": scope,
+		"logs":  logs,
+	})
 }
 
 func (s *Server) handleAuditExport(w http.ResponseWriter, r *http.Request) {
@@ -1043,8 +1198,23 @@ func (s *Server) handleAuditExport(w http.ResponseWriter, r *http.Request) {
 	if u.Role != "admin" {
 		actorFilter = u.ID
 	}
-	logs, _ := s.store.QueryAuditLogs(actorFilter, "", "", 1000)
+	action := strings.TrimSpace(r.URL.Query().Get("action"))
+	status := strings.TrimSpace(r.URL.Query().Get("status"))
+	logs, err := s.store.QueryAuditLogs(actorFilter, action, status, 1000)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "导出审计流水失败："+err.Error())
+		return
+	}
 	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+	if format == "jsonl" || format == "ndjson" {
+		w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="saas-audit-logs.jsonl"`)
+		enc := json.NewEncoder(w)
+		for _, l := range logs {
+			_ = enc.Encode(l)
+		}
+		return
+	}
 	if format == "json" {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Content-Disposition", `attachment; filename="audit_logs.json"`)

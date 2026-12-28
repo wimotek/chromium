@@ -332,6 +332,35 @@ func (s *Store) migrate() error {
 			return fmt.Errorf("saas migrate failed: %w", err)
 		}
 	}
+
+	indexes := []struct {
+		name string
+		body string
+	}{
+		{"idx_nodes_owner_id", "ON nodes (owner_id)"},
+		{"idx_nodes_owner_uuid", "ON nodes (owner_id, node_uuid)"},
+		{"idx_nodes_market", "ON nodes (enabled, share_enabled, api_enabled)"},
+		{"idx_node_leases_buyer_status", "ON node_leases (buyer_id, status)"},
+		{"idx_node_leases_seller_status", "ON node_leases (seller_id, status)"},
+		{"idx_node_leases_node_status", "ON node_leases (node_id, status)"},
+		{"idx_audit_logs_actor_id", "ON audit_logs (actor_id, id)"},
+		{"idx_billing_ledger_user_id", "ON billing_ledger (user_id, id)"},
+	}
+	for _, idx := range indexes {
+		var idxSQL string
+		if isMySQL {
+			idxSQL = fmt.Sprintf("CREATE INDEX %s %s", idx.name, idx.body)
+		} else {
+			idxSQL = fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s %s", idx.name, idx.body)
+		}
+		if _, err := db.Exec(idxSQL); err != nil {
+			low := strings.ToLower(err.Error())
+			if isMySQL && (strings.Contains(low, "duplicate key name") || strings.Contains(low, "1061")) {
+				continue
+			}
+			return fmt.Errorf("saas index migrate (%s) failed: %w", idx.name, err)
+		}
+	}
 	return nil
 }
 
@@ -1249,6 +1278,33 @@ func (s *Store) GetNode(id int64) (*Node, error) {
 		return nil, nil
 	}
 	return n, err
+}
+
+func (s *Store) GetNodesByIDs(ids []int64) ([]Node, error) {
+	if len(ids) == 0 {
+		return []Node{}, nil
+	}
+	placeholders := make([]string, len(ids))
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		placeholders[i] = "?"
+		args[i] = id
+	}
+	s.mu.RLock()
+	db := s.db
+	s.mu.RUnlock()
+	rows, err := db.Query(`SELECT `+saasNodeCols+` FROM nodes WHERE id IN (`+strings.Join(placeholders, ",")+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Node, 0, len(ids))
+	for rows.Next() {
+		if n, err := scanSaaSNode(rows); err == nil {
+			out = append(out, *n)
+		}
+	}
+	return out, nil
 }
 
 func (s *Store) GetNodeByOwnerAndUUID(ownerID int64, uuid string) (*Node, error) {

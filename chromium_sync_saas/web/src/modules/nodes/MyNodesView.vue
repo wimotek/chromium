@@ -77,7 +77,11 @@
           </button>
         </div>
 
-        <div v-if="nodes.length === 0 && !loadError" class="muted" style="padding: 14px 0">
+        <div v-if="refreshing && !initialLoaded && nodes.length === 0" class="muted" style="padding: 14px 0">
+          正在加载节点列表...
+        </div>
+
+        <div v-else-if="nodes.length === 0 && !loadError" class="muted" style="padding: 14px 0">
           暂无已接入的自有节点。请按上方「第 1 步」在节点客户端配置您的 <span class="mono">JOIN_TOKEN</span> 上线，节点上线后点击「上架到市场」即可对外出租。
         </div>
 
@@ -744,7 +748,7 @@
               <tr>
                 <th>名称</th>
                 <th>域名 / 路径</th>
-                <th>掩码值</th>
+                <th>Cookie 值</th>
                 <th>状态</th>
                 <th>过期时间</th>
               </tr>
@@ -753,7 +757,29 @@
               <tr v-for="(c, idx) in cookieDetailModal.cookies" :key="idx">
                 <td class="mono"><strong>{{ c.name }}</strong></td>
                 <td class="mono muted">{{ c.domain }}{{ c.path }}</td>
-                <td class="mono muted">{{ c.value_masked }}</td>
+                <td class="mono muted" style="max-width: 280px; word-break: break-all" :title="c.value_full || ''">
+                  <div class="row" style="gap: 6px; flex-wrap: nowrap; align-items: center">
+                    <span>{{ revealedCookieIdx === idx ? (c.value_full || '(空)') : (c.value_masked || '(空)') }}</span>
+                    <button
+                      v-if="c.value_full"
+                      type="button"
+                      class="btn btn-sm"
+                      style="padding: 1px 6px; font-size: 11px"
+                      @click="revealedCookieIdx = revealedCookieIdx === idx ? -1 : idx"
+                    >
+                      {{ revealedCookieIdx === idx ? '隐藏' : '明文' }}
+                    </button>
+                    <button
+                      v-if="c.value_full"
+                      type="button"
+                      class="btn btn-sm"
+                      style="padding: 1px 6px; font-size: 11px"
+                      @click="copy(c.value_full)"
+                    >
+                      复制
+                    </button>
+                  </div>
+                </td>
                 <td>
                   <span
                     class="tag"
@@ -807,10 +833,12 @@ const buyerLeases = ref([])
 const shareTarget = ref(null)
 const editTarget = ref(null)
 const cookieDetailModal = ref(null)
+const revealedCookieIdx = ref(-1)
 const geoDetectBusy = ref(false)
 const showPricingHelp = ref(false)
 const confirmAction = ref(null)
 const refreshing = ref(false)
+const initialLoaded = ref(false)
 const loadError = ref('')
 const savingShare = ref(false)
 const savingEdit = ref(false)
@@ -1167,11 +1195,26 @@ const activeShareFeeBps = computed(() => {
 const previewBuyerHr = computed(() => (Number(lockedSellerHourYuan.value || 0) * (1 + activeShareFeeBps.value / 10000)).toFixed(2))
 const previewBuyerGb = computed(() => (Number(lockedSellerGbYuan.value || 0) * (1 + activeShareFeeBps.value / 10000)).toFixed(2))
 
+async function fetchNodesWithRetry() {
+  try {
+    return await apiFetch('/api/nodes', { timeoutMs: 20000 })
+  } catch (err) {
+    const status = Number(err?.status || 0)
+    const transient = err?.isTimeout || status === 0 || status === 502 || status === 503 || status === 504 || status === 524
+    if (!transient) throw err
+    await new Promise((r) => setTimeout(r, 600))
+    return await apiFetch('/api/nodes', { timeoutMs: 20000 })
+  }
+}
+
 async function load(showFeedback = false) {
   if (refreshing.value) return
   refreshing.value = true
   try {
-    const [nodesResult, leasesResult] = await Promise.allSettled([apiFetch('/api/nodes'), apiFetch('/api/leases')])
+    const [nodesResult, leasesResult] = await Promise.allSettled([
+      fetchNodesWithRetry(),
+      apiFetch('/api/leases', { timeoutMs: 20000 }),
+    ])
     if (nodesResult.status === 'fulfilled') {
       loadError.value = ''
       const nodesRes = nodesResult.value
@@ -1201,6 +1244,7 @@ async function load(showFeedback = false) {
     loadError.value = e.message || '节点列表加载失败'
     emit('notify', { message: loadError.value, type: 'error' })
   } finally {
+    initialLoaded.value = true
     refreshing.value = false
   }
 }
@@ -1409,8 +1453,9 @@ async function toggleSource(n) {
 async function openCookieDetails(n) {
   if (loadingCookieNodeId.value !== null) return
   loadingCookieNodeId.value = n.id
+  revealedCookieIdx.value = -1
   try {
-    const res = await apiFetch(`/api/nodes/${n.id}/cookie-details`)
+    const res = await apiFetch(`/api/nodes/${n.id}/cookie-details`, { timeoutMs: 25000 })
     cookieDetailModal.value = res
   } catch (e) {
     emit('notify', { message: e.message, type: 'error' })

@@ -29,9 +29,10 @@ type Session struct {
 	LastSeen      atomic.Int64
 	lastPingNs    atomic.Int64
 	latencyMs     atomic.Int64
-	lastMetricsNs atomic.Int64
-	speedKbps     atomic.Int64
-	intervalBytes atomic.Int64
+	lastMetricsNs  atomic.Int64
+	lastLatWriteNs atomic.Int64
+	speedKbps      atomic.Int64
+	intervalBytes  atomic.Int64
 
 	writeMu  sync.Mutex
 	pendMu   sync.Mutex
@@ -346,7 +347,7 @@ func (m *Manager) readLoop(sess *Session) {
 					rttMs = 1
 				}
 				smoothed := sess.RecordLatency(rttMs)
-				go m.store.UpdateNodeLatency(sess.NodeID, smoothed)
+				m.persistLatencyThrottled(sess, smoothed)
 			}
 		}
 		return sess.Conn.SetReadDeadline(now.Add(readWait))
@@ -395,13 +396,13 @@ func (m *Manager) readLoop(sess *Session) {
 			}
 			if latMs := numInt64(msg["latency_ms"]); latMs > 0 && latMs < 60000 {
 				smoothed := sess.RecordLatency(latMs)
-				go m.store.UpdateNodeLatency(sess.NodeID, smoothed)
+				m.persistLatencyThrottled(sess, smoothed)
 			}
 			_ = sess.WriteJSON(pong)
 		case "metrics_report":
 			if latMs := numInt64(msg["latency_ms"]); latMs > 0 && latMs < 60000 {
 				smoothed := sess.RecordLatency(latMs)
-				go m.store.UpdateNodeLatency(sess.NodeID, smoothed)
+				m.persistLatencyThrottled(sess, smoothed)
 			}
 			cdpRx := numInt64(msg["cdp_rx_delta"])
 			cdpTx := numInt64(msg["cdp_tx_delta"])
@@ -500,6 +501,20 @@ func (m *Manager) GetMetrics(nodeID int64) (int, int) {
 	return sess.LatencyMs(), sess.SpeedKbps()
 }
 
+func (m *Manager) persistLatencyThrottled(sess *Session, latMs int) {
+	if sess == nil || latMs <= 0 {
+		return
+	}
+	nowNs := time.Now().UnixNano()
+	lastNs := sess.lastLatWriteNs.Load()
+	if lastNs > 0 && nowNs-lastNs < int64(20*time.Second) {
+		return
+	}
+	if sess.lastLatWriteNs.CompareAndSwap(lastNs, nowNs) {
+		go m.store.UpdateNodeLatency(sess.NodeID, latMs)
+	}
+}
+
 func (m *Manager) SendCommand(ctx context.Context, nodeID int64, action string, payload map[string]any, timeout time.Duration) (map[string]any, error) {
 	sess := m.GetSession(nodeID)
 	if sess == nil {
@@ -508,7 +523,7 @@ func (m *Manager) SendCommand(ctx context.Context, nodeID int64, action string, 
 	res, err := sess.SendCommand(ctx, action, payload, timeout)
 	if err == nil {
 		if lat := sess.LatencyMs(); lat > 0 {
-			m.store.UpdateNodeLatency(nodeID, lat)
+			m.persistLatencyThrottled(sess, lat)
 		}
 	}
 	return res, err

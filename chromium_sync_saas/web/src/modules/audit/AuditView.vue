@@ -92,7 +92,10 @@ async function exportJsonl() {
   exporting.value = true
   try {
     const token = localStorage.getItem('saas_token') || ''
-    const res = await fetch('/api/audit/export', { headers: { Authorization: `Bearer ${token}` } })
+    const qs = new URLSearchParams({ format: 'jsonl' })
+    if (statusFilter.value) qs.set('status', statusFilter.value)
+    if (actionFilter.value.trim()) qs.set('action', actionFilter.value.trim())
+    const res = await fetch(`/api/audit/export?${qs.toString()}`, { headers: { Authorization: `Bearer ${token}` } })
     if (!res.ok) {
       let msg = `导出失败 (HTTP ${res.status})`
       try {

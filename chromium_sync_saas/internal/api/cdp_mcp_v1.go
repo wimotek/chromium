@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -426,14 +427,41 @@ func (s *Server) relaySaaSCDPWebSocket(w http.ResponseWriter, r *http.Request, n
 	if lease != nil {
 		leaseID = lease.ID
 	}
+	var pendingLeaseBytes atomic.Int64
+	flushLeaseBytes := func() {
+		if leaseID <= 0 {
+			return
+		}
+		if delta := pendingLeaseBytes.Swap(0); delta > 0 {
+			s.store.AddLeaseConsumedBytes(leaseID, delta)
+		}
+	}
+	stopFlush := make(chan struct{})
+	if leaseID > 0 {
+		go func() {
+			ticker := time.NewTicker(3 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopFlush:
+					return
+				case <-ticker.C:
+					flushLeaseBytes()
+				}
+			}
+		}()
+		defer func() {
+			close(stopFlush)
+			flushLeaseBytes()
+		}()
+	}
 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		for frame := range ch {
-			n := int64(len(frame))
 			if leaseID > 0 {
-				s.store.AddLeaseConsumedBytes(leaseID, n)
+				pendingLeaseBytes.Add(int64(len(frame)))
 			}
 			if err := clientConn.WriteMessage(websocket.TextMessage, []byte(frame)); err != nil {
 				return
@@ -448,7 +476,7 @@ func (s *Server) relaySaaSCDPWebSocket(w http.ResponseWriter, r *http.Request, n
 		}
 		if mt == websocket.TextMessage || mt == websocket.BinaryMessage {
 			if leaseID > 0 {
-				s.store.AddLeaseConsumedBytes(leaseID, int64(len(data)))
+				pendingLeaseBytes.Add(int64(len(data)))
 			}
 			if err := sess.WriteJSON(map[string]any{
 				"type":      "cdp_ws_frame",

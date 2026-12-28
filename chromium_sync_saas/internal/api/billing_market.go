@@ -415,8 +415,18 @@ func (s *Server) handleListMyLeases(w http.ResponseWriter, r *http.Request) {
 	leases, _ := s.store.ListLeases(u.ID, activeOnly)
 	nodeMap := make(map[int64]store.Node)
 	if len(leases) > 0 {
-		if allNodes, err := s.store.ListNodes(0); err == nil {
-			for _, n := range allNodes {
+		seen := make(map[int64]struct{}, len(leases))
+		nodeIDs := make([]int64, 0, len(leases))
+		for _, l := range leases {
+			if l.NodeID > 0 {
+				if _, ok := seen[l.NodeID]; !ok {
+					seen[l.NodeID] = struct{}{}
+					nodeIDs = append(nodeIDs, l.NodeID)
+				}
+			}
+		}
+		if matched, err := s.store.GetNodesByIDs(nodeIDs); err == nil {
+			for _, n := range matched {
 				nodeMap[n.ID] = n
 			}
 		}
