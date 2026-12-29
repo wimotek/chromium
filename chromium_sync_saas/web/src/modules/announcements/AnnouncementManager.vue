@@ -52,9 +52,14 @@
       </table>
     </div>
 
-    <div v-if="modalOpen" class="modal-backdrop" @click.self="modalOpen = false">
+    <div v-if="modalOpen" class="modal-backdrop">
       <div class="modal-box">
-        <h3 class="card-title">{{ editingId ? `编辑系统公告 #${editingId}` : '发布新系统公告' }}</h3>
+        <div class="card-title">
+          <span>{{ editingId ? `编辑系统公告 #${editingId}` : '发布新系统公告' }}</span>
+          <button type="button" class="btn icon-btn-sm" title="关闭 (ESC)" aria-label="关闭" @click="modalOpen = false">
+            <AppIcon name="x" :size="15" />
+          </button>
+        </div>
         <div class="field">
           <label>公告标题</label>
           <input class="input" v-model.trim="form.title" placeholder="例如：全网节点费率下调通知 / 节点维护公告" />
@@ -106,8 +111,9 @@
 </template>
 
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { apiFetch } from '../../api'
+import AppIcon from '../../components/AppIcon.vue'
 
 const emit = defineEmits(['notify'])
 const announcements = ref([])
@@ -191,5 +197,18 @@ async function removeItem(id) {
   }
 }
 
-onMounted(load)
+function handleModalKeydown(e) {
+  if (e.key === 'Escape' && modalOpen.value && !saving.value) {
+    modalOpen.value = false
+  }
+}
+
+onMounted(() => {
+  load()
+  window.addEventListener('keydown', handleModalKeydown)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', handleModalKeydown)
+})
 </script>

@@ -21,6 +21,8 @@ FROM debian:bookworm-slim AS assets-builder
 
 ARG KASMVNC_VER=1.3.3
 ARG TZ=Asia/Shanghai
+ARG TARGETARCH
+ARG BROWSER_ENGINE=auto
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -30,8 +32,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tzdata \
     && cp "/usr/share/zoneinfo/${TZ}" /etc/localtime \
     && echo "${TZ}" > /etc/timezone \
-    && ARCH="$(dpkg --print-architecture)" \
+    && mkdir -p /tmp/browser-deb \
+    && ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
     && wget -q "https://github.com/kasmtech/KasmVNC/releases/download/v${KASMVNC_VER}/kasmvncserver_bookworm_${KASMVNC_VER}_${ARCH}.deb" -O /tmp/kasmvnc.deb \
+    && if [ "${ARCH}" = "amd64" ] && [ "${BROWSER_ENGINE}" != "chromium" ]; then \
+        wget -q "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb" -O /tmp/browser-deb/google-chrome-stable.deb; \
+    fi \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/*
 
 # ==============================================================================
@@ -64,13 +70,19 @@ ENV DEBIAN_FRONTEND=noninteractive \
 COPY --from=assets-builder /etc/localtime /etc/localtime
 COPY --from=assets-builder /etc/timezone /etc/timezone
 COPY --from=assets-builder /tmp/kasmvnc.deb /tmp/kasmvnc.deb
+COPY --from=assets-builder /tmp/browser-deb /tmp/browser-deb
 
 RUN IME_PKGS=""; \
     if [ "${ENABLE_IME}" = "true" ] || [ "${ENABLE_IME}" = "1" ]; then \
         IME_PKGS="dbus-x11 fcitx5 fcitx5-pinyin fcitx5-frontend-gtk3"; \
     fi; \
+    if [ -s /tmp/browser-deb/google-chrome-stable.deb ]; then \
+        BROWSER_PKGS="/tmp/browser-deb/google-chrome-stable.deb"; \
+    else \
+        BROWSER_PKGS="chromium chromium-l10n"; \
+    fi; \
     apt-get update && apt-get install -y --no-install-recommends \
-    chromium \
+    $BROWSER_PKGS \
     openbox \
     tint2 \
     xterm \
@@ -93,7 +105,12 @@ RUN IME_PKGS=""; \
     libxinerama1 \
     ssl-cert \
     /tmp/kasmvnc.deb \
-    && rm -f /tmp/kasmvnc.deb \
+    && if [ -x /usr/bin/google-chrome-stable ] && [ ! -e /usr/local/bin/chromium ]; then \
+        ln -s /usr/bin/google-chrome-stable /usr/local/bin/chromium; \
+    fi \
+    && rm -rf /tmp/kasmvnc.deb /tmp/browser-deb \
+        /etc/apt/sources.list.d/google-chrome.list \
+        /etc/cron.daily/google-chrome \
     && echo "zh_CN.UTF-8 UTF-8" > /etc/locale.gen \
     && echo "en_US.UTF-8 UTF-8" >> /etc/locale.gen \
     && locale-gen \
@@ -119,7 +136,7 @@ COPY --chmod=755 common/desktop/bin/ /usr/local/bin/
 RUN groupadd -g "${PGID}" kasm-user \
     && useradd -m -u "${PUID}" -g "${PGID}" -s /bin/bash kasm-user \
     && usermod -aG ssl-cert kasm-user \
-    && mkdir -p /data /downloads /certs /etc/ssl/app /etc/chromium/policies/managed /tmp/crashpad /tmp/.X11-unix \
+    && mkdir -p /data /downloads /certs /etc/ssl/app /etc/chromium/policies/managed /etc/opt/chrome/policies/managed /tmp/crashpad /tmp/.X11-unix \
         /home/kasm-user/.vnc /home/kasm-user/.config/openbox /home/kasm-user/.config/tint2 /home/kasm-user/.config/fcitx5 \
         /home/kasm-user/.cache/openbox /home/kasm-user/.cache/fontconfig /etc/kasmvnc \
     && cp /etc/xdg/openbox/rc.xml /etc/xdg/openbox/menu.xml /home/kasm-user/.config/openbox/ \

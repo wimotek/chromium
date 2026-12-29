@@ -313,11 +313,13 @@
     </div>
 
     <!-- 收银台扫码 / 跳转付款弹窗 -->
-    <div v-if="cashierOrder" class="modal-backdrop" @click.self="closeCashierModal">
+    <div v-if="cashierOrder" class="modal-backdrop">
       <div class="modal-box">
         <div class="card-title">
           <span>{{ cashierOrder.channel === 'alipay' ? '支付宝收银台' : '微信支付收银台' }}</span>
-          <button class="btn btn-sm" @click="closeCashierModal">关闭</button>
+          <button type="button" class="btn icon-btn-sm" title="关闭 (ESC)" aria-label="关闭" @click="closeCashierModal">
+            <AppIcon name="x" :size="15" />
+          </button>
         </div>
 
         <div class="subcard" style="margin-bottom: 14px">
@@ -441,11 +443,13 @@
     </div>
 
     <!-- 套餐升级确认弹窗 -->
-    <div v-if="upgradeTargetPlan" class="modal-backdrop" @click.self="closeUpgradeConfirm">
+    <div v-if="upgradeTargetPlan" class="modal-backdrop">
       <div class="modal-box">
         <div class="card-title">
           <span>确认升级会员套餐</span>
-          <button class="btn btn-sm" @click="closeUpgradeConfirm">关闭</button>
+          <button type="button" class="btn icon-btn-sm" title="关闭 (ESC)" aria-label="关闭" @click="closeUpgradeConfirm">
+            <AppIcon name="x" :size="15" />
+          </button>
         </div>
 
         <div class="subcard" style="margin-bottom: 14px">
@@ -505,6 +509,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { apiFetch, fmtBytes } from '../../api'
+import AppIcon from '../../components/AppIcon.vue'
 import { renderQrSvg } from '../../utils/qrcode'
 
 const props = defineProps({
@@ -995,11 +1000,24 @@ watch(
   },
 )
 
+function handleModalKeydown(e) {
+  if (e.key !== 'Escape') return
+  if (upgradeTargetPlan.value) {
+    closeUpgradeConfirm()
+  } else if (cashierOrder.value) {
+    closeCashierModal()
+  }
+}
+
 onMounted(async () => {
+  window.addEventListener('keydown', handleModalKeydown)
   await loadAll()
   if (props.returnOrderNo) {
     handleReturnedOrder(props.returnOrderNo)
   }
 })
-onBeforeUnmount(stopOrderPolling)
+onBeforeUnmount(() => {
+  stopOrderPolling()
+  window.removeEventListener('keydown', handleModalKeydown)
+})
 </script>

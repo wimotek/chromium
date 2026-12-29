@@ -21,6 +21,8 @@ FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS assets-builder
 
 ARG TZ=Asia/Shanghai
 ARG NOVNC_VER=1.5.0
+ARG TARGETARCH
+ARG BROWSER_ENGINE=auto
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -33,6 +35,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tzdata \
     && cp "/usr/share/zoneinfo/${TZ}" /etc/localtime \
     && echo "${TZ}" > /etc/timezone \
+    && mkdir -p /tmp/browser-deb \
+    && ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
+    && if [ "${ARCH}" = "amd64" ] && [ "${BROWSER_ENGINE}" != "chromium" ]; then \
+        python3 -c "import urllib.request; urllib.request.urlretrieve('https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb', '/tmp/browser-deb/google-chrome-stable.deb')"; \
+    fi \
     && python3 -c "import os, shutil, tarfile, urllib.request; \
         url = 'https://github.com/novnc/noVNC/archive/refs/tags/v${NOVNC_VER}.tar.gz'; \
         urllib.request.urlretrieve(url, '/tmp/novnc.tar.gz'); \
@@ -74,9 +81,15 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 COPY --from=assets-builder /etc/localtime /etc/localtime
 COPY --from=assets-builder /etc/timezone /etc/timezone
+COPY --from=assets-builder /tmp/browser-deb /tmp/browser-deb
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    chromium \
+RUN if [ -s /tmp/browser-deb/google-chrome-stable.deb ]; then \
+        BROWSER_PKGS="/tmp/browser-deb/google-chrome-stable.deb"; \
+    else \
+        BROWSER_PKGS="chromium chromium-l10n"; \
+    fi; \
+    apt-get update && apt-get install -y --no-install-recommends \
+    $BROWSER_PKGS \
     tigervnc-standalone-server \
     tigervnc-common \
     tigervnc-tools \
@@ -93,11 +106,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     locales \
     fonts-wqy-zenhei \
     ca-certificates \
+    && if [ -x /usr/bin/google-chrome-stable ] && [ ! -e /usr/local/bin/chromium ]; then \
+        ln -s /usr/bin/google-chrome-stable /usr/local/bin/chromium; \
+    fi \
     && echo "zh_CN.UTF-8 UTF-8" > /etc/locale.gen \
     && echo "en_US.UTF-8 UTF-8" >> /etc/locale.gen \
     && locale-gen \
     && (fc-cache -f || true) \
-    && rm -rf /var/lib/apt/lists/* \
+    && rm -rf /tmp/browser-deb \
+        /etc/apt/sources.list.d/google-chrome.list \
+        /etc/cron.daily/google-chrome \
+        /var/lib/apt/lists/* \
         /var/cache/apt/* \
         /var/log/apt/* \
         /var/log/dpkg.log \
@@ -120,7 +139,7 @@ COPY --chmod=755 common/desktop/bin/ /usr/local/bin/
 
 RUN groupadd -g "${PGID}" appuser \
     && useradd -m -u "${PUID}" -g "${PGID}" -s /bin/bash appuser \
-    && mkdir -p /data /downloads /certs /etc/ssl/app /etc/chromium/policies/managed /tmp/crashpad /tmp/.X11-unix \
+    && mkdir -p /data /downloads /certs /etc/ssl/app /etc/chromium/policies/managed /etc/opt/chrome/policies/managed /tmp/crashpad /tmp/.X11-unix \
         /home/appuser/.vnc /home/appuser/.config/openbox /home/appuser/.config/tint2 \
         /home/appuser/.cache/openbox /home/appuser/.cache/fontconfig \
     && cp /etc/xdg/openbox/rc.xml /etc/xdg/openbox/menu.xml /home/appuser/.config/openbox/ \

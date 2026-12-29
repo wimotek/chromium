@@ -857,7 +857,40 @@ fn prepare_desktop_configs(home_dir: &Path, extra_user_dirs: &[String]) {
     }
 }
 
-fn configure_downloads_policy() {
+fn managed_policy_dirs() -> [&'static str; 2] {
+    [
+        "/etc/chromium/policies/managed",
+        "/etc/opt/chrome/policies/managed",
+    ]
+}
+
+fn write_managed_policy(filename: &str, policy_json: &str) {
+    for pd in managed_policy_dirs() {
+        let dir_path = Path::new(pd);
+        if fs::create_dir_all(dir_path).is_ok() {
+            let file_path = dir_path.join(filename);
+            if fs::write(&file_path, format!("{}\n", policy_json)).is_ok() {
+                set_mode(&file_path, 0o644);
+            }
+        }
+    }
+}
+
+fn configure_browser_policies() {
+    let translate_enabled = !matches!(
+        env::var("CHROME_TRANSLATE_ENABLED")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "false" | "no" | "off"
+    );
+    let translate_policy = serde_json::json!({
+        "TranslateEnabled": translate_enabled
+    })
+    .to_string();
+    write_managed_policy("translate.json", &translate_policy);
+
     let raw = env::var("DOWNLOADS_DIR").unwrap_or_else(|_| "/downloads".to_string());
     let dir = raw.trim().trim_end_matches('/');
     let effective = if dir.is_empty() { "/downloads" } else { dir };
@@ -890,21 +923,9 @@ fn configure_downloads_policy() {
     })
     .to_string();
 
-    let mut policy_dirs = vec!["/etc/chromium/policies/managed"];
-    if Path::new("/etc/opt/chrome").exists() {
-        policy_dirs.push("/etc/opt/chrome/policies/managed");
-    }
-    for pd in policy_dirs {
-        let dir_path = Path::new(pd);
-        if fs::create_dir_all(dir_path).is_ok() {
-            let file_path = dir_path.join("downloads.json");
-            if fs::write(&file_path, format!("{}\n", policy_json)).is_ok() {
-                set_mode(&file_path, 0o644);
-            }
-        }
-    }
+    write_managed_policy("downloads.json", &policy_json);
     println!(
-        "[Init] (Root阶段) 已配置 Chromium 默认下载目录策略: {}（未对下载目录执行递归 chown）",
+        "[Init] (Root阶段) 已配置浏览器默认下载目录策略: {}（未对下载目录执行递归 chown）",
         effective
     );
 }
@@ -1009,7 +1030,7 @@ pub fn run_node(spec: NodeSpec, driver: impl DisplayDriver + 'static) {
 
         driver.root_prepare(&spec);
         prepare_certificates(&spec.cert_layout, true);
-        configure_downloads_policy();
+        configure_browser_policies();
 
         #[cfg(unix)]
         if let Err(e) = drop_privileges_single_threaded(&spec) {
@@ -1123,6 +1144,46 @@ fn has_dri_render_node() -> bool {
                 .open(entry.path())
                 .is_ok()
     })
+}
+
+fn resolve_browser_binary() -> String {
+    if let Ok(custom) = env::var("CHROME_BIN") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() && command_exists(trimmed) {
+            return trimmed.to_string();
+        }
+    }
+    for candidate in [
+        "google-chrome-stable",
+        "google-chrome",
+        "chromium",
+        "chromium-browser",
+    ] {
+        if command_exists(candidate) {
+            return candidate.to_string();
+        }
+    }
+    "chromium".to_string()
+}
+
+fn resolve_browser_lang() -> Option<String> {
+    let raw = env::var("CHROME_LANG")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| env::var("LANG").ok().filter(|s| !s.trim().is_empty()))?;
+    let base = raw
+        .trim()
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .split('@')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if base.is_empty() || base.eq_ignore_ascii_case("C") || base.eq_ignore_ascii_case("POSIX") {
+        return None;
+    }
+    Some(base.replace('_', "-"))
 }
 
 fn resolve_chromium_gpu_flags(chrome_args: &[String]) -> Vec<&'static str> {
@@ -1325,6 +1386,17 @@ async fn async_supervisor_main(
         "0" | "false" | "no" | "off"
     );
 
+    let disable_extensions = matches!(
+        env::var("CHROME_DISABLE_EXTENSIONS")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes" | "on"
+    );
+    let browser_bin = resolve_browser_binary();
+    let browser_lang = resolve_browser_lang();
+
     let launch_targets: Vec<String> = if rt.extra_args.is_empty() {
         vec![rt.homepage.clone()]
     } else {
@@ -1332,8 +1404,8 @@ async fn async_supervisor_main(
     };
 
     println!(
-        "Starting Chromium under {} (non-root UID={}) with local-only CDP 127.0.0.1:9222...",
-        spec.edition_name, rt.uid
+        "Starting {} under {} (non-root UID={}) with local-only CDP 127.0.0.1:9222...",
+        browser_bin, spec.edition_name, rt.uid
     );
 
     let procs_for_sig = procs.clone();
@@ -1372,7 +1444,7 @@ async fn async_supervisor_main(
             }
 
             let started_at = Instant::now();
-            let mut cmd = Command::new("chromium");
+            let mut cmd = Command::new(&browser_bin);
             cmd.args([
                 "--no-sandbox",
                 "--test-type",
@@ -1380,10 +1452,7 @@ async fn async_supervisor_main(
                 "--crash-dumps-dir=/tmp/crashpad",
                 "--password-store=basic",
                 "--disable-sync",
-                "--disable-background-networking",
                 "--disable-default-apps",
-                "--disable-extensions",
-                "--disable-component-extensions-with-background-pages",
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--remote-debugging-port=9222",
@@ -1391,6 +1460,14 @@ async fn async_supervisor_main(
                 "--start-maximized",
                 "--user-data-dir=/data",
             ]);
+            if disable_extensions {
+                cmd.arg("--disable-extensions");
+            }
+            if let Some(ref lang) = browser_lang {
+                if !rt.chrome_args.iter().any(|a| a.starts_with("--lang=")) {
+                    cmd.arg(format!("--lang={}", lang));
+                }
+            }
             if !rt
                 .chrome_args
                 .iter()

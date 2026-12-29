@@ -140,11 +140,13 @@
     </div>
 
     <!-- 弹窗 1：全局 Cookie 过滤、清理与差量同步策略 -->
-    <div v-if="showCookiePolicyModal" class="modal-backdrop" @click.self="showCookiePolicyModal = false">
+    <div v-if="showCookiePolicyModal" class="modal-backdrop">
       <div class="modal-box modal-box-lg">
         <div class="card-title">
           <span>全局 Cookie 过滤、删除清理与差量同步策略（本租户生效）</span>
-          <button class="btn btn-sm" @click="showCookiePolicyModal = false">关闭</button>
+          <button type="button" class="btn icon-btn-sm" title="关闭 (ESC)" aria-label="关闭" @click="showCookiePolicyModal = false">
+            <AppIcon name="x" :size="15" />
+          </button>
         </div>
 
         <form @submit.prevent="saveCookiePolicy">
@@ -284,11 +286,13 @@
     </div>
 
     <!-- 弹窗 2：新建 / 编辑调度策略 -->
-    <div v-if="showPolicyModal" class="modal-backdrop" @click.self="showPolicyModal = false">
+    <div v-if="showPolicyModal" class="modal-backdrop">
       <div class="modal-box modal-box-lg">
         <div class="card-title">
           <span>{{ isEditPolicy ? '编辑同步调度策略' : '新增 Cookie 同步调度策略' }}</span>
-          <button class="btn btn-sm" @click="showPolicyModal = false">关闭</button>
+          <button type="button" class="btn icon-btn-sm" title="关闭 (ESC)" aria-label="关闭" @click="showPolicyModal = false">
+            <AppIcon name="x" :size="15" />
+          </button>
         </div>
 
         <form @submit.prevent="submitPolicy">
@@ -422,20 +426,27 @@
     </div>
 
     <!-- 弹窗 3：日志详细堆栈弹窗 -->
-    <div v-if="selectedLogDetail !== null" class="modal-backdrop" @click.self="selectedLogDetail = null">
+    <div v-if="selectedLogDetail !== null" class="modal-backdrop">
       <div class="modal-box modal-box-lg">
         <div class="card-title">
           <span>同步执行详细日志</span>
-          <button class="btn btn-sm" @click="selectedLogDetail = null">关闭</button>
+          <button type="button" class="btn icon-btn-sm" title="关闭 (ESC)" aria-label="关闭" @click="selectedLogDetail = null">
+            <AppIcon name="x" :size="15" />
+          </button>
         </div>
         <pre class="code-block" style="white-space: pre-wrap">{{ selectedLogDetail }}</pre>
       </div>
     </div>
 
     <!-- 弹窗 4：删除策略确认 -->
-    <div v-if="confirmDeletePolicyTarget" class="modal-backdrop" @click.self="confirmDeletePolicyTarget = null">
+    <div v-if="confirmDeletePolicyTarget" class="modal-backdrop">
       <div class="modal-box">
-        <h3 class="card-title">确认删除调度策略「{{ confirmDeletePolicyTarget.name }}」？</h3>
+        <div class="card-title">
+          <span>确认删除调度策略「{{ confirmDeletePolicyTarget.name }}」？</span>
+          <button type="button" class="btn icon-btn-sm" title="关闭 (ESC)" aria-label="关闭" @click="confirmDeletePolicyTarget = null">
+            <AppIcon name="x" :size="15" />
+          </button>
+        </div>
         <p class="muted" style="margin: 0 0 18px">删除后定时调度器将立即下线该策略，历史执行流水仍会保留供审计。</p>
         <div class="row" style="justify-content: flex-end">
           <button class="btn" :disabled="deletingPolicyId !== null" @click="confirmDeletePolicyTarget = null">取消</button>
@@ -451,9 +462,14 @@
     </div>
 
     <!-- 弹窗 5：清空流水确认 -->
-    <div v-if="confirmClearLogs" class="modal-backdrop" @click.self="confirmClearLogs = false">
+    <div v-if="confirmClearLogs" class="modal-backdrop">
       <div class="modal-box">
-        <h3 class="card-title">确认清空全部同步执行流水？</h3>
+        <div class="card-title">
+          <span>确认清空全部同步执行流水？</span>
+          <button type="button" class="btn icon-btn-sm" title="关闭 (ESC)" aria-label="关闭" @click="confirmClearLogs = false">
+            <AppIcon name="x" :size="15" />
+          </button>
+        </div>
         <p class="muted" style="margin: 0 0 18px">仅清除当前租户名下的 Cookie 同步历史流水，不影响策略配置及平台安全审计。</p>
         <div class="row" style="justify-content: flex-end">
           <button class="btn" :disabled="clearingLogs" @click="confirmClearLogs = false">取消</button>
@@ -812,20 +828,39 @@ function stopPolling() {
   }
 }
 
+function handleModalKeydown(e) {
+  if (e.key !== 'Escape') return
+  if (confirmClearLogs.value) {
+    if (!clearingLogs.value) confirmClearLogs.value = false
+  } else if (confirmDeletePolicyTarget.value) {
+    if (deletingPolicyId.value === null) confirmDeletePolicyTarget.value = null
+  } else if (selectedLogDetail.value !== null) {
+    selectedLogDetail.value = null
+  } else if (showPolicyModal.value) {
+    showPolicyModal.value = false
+  } else if (showCookiePolicyModal.value) {
+    showCookiePolicyModal.value = false
+  }
+}
+
 onMounted(() => {
   loadAll(false)
   startPolling()
+  window.addEventListener('keydown', handleModalKeydown)
 })
 
 onActivated(() => {
   startPolling()
+  window.addEventListener('keydown', handleModalKeydown)
 })
 
 onDeactivated(() => {
   stopPolling()
+  window.removeEventListener('keydown', handleModalKeydown)
 })
 
 onUnmounted(() => {
   stopPolling()
+  window.removeEventListener('keydown', handleModalKeydown)
 })
 </script>

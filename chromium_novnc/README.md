@@ -148,7 +148,10 @@ docker run -d \
 | `RESOLUTION` | `1920x1080` | 桌面与 Chromium 视口分辨率 |
 | `VNC_PASSWORD` | *(空)* | VNC 访问密码（留空则免密） |
 | `VNC_USER` | `kasm-user` | KasmVNC 登录用户名 |
-| `CHROME_ARGS` | *(空)* | 追加到 Chromium 的额外命令行 Flag |
+| `CHROME_ARGS` | *(空)* | 追加到浏览器启动命令的额外 Flag |
+| `CHROME_LANG` | 跟随 `LANG` (`zh-CN`) | 浏览器界面与默认翻译目标语言（自动转换为 `--lang=...`） |
+| `CHROME_TRANSLATE_ENABLED` | `true` | 是否写入 `TranslateEnabled` 托管策略启用内置 Google 翻译（`amd64` 镜像默认安装官方 Google Chrome 开箱即用；`arm64` 开源 Chromium 可配合翻译扩展或传入 `GOOGLE_API_KEY`） |
+| `CHROME_DISABLE_EXTENSIONS` | `false` | 默认允许安装浏览器扩展（如沉浸式翻译等）；设为 `true` 时追加 `--disable-extensions` |
 | `CHROME_GPU_MODE` | `auto` | GPU/WebGL 模式（`auto` / `hardware` / `swiftshader` / `disable`）；`auto` 检测到可读写 `/dev/dri/renderD*` 自动走硬件加速，否则启用内置 SwiftShader WebGL |
 | `CHROME_AGENT_MODE` | `true` | AI Agent / CDP 稳定性优化；默认开启后台标签不降频、不休眠遮挡窗口、关闭 IPC 限流与无响应阻塞弹窗（低配虚机纯人工浏览可设为 `false` 省 CPU） |
 | `CHROME_IGNORE_CERT_ERRORS` | `false` | 设为 `true` 时才追加 `--ignore-certificate-errors` 与 `--allow-running-insecure-content`（默认关闭以保持正常 HTTPS/Turnstile 校验） |

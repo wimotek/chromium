@@ -51,7 +51,30 @@ case "${CHROME_AGENT_MODE:-true}" in
     ;;
 esac
 
-exec chromium \
+resolve_browser_bin() {
+  if [[ -n "${CHROME_BIN:-}" ]] && command -v "${CHROME_BIN}" >/dev/null 2>&1; then
+    echo "${CHROME_BIN}"
+    return
+  fi
+  for candidate in google-chrome-stable google-chrome chromium chromium-browser; do
+    if command -v "${candidate}" >/dev/null 2>&1; then
+      echo "${candidate}"
+      return
+    fi
+  done
+  echo "chromium"
+}
+
+RAW_LANG="${CHROME_LANG:-${LANG:-}}"
+RAW_LANG="${RAW_LANG%%.*}"
+RAW_LANG="${RAW_LANG%%@*}"
+if [[ -n "${RAW_LANG}" && "${RAW_LANG}" != "C" && "${RAW_LANG}" != "POSIX" ]]; then
+  EXTRA_FLAGS+=(--lang="${RAW_LANG//_/-}")
+fi
+
+BROWSER_BIN="$(resolve_browser_bin)"
+
+exec "${BROWSER_BIN}" \
   --no-sandbox \
   --test-type \
   --disable-blink-features=AutomationControlled \

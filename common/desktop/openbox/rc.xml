@@ -347,7 +347,7 @@
   </menu>
 
   <applications>
-    <application type="normal" class="*hromium*">
+    <application type="normal" class="*hrom*">
       <maximized>yes</maximized>
     </application>
     <application type="dialog">

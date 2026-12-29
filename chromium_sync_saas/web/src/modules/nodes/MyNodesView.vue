@@ -522,9 +522,14 @@
     </template>
 
     <!-- 共享上架弹窗 -->
-    <div v-if="shareTarget" class="modal-backdrop" @click.self="shareTarget = null">
+    <div v-if="shareTarget" class="modal-backdrop">
       <div class="modal-box">
-        <h3 class="card-title">共享节点上架定价 · #{{ shareTarget.id }} {{ shareTarget.name }}</h3>
+        <div class="card-title">
+          <span>共享节点上架定价 · #{{ shareTarget.id }} {{ shareTarget.name }}</span>
+          <button type="button" class="btn icon-btn-sm" title="关闭 (ESC)" aria-label="关闭" @click="shareTarget = null">
+            <AppIcon name="x" :size="15" />
+          </button>
+        </div>
         <div class="banner banner-warn">
           <strong>多用户隐私与资源保护：</strong><br />
           1. 节点出租期间，Hub 将自动暂停您个人 Cookie 策略对该节点的读取/写入，并锁死 <span class="mono">/cookies</span> 接口。<br />
@@ -644,11 +649,13 @@
     </div>
 
     <!-- 修改节点配置弹窗 -->
-    <div v-if="editTarget" class="modal-backdrop" @click.self="editTarget = null">
+    <div v-if="editTarget" class="modal-backdrop">
       <div class="modal-box">
         <div class="card-title">
           <span>修改节点配置 · #{{ editTarget.id }} {{ editTarget.name }}</span>
-          <button class="btn btn-sm" @click="editTarget = null">关闭</button>
+          <button type="button" class="btn icon-btn-sm" title="关闭 (ESC)" aria-label="关闭" @click="editTarget = null">
+            <AppIcon name="x" :size="15" />
+          </button>
         </div>
         <form @submit.prevent="saveEditNode">
           <div class="grid-2">
@@ -727,11 +734,13 @@
     </div>
 
     <!-- Cookie 明细弹窗 -->
-    <div v-if="cookieDetailModal" class="modal-backdrop" @click.self="closeCookieModal">
+    <div v-if="cookieDetailModal" class="modal-backdrop">
       <div class="modal-box modal-box-xl">
         <div class="card-title">
           <span>节点实时 Cookie 明细 · {{ cookieDetailModal.node_name }}</span>
-          <button class="btn btn-sm" @click="closeCookieModal">关闭</button>
+          <button type="button" class="btn icon-btn-sm" title="关闭 (ESC)" aria-label="关闭" @click="closeCookieModal">
+            <AppIcon name="x" :size="15" />
+          </button>
         </div>
 
         <div class="row" style="justify-content: space-between; margin-bottom: 12px; gap: 10px">
@@ -913,9 +922,14 @@
     </div>
 
     <!-- 二次确认弹窗 -->
-    <div v-if="confirmAction" class="modal-backdrop" @click.self="confirmAction = null">
+    <div v-if="confirmAction" class="modal-backdrop">
       <div class="modal-box">
-        <h3 class="card-title">{{ confirmAction.title }}</h3>
+        <div class="card-title">
+          <span>{{ confirmAction.title }}</span>
+          <button type="button" class="btn icon-btn-sm" title="关闭 (ESC)" aria-label="关闭" @click="confirmAction = null">
+            <AppIcon name="x" :size="15" />
+          </button>
+        </div>
         <p class="muted" style="margin: 0 0 18px">{{ confirmAction.desc }}</p>
         <div class="row" style="justify-content: flex-end">
           <button class="btn" :disabled="executingConfirm" @click="confirmAction = null">取消</button>
@@ -929,7 +943,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { apiFetch, fmtBytes, fmtDuration } from '../../api'
 import AppIcon from '../../components/AppIcon.vue'
 
@@ -1733,5 +1747,25 @@ async function deleteNode(id) {
   }
 }
 
-onMounted(() => load(false))
+function handleModalKeydown(e) {
+  if (e.key !== 'Escape') return
+  if (confirmAction.value) {
+    if (!executingConfirm.value) confirmAction.value = null
+  } else if (cookieDetailModal.value) {
+    closeCookieModal()
+  } else if (editTarget.value) {
+    editTarget.value = null
+  } else if (shareTarget.value) {
+    shareTarget.value = null
+  }
+}
+
+onMounted(() => {
+  load(false)
+  window.addEventListener('keydown', handleModalKeydown)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', handleModalKeydown)
+})
 </script>

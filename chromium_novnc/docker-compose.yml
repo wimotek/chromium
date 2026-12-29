@@ -11,6 +11,8 @@ services:
         PUID: ${PUID:-1000}
         PGID: ${PGID:-1000}
         TZ: ${TZ:-Asia/Shanghai}
+        # 可选：浏览器内核选择：auto(默认，amd64 装官方 Google Chrome 支持内置翻译，arm64 装 Chromium+中文包) | chrome | chromium
+        # BROWSER_ENGINE: ${BROWSER_ENGINE:-auto}
     container_name: chromium_novnc_node
     restart: unless-stopped
     shm_size: "2gb" # 建议 >= 1gb；小于 512MB 时容器会自动追加 --disable-dev-shm-usage
@@ -55,7 +57,15 @@ services:
       # 可选：tint2 快捷工具栏停靠位置：bottom(底部) | top(顶部)
       # - PANEL_POSITION=${PANEL_POSITION:-bottom}
 
-      # ===== 可选：Chromium 与人机验证兼容性参数 =====
+      # ===== 可选：Chromium / Chrome 与翻译/人机验证兼容性参数 =====
+      # 浏览器界面与默认翻译语言（留空默认跟随 LANG=zh_CN.UTF-8 -> zh-CN）
+      # - CHROME_LANG=${CHROME_LANG:-zh-CN}
+      # 是否启用内置网页翻译策略：true(默认) | false
+      # - CHROME_TRANSLATE_ENABLED=${CHROME_TRANSLATE_ENABLED:-true}
+      # 是否禁用浏览器扩展：false(默认允许安装翻译等扩展) | true
+      # - CHROME_DISABLE_EXTENSIONS=${CHROME_DISABLE_EXTENSIONS:-false}
+      # 仅 arm64 / 开源 Chromium 需原生 Google 翻译时可选填入自有 Google Cloud API Key（amd64 Google Chrome 开箱即用无需配置）
+      # - GOOGLE_API_KEY=${GOOGLE_API_KEY:-}
       # GPU/WebGL 模式：auto(默认) | hardware | swiftshader | disable
       # - CHROME_GPU_MODE=${CHROME_GPU_MODE:-auto}
       # AI Agent / CDP 稳定性优化（默认 true）：关闭后台降频、遮挡休眠与 IPC 限流

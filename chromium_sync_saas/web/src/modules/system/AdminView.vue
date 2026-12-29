@@ -1602,11 +1602,13 @@
     </template>
 
     <!-- 弹窗：后台新增用户 -->
-    <div v-if="showCreateUserModal" class="modal-backdrop" @click.self="showCreateUserModal = false">
+    <div v-if="showCreateUserModal" class="modal-backdrop">
       <div class="modal-box">
         <div class="card-title">
           <span>新增平台账号（租户 / 子管理员）</span>
-          <button class="btn btn-sm" @click="showCreateUserModal = false">关闭</button>
+          <button type="button" class="btn icon-btn-sm" title="关闭 (ESC)" aria-label="关闭" @click="showCreateUserModal = false">
+            <AppIcon name="x" :size="15" />
+          </button>
         </div>
         <form @submit.prevent="submitCreateUser">
           <div class="grid-2">
@@ -1663,11 +1665,13 @@
     </div>
 
     <!-- 弹窗：编辑用户 · 调账 · 重置密码 -->
-    <div v-if="editingUser" class="modal-backdrop" @click.self="editingUser = null">
+    <div v-if="editingUser" class="modal-backdrop">
       <div class="modal-box modal-box-lg">
         <div class="card-title">
           <span>编辑用户 · #{{ editingUser.id }} {{ editingUser.username }} (当前余额 ¥{{ editingUser.balance_yuan }})</span>
-          <button class="btn btn-sm" @click="editingUser = null">关闭</button>
+          <button type="button" class="btn icon-btn-sm" title="关闭 (ESC)" aria-label="关闭" @click="editingUser = null">
+            <AppIcon name="x" :size="15" />
+          </button>
         </div>
         <form @submit.prevent="submitEditUser">
           <div class="grid-2">
@@ -1754,9 +1758,14 @@
     </div>
 
     <!-- 弹窗：删除用户确认 -->
-    <div v-if="confirmDeleteUserTarget" class="modal-backdrop" @click.self="confirmDeleteUserTarget = null">
+    <div v-if="confirmDeleteUserTarget" class="modal-backdrop">
       <div class="modal-box">
-        <h3 class="card-title">确认删除账号 #{{ confirmDeleteUserTarget.id }}「{{ confirmDeleteUserTarget.username }}」？</h3>
+        <div class="card-title">
+          <span>确认删除账号 #{{ confirmDeleteUserTarget.id }}「{{ confirmDeleteUserTarget.username }}」？</span>
+          <button type="button" class="btn icon-btn-sm" title="关闭 (ESC)" aria-label="关闭" @click="confirmDeleteUserTarget = null">
+            <AppIcon name="x" :size="15" />
+          </button>
+        </div>
         <p class="muted" style="margin: 0 0 18px">
           将清理该用户的同步策略、流水及账号数据；若名下仍有活跃租约或在线绑定节点，系统会自动安全拦截删除请求。
         </p>
@@ -1767,13 +1776,16 @@
       </div>
     </div>
     <!-- 弹窗：充值订单操作确认（取消/冲正退款/删除） -->
-    <div v-if="pendingRechargeAction" class="modal-backdrop" @click.self="pendingRechargeAction = null">
+    <div v-if="pendingRechargeAction" class="modal-backdrop">
       <div class="modal-box">
-        <h3 class="card-title">
+        <div class="card-title">
           <span v-if="pendingRechargeAction.type === 'cancel'">确认取消/关闭未支付订单 {{ pendingRechargeAction.order.order_no }}？</span>
           <span v-else-if="pendingRechargeAction.type === 'refund'">确认对已入账订单 {{ pendingRechargeAction.order.order_no }} 执行冲正退款？</span>
           <span v-else>确认删除已取消订单记录 {{ pendingRechargeAction.order.order_no }}？</span>
-        </h3>
+          <button type="button" class="btn icon-btn-sm" title="关闭 (ESC)" aria-label="关闭" @click="pendingRechargeAction = null">
+            <AppIcon name="x" :size="15" />
+          </button>
+        </div>
         <p class="muted" style="margin: 0 0 18px">
           <template v-if="pendingRechargeAction.type === 'cancel'">
             关闭后订单状态将变更为「已取消 (cancelled)」。若用户实际已在支付宝/微信扫码支付，后续仍可通过「官方查单」或异步回调自动补单入账。
@@ -1801,7 +1813,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { apiFetch } from '../../api'
 import AppIcon from '../../components/AppIcon.vue'
 import AnnouncementManager from '../announcements/AnnouncementManager.vue'
@@ -2994,5 +3006,25 @@ async function updateGeoip() {
   }
 }
 
-onMounted(() => load(false))
+function handleModalKeydown(e) {
+  if (e.key !== 'Escape') return
+  if (pendingRechargeAction.value) {
+    pendingRechargeAction.value = null
+  } else if (confirmDeleteUserTarget.value) {
+    confirmDeleteUserTarget.value = null
+  } else if (editingUser.value) {
+    editingUser.value = null
+  } else if (showCreateUserModal.value) {
+    showCreateUserModal.value = false
+  }
+}
+
+onMounted(() => {
+  load(false)
+  window.addEventListener('keydown', handleModalKeydown)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', handleModalKeydown)
+})
 </script>
