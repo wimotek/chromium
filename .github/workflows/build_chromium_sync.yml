@@ -125,9 +125,11 @@ jobs:
           file: ${{ env.WORKING_DIR }}/Dockerfile
           platforms: ${{ steps.meta.outputs.platforms }}
           push: true
+          provenance: false
+          sbom: false
           tags: ${{ steps.meta.outputs.tags }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=sync
+          cache-to: type=gha,mode=max,scope=sync
           labels: |
             org.opencontainers.image.title=Chromium Sync Hub (Go Native + hubcore)
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
@@ -140,8 +142,10 @@ jobs:
           file: ${{ env.WORKING_DIR }}/Dockerfile
           platforms: linux/amd64
           load: true
+          provenance: false
+          sbom: false
           tags: sync-go-verify:local
-          cache-from: type=gha
+          cache-from: type=gha,scope=sync
 
       - name: 执行容器内单二进制自检、零 Shell 校验与内嵌前端导出验证
         run: |

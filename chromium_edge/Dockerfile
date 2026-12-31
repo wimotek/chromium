@@ -68,7 +68,6 @@ ENV DEBIAN_FRONTEND=noninteractive \
     LC_ALL=zh_CN.UTF-8 \
     DISPLAY=:0 \
     RESOLUTION=1920x1080 \
-    VNC_PASSWORD= \
     CHROME_ARGS= \
     CHROME_LANG=zh-CN \
     CHROME_TRANSLATE_ENABLED=true \

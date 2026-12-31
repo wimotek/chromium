@@ -47,16 +47,17 @@ jobs:
             EXTRA_VER="${EXTRA_VER#v}"
           fi
 
-          TAGS="${GHCR_REPO}:edge"
+          GHCR_TAGS="${GHCR_REPO}:edge"
           if [[ -n "$EXTRA_VER" ]]; then
-            TAGS="${TAGS}"$'\n'"${GHCR_REPO}:${EXTRA_VER}-edge"
+            GHCR_TAGS="${GHCR_TAGS}"$'\n'"${GHCR_REPO}:${EXTRA_VER}-edge"
           fi
 
+          DOCKERHUB_TAGS=""
           if [[ -n "$DOCKERHUB_TOKEN_VAL" ]]; then
             DOCKERHUB_ENABLED="true"
-            TAGS="${TAGS}"$'\n'"${DOCKERHUB_REPO}:edge"
+            DOCKERHUB_TAGS="${DOCKERHUB_REPO}:edge"
             if [[ -n "$EXTRA_VER" ]]; then
-              TAGS="${TAGS}"$'\n'"${DOCKERHUB_REPO}:${EXTRA_VER}-edge"
+              DOCKERHUB_TAGS="${DOCKERHUB_TAGS}"$'\n'"${DOCKERHUB_REPO}:${EXTRA_VER}-edge"
             fi
           else
             DOCKERHUB_ENABLED="false"
@@ -64,8 +65,11 @@ jobs:
           fi
 
           {
-            echo "tags<<EOF"
-            echo "$TAGS"
+            echo "ghcr_tags<<EOF"
+            echo "$GHCR_TAGS"
+            echo "EOF"
+            echo "dockerhub_tags<<EOF"
+            echo "$DOCKERHUB_TAGS"
             echo "EOF"
             echo "dockerhub_repo=${DOCKERHUB_REPO}"
             echo "dockerhub_enabled=${DOCKERHUB_ENABLED}"
@@ -85,16 +89,35 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME || 'wimotek' }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Build and push Microsoft Edge edition (linux/amd64)
+      - name: Build and push Microsoft Edge edition to GHCR (linux/amd64)
         uses: docker/build-push-action@v6
         with:
           context: ${{ env.BUILD_CONTEXT }}
           file: ${{ env.WORKING_DIR }}/Dockerfile
           platforms: linux/amd64
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          provenance: false
+          sbom: false
+          tags: ${{ steps.meta.outputs.ghcr_tags }}
+          cache-from: type=gha,scope=edge
+          cache-to: type=gha,mode=max,scope=edge
+          labels: |
+            org.opencontainers.image.title=Microsoft Edge noVNC Edge Node (Rust Native)
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Push Microsoft Edge edition to Docker Hub (cached layers)
+        if: steps.meta.outputs.dockerhub_enabled == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ env.BUILD_CONTEXT }}
+          file: ${{ env.WORKING_DIR }}/Dockerfile
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          sbom: false
+          tags: ${{ steps.meta.outputs.dockerhub_tags }}
+          cache-from: type=gha,scope=edge
           labels: |
             org.opencontainers.image.title=Microsoft Edge noVNC Edge Node (Rust Native)
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
@@ -107,8 +130,10 @@ jobs:
           file: ${{ env.WORKING_DIR }}/Dockerfile
           platforms: linux/amd64
           load: true
+          provenance: false
+          sbom: false
           tags: edge-rust-verify:local
-          cache-from: type=gha
+          cache-from: type=gha,scope=edge
 
       - name: Assert Rust PID 1 binary, Microsoft Edge installed, zero entrypoint.sh/dumb-init/gosu/socat/fcitx5
         run: |

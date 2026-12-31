@@ -57,16 +57,17 @@ jobs:
             EXTRA_VER="${EXTRA_VER#v}"
           fi
 
-          TAGS="${GHCR_REPO}:kasmvnc"
+          GHCR_TAGS="${GHCR_REPO}:kasmvnc"
           if [[ -n "$EXTRA_VER" ]]; then
-            TAGS="${TAGS}"$'\n'"${GHCR_REPO}:${EXTRA_VER}-kasmvnc"
+            GHCR_TAGS="${GHCR_TAGS}"$'\n'"${GHCR_REPO}:${EXTRA_VER}-kasmvnc"
           fi
 
+          DOCKERHUB_TAGS=""
           if [[ -n "$DOCKERHUB_TOKEN_VAL" ]]; then
             DOCKERHUB_ENABLED="true"
-            TAGS="${TAGS}"$'\n'"${DOCKERHUB_REPO}:kasmvnc"
+            DOCKERHUB_TAGS="${DOCKERHUB_REPO}:kasmvnc"
             if [[ -n "$EXTRA_VER" ]]; then
-              TAGS="${TAGS}"$'\n'"${DOCKERHUB_REPO}:${EXTRA_VER}-kasmvnc"
+              DOCKERHUB_TAGS="${DOCKERHUB_TAGS}"$'\n'"${DOCKERHUB_REPO}:${EXTRA_VER}-kasmvnc"
             fi
           else
             DOCKERHUB_ENABLED="false"
@@ -74,8 +75,11 @@ jobs:
           fi
 
           {
-            echo "tags<<EOF"
-            echo "$TAGS"
+            echo "ghcr_tags<<EOF"
+            echo "$GHCR_TAGS"
+            echo "EOF"
+            echo "dockerhub_tags<<EOF"
+            echo "$DOCKERHUB_TAGS"
             echo "EOF"
             echo "platforms=${PLATFORMS}"
             echo "dockerhub_repo=${DOCKERHUB_REPO}"
@@ -96,16 +100,35 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME || 'wimotek' }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Build and push KasmVNC (Rust Native)
+      - name: Build and push KasmVNC to GHCR (Rust Native)
         uses: docker/build-push-action@v6
         with:
           context: ${{ env.BUILD_CONTEXT }}
           file: ${{ env.WORKING_DIR }}/Dockerfile
           platforms: ${{ steps.meta.outputs.platforms }}
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          provenance: false
+          sbom: false
+          tags: ${{ steps.meta.outputs.ghcr_tags }}
+          cache-from: type=gha,scope=kasmvnc
+          cache-to: type=gha,mode=max,scope=kasmvnc
+          labels: |
+            org.opencontainers.image.title=Chromium KasmVNC Edge Node (Rust Native)
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Push KasmVNC to Docker Hub (cached layers)
+        if: steps.meta.outputs.dockerhub_enabled == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ env.BUILD_CONTEXT }}
+          file: ${{ env.WORKING_DIR }}/Dockerfile
+          platforms: ${{ steps.meta.outputs.platforms }}
+          push: true
+          provenance: false
+          sbom: false
+          tags: ${{ steps.meta.outputs.dockerhub_tags }}
+          cache-from: type=gha,scope=kasmvnc
           labels: |
             org.opencontainers.image.title=Chromium KasmVNC Edge Node (Rust Native)
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
@@ -118,8 +141,10 @@ jobs:
           file: ${{ env.WORKING_DIR }}/Dockerfile
           platforms: linux/amd64
           load: true
+          provenance: false
+          sbom: false
           tags: kasmvnc-rust-verify:local
-          cache-from: type=gha
+          cache-from: type=gha,scope=kasmvnc
 
       - name: Assert Rust PID 1 binary, zero entrypoint.sh, zero dumb-init/gosu/socat/Python
         run: |
