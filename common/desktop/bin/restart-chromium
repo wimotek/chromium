@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+pkill -f "/opt/microsoft/msedge/msedge" >/dev/null 2>&1 || true
+pkill -x msedge >/dev/null 2>&1 || true
 pkill -f "/opt/google/chrome/chrome" >/dev/null 2>&1 || true
 pkill -x chrome >/dev/null 2>&1 || true
 pkill -x chromium >/dev/null 2>&1 || pkill -f "/usr/lib/chromium/chromium" >/dev/null 2>&1 || true

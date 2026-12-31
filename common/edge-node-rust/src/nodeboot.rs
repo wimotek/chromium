@@ -857,10 +857,11 @@ fn prepare_desktop_configs(home_dir: &Path, extra_user_dirs: &[String]) {
     }
 }
 
-fn managed_policy_dirs() -> [&'static str; 2] {
+fn managed_policy_dirs() -> [&'static str; 3] {
     [
         "/etc/chromium/policies/managed",
         "/etc/opt/chrome/policies/managed",
+        "/etc/opt/edge/policies/managed",
     ]
 }
 
@@ -890,6 +891,31 @@ fn configure_browser_policies() {
     })
     .to_string();
     write_managed_policy("translate.json", &translate_policy);
+
+    // Clean UX policies for Microsoft Edge (skip first-run wizard, sidebar, shopping/news clutter)
+    if command_exists("microsoft-edge-stable")
+        || command_exists("microsoft-edge")
+        || Path::new("/etc/opt/edge").exists()
+    {
+        let edge_clean_policy = serde_json::json!({
+            "HideFirstRunExperience": true,
+            "HubsSidebarEnabled": false,
+            "ShowRecommendationsEnabled": false,
+            "PromotionalTabsEnabled": false,
+            "EdgeShoppingAssistantEnabled": false,
+            "NewTabPageContentEnabled": false,
+            "DefaultBrowserSettingEnabled": false,
+            "BrowserSignin": 0
+        })
+        .to_string();
+        let edge_dir = Path::new("/etc/opt/edge/policies/managed");
+        if fs::create_dir_all(edge_dir).is_ok() {
+            let edge_file = edge_dir.join("edge-clean.json");
+            if fs::write(&edge_file, format!("{}\n", edge_clean_policy)).is_ok() {
+                set_mode(&edge_file, 0o644);
+            }
+        }
+    }
 
     let raw = env::var("DOWNLOADS_DIR").unwrap_or_else(|_| "/downloads".to_string());
     let dir = raw.trim().trim_end_matches('/');
@@ -1154,6 +1180,8 @@ fn resolve_browser_binary() -> String {
         }
     }
     for candidate in [
+        "microsoft-edge-stable",
+        "microsoft-edge",
         "google-chrome-stable",
         "google-chrome",
         "chromium",
@@ -1467,6 +1495,14 @@ async fn async_supervisor_main(
                 if !rt.chrome_args.iter().any(|a| a.starts_with("--lang=")) {
                     cmd.arg(format!("--lang={}", lang));
                 }
+            }
+            if browser_bin.contains("edge")
+                && !rt
+                    .chrome_args
+                    .iter()
+                    .any(|a| a.starts_with("--disable-features="))
+            {
+                cmd.arg("--disable-features=msEdgeStartupBoost,msImplicitSignin,msEdgeAccountConsistency");
             }
             if !rt
                 .chrome_args

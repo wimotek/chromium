@@ -56,7 +56,7 @@ resolve_browser_bin() {
     echo "${CHROME_BIN}"
     return
   fi
-  for candidate in google-chrome-stable google-chrome chromium chromium-browser; do
+  for candidate in microsoft-edge-stable microsoft-edge google-chrome-stable google-chrome chromium chromium-browser; do
     if command -v "${candidate}" >/dev/null 2>&1; then
       echo "${candidate}"
       return

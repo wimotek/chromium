@@ -350,6 +350,12 @@
     <application type="normal" class="*hrom*">
       <maximized>yes</maximized>
     </application>
+    <application type="normal" class="*edge*">
+      <maximized>yes</maximized>
+    </application>
+    <application type="normal" class="*Edge*">
+      <maximized>yes</maximized>
+    </application>
     <application type="dialog">
       <position force="no">
         <x>center</x>

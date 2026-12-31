@@ -13,6 +13,7 @@
 | **主控中心 Hub（多租户 SaaS Go 原生版）** | [`chromium_sync_saas/`](./chromium_sync_saas/) | 前后端合一纯 Go (`CGO_ENABLED=0` + `//go:embed`) + `hubcore`，支持多租户 RBAC、纯 WSS 市场、租约计费、充值与 MCP | [查看 SaaS 版文档](./chromium_sync_saas/README.md) |
 | **Docker 节点 (noVNC 版)** | [`chromium_novnc/`](./chromium_novnc/) | Docker + TigerVNC (`6080`/`6443`) + 极薄 Rust 主控 **`/opt/chromium-novnc`**（零 `entrypoint.sh` / `gosu` / `openssl` / `socat` / `fcitx5`） | [查看 Docker 节点文档](./chromium_novnc/README.md) |
 | **Docker 节点 (KasmVNC 版)** | [`chromium_kasmvnc/`](./chromium_kasmvnc/) | Docker + KasmVNC 流媒体 (`6901`) + 极薄 Rust 主控 **`/opt/chromium-kasmvnc`**（零 `entrypoint.sh` / 零 Python 运行时） | [查看 Docker 节点文档（含 KasmVNC）](./chromium_novnc/README.md) |
+| **Docker 节点 (Microsoft Edge 独立版)** | [`chromium_edge/`](./chromium_edge/) | Docker (`amd64`) + Microsoft Edge Stable（国内直连微软内置翻译）+ noVNC (`6080`/`6443`) + Rust 主控 **`/opt/chromium-edge`** | [查看 Edge 独立版文档](./chromium_edge/README.md) |
 | **Windows 桌面客户端** | [`chromium_windows/`](./chromium_windows/) | PySide6 Fluent GUI + 隔离 Profile 复用本机 Edge/Chrome (`9222`) + 本地 Cookie 防火墙 | [查看 Windows 客户端文档](./chromium_windows/README.md) |
 | **Android 移动客户端** | [`chromium_android/`](./chromium_android/) | Kotlin Compose + 内置工作浏览器 + 收藏夹支持 + WSS 反向长连（自动禁用第三方 API） | [查看 Android 客户端文档](./chromium_android/README.md) |
 | **通用核心模块与桌面配置** | [`common/`](./common/) | 共用 Go 核心模块 (`hubcore/`)、共享 Rust 核心库 (`edge-node-rust/` -> `edge_node_core`) 与定制桌面 (`desktop/`) | [查看 Rust 核心库入口](./common/edge-node-rust/src/lib.rs) |
@@ -23,7 +24,7 @@
 
 | 平台版本 | CDP 自动化操控 (Playwright / AI Agent) | WSS 接入模式 & 流量统计 | 本地 Cookie 防火墙 (`CookieGuard`) | 收藏夹支持 & 第三方 API 权限 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Linux Docker (`novnc` / `kasmvnc`)** | ✅ 完整支持 (`/cdp/{id}/ws`) | 进程内 Rust 主控 `/opt/chromium-novnc` / `/opt/chromium-kasmvnc`（链接 `edge_node_core`），智能双模 (`public_wss` / `reverse`) + 每 10s 网卡流量上报 | 依赖 Hub 全局策略（黑白名单二选一） | ⛔ 已移除收藏夹 · API 默认允许 |
+| **Linux Docker (`novnc` / `kasmvnc` / `edge`)** | ✅ 完整支持 (`/cdp/{id}/ws`) | 进程内 Rust 主控 `/opt/chromium-novnc` / `/opt/chromium-kasmvnc` / `/opt/chromium-edge`（链接 `edge_node_core`），智能双模 (`public_wss` / `reverse`) + 每 10s 网卡流量上报 | 依赖 Hub 全局策略（黑白名单二选一） | ⛔ 已移除收藏夹 · API 默认允许 |
 | **Windows 桌面 (`chromium_windows`)** | ✅ 完整支持（隔离 Profile / 主机白名单双方案） | 智能双模（IP / DDNS 探测与 `9443` 入站，不通转 `reverse`）+ 每 10s 隧道/CDP 真实流量上报 | ✅ 本地内存拦截（白名单 / 黑名单 / 全量 / 禁导出） | ⛔ 已移除收藏夹 · API 默认允许 |
 | **Android 手机 (`chromium_android`)** | ❌ **不支持 / 默认禁用**（方案 A 无移动 CDP 服务） | **仅出站 WSS 反向长连**（适配蜂窝 CGNAT / 动态 IP / 省电保活） | ✅ 本地内存拦截（白名单 / 黑名单 / 全量 / 禁导出） | ✅ **仅本地独立收藏夹（不同步 Hub）** · 🔒 **API 锁定禁用** |
 

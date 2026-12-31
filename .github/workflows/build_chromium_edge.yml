@@ -1,0 +1,128 @@
+name: Build and Push Microsoft Edge Edition (Rust Native Node)
+
+on:
+  push:
+    branches: [ "main", "master" ]
+    paths:
+      - "chromium_edge/**"
+      - "chromium_novnc/novnc/**"
+      - ".github/workflows/build_chromium_edge.yml"
+      - "common/edge-node-rust/**"
+      - "common/desktop/**"
+    tags: [ "v*.*.*" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  BUILD_CONTEXT: .
+  WORKING_DIR: ./chromium_edge
+
+jobs:
+  build-edge:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Prepare image tags and targets
+        id: meta
+        env:
+          DOCKERHUB_TOKEN_VAL: ${{ secrets.DOCKERHUB_TOKEN }}
+          DOCKERHUB_USER_VAL: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: |
+          OWNER_LC="$(printf '%s' '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          GHCR_REPO="ghcr.io/${OWNER_LC}/chromium"
+          DOCKERHUB_USER="${DOCKERHUB_USER_VAL:-wimotek}"
+          DOCKERHUB_REPO="${DOCKERHUB_USER}/chromium"
+
+          EXTRA_VER=""
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            EXTRA_VER="${{ github.ref_name }}"
+            EXTRA_VER="${EXTRA_VER#v}"
+          fi
+
+          TAGS="${GHCR_REPO}:edge"
+          if [[ -n "$EXTRA_VER" ]]; then
+            TAGS="${TAGS}"$'\n'"${GHCR_REPO}:${EXTRA_VER}-edge"
+          fi
+
+          if [[ -n "$DOCKERHUB_TOKEN_VAL" ]]; then
+            DOCKERHUB_ENABLED="true"
+            TAGS="${TAGS}"$'\n'"${DOCKERHUB_REPO}:edge"
+            if [[ -n "$EXTRA_VER" ]]; then
+              TAGS="${TAGS}"$'\n'"${DOCKERHUB_REPO}:${EXTRA_VER}-edge"
+            fi
+          else
+            DOCKERHUB_ENABLED="false"
+            echo "::warning::未配置 DOCKERHUB_TOKEN Secret，本次仅推送 GHCR (${GHCR_REPO}:edge)"
+          fi
+
+          {
+            echo "tags<<EOF"
+            echo "$TAGS"
+            echo "EOF"
+            echo "dockerhub_repo=${DOCKERHUB_REPO}"
+            echo "dockerhub_enabled=${DOCKERHUB_ENABLED}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        if: steps.meta.outputs.dockerhub_enabled == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME || 'wimotek' }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push Microsoft Edge edition (linux/amd64)
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ env.BUILD_CONTEXT }}
+          file: ${{ env.WORKING_DIR }}/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          labels: |
+            org.opencontainers.image.title=Microsoft Edge noVNC Edge Node (Rust Native)
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Verify built linux/amd64 image
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ env.BUILD_CONTEXT }}
+          file: ${{ env.WORKING_DIR }}/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: edge-rust-verify:local
+          cache-from: type=gha
+
+      - name: Assert Rust PID 1 binary, Microsoft Edge installed, zero entrypoint.sh/dumb-init/gosu/socat/fcitx5
+        run: |
+          docker run --rm --entrypoint sh edge-rust-verify:local -c '
+            set -e
+            test ! -d /opt/venv
+            test ! -f /entrypoint.sh
+            test ! -x /usr/bin/dumb-init
+            test ! -x /usr/bin/fcitx5
+            test ! -x /usr/sbin/gosu
+            test ! -x /usr/bin/socat
+            test -x /opt/chromium-edge
+            test -x /usr/bin/microsoft-edge-stable
+            microsoft-edge-stable --version
+            /opt/chromium-edge --version
+            /opt/chromium-edge --self-test
+          '
