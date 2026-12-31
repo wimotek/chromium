@@ -89,6 +89,9 @@ RUN ARCH="$(dpkg --print-architecture)"; \
         echo "ERROR: microsoft-edge-stable only supports linux/amd64 (detected: ${ARCH})" >&2; \
         exit 1; \
     fi \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && chmod 755 /etc/apt/keyrings \
     && chmod 644 /etc/apt/keyrings/microsoft.gpg \
     && echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/microsoft.gpg] https://packages.microsoft.com/repos/edge stable main" \
         > /etc/apt/sources.list.d/microsoft-edge.list \
@@ -109,7 +112,6 @@ RUN ARCH="$(dpkg --print-architecture)"; \
     numlockx \
     locales \
     fonts-wqy-zenhei \
-    ca-certificates \
     && if [ -x /usr/bin/microsoft-edge-stable ] && [ ! -e /usr/local/bin/chromium ]; then \
         ln -s /usr/bin/microsoft-edge-stable /usr/local/bin/chromium; \
     fi \
